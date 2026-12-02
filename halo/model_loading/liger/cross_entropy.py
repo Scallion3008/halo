@@ -231,6 +231,88 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
     return lce_forward
 
 
+# Set on a forward :func:`build_trained_rows_forward` returns, so a second application leaves it as it is.
+TRAINED_ROWS_MARKER = "_halo_trained_rows_head"
+# The keywords the head reads; the backbone takes every other one, as the family's own forward passes it.
+_HEAD_KEYWORDS = ("labels", "skip_logits", "return_token_accuracy", "use_token_scaling", "logits_to_keep")
+
+
+def _scores_trained_rows(model: nn.Module, args: tuple, kwargs: dict) -> bool:
+    """Whether a call asks for the loss alone: ``skip_logits`` set for labels a forward shifts itself, every position
+    kept and a dict returned. DFT's token scaling, given ``shift_labels`` and positional calls keep the full head."""
+    return (
+        not args
+        and kwargs.get("skip_logits") is True
+        and kwargs.get("labels") is not None
+        and kwargs.get("shift_labels") is None
+        and not kwargs.get("use_token_scaling")
+        and isinstance(kwargs.get("logits_to_keep", 0), int)
+        and kwargs.get("logits_to_keep", 0) == 0
+        and kwargs.get("return_dict", model.config.return_dict) is not False
+    )
+
+
+def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Callable) -> Callable:
+    """``forward``, a transformers MoE ``*ForCausalLM.forward`` whose head is ``lm_head``, ``loss_function`` and, with
+    router logits on, ``router_aux_loss_coef`` times ``load_balancing_loss_func``, with Liger's ``skip_logits`` honored:
+    a call asking for the loss alone projects only the positions with a target and returns the token accuracy over
+    them in place of the logits. A quarter of an SFT row is prompt, and its logits were the head's largest cost. Any
+    other call, or one with no target, runs ``forward``; the wrapper keeps its signature."""
+
+    @functools.wraps(forward)
+    def trained_rows_forward(self, *args, **kwargs):
+        if not _scores_trained_rows(self, args, kwargs):
+            return forward(self, *args, **kwargs)
+        labels = kwargs["labels"]
+        targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
+        # The one host read: the count of rows sizes the head's GEMMs.
+        rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+        if rows.numel() == 0:
+            return forward(self, *args, **kwargs)
+        return_token_accuracy = kwargs.get("return_token_accuracy", False)
+        backbone_kwargs = {key: value for key, value in kwargs.items() if key not in _HEAD_KEYWORDS}
+        output_router_logits = backbone_kwargs.pop("output_router_logits", None)
+        if output_router_logits is None:
+            output_router_logits = self.config.output_router_logits
+
+        outputs = self.model(output_router_logits=output_router_logits, **backbone_kwargs)
+        hidden_states = outputs.last_hidden_state
+        logits = self.lm_head(hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, rows))
+        row_targets = targets.index_select(0, rows)
+        loss = self.loss_function(
+            logits,
+            None,
+            self.vocab_size,
+            num_items_in_batch=kwargs.get("num_items_in_batch"),
+            shift_labels=row_targets,
+        )
+        aux_loss = None
+        if output_router_logits:
+            aux_loss = load_balancing_loss_func(
+                outputs.router_logits, self.num_experts, self.num_experts_per_tok, kwargs.get("attention_mask")
+            )
+            loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
+        token_accuracy = None
+        if return_token_accuracy:
+            with torch.no_grad():
+                token_accuracy = (logits.argmax(dim=-1) == row_targets).float().mean()
+
+        cache_name = resolve_cache_name(self.model.forward)
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=aux_loss,
+            token_accuracy=token_accuracy,
+            logits=None,
+            cache=getattr(outputs, cache_name, None),
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
+        )
+
+    setattr(trained_rows_forward, TRAINED_ROWS_MARKER, True)
+    return trained_rows_forward
+
+
 class FusedHeadLossUnavailable(ValueError):
     """Liger's fused linear cross-entropy cannot reproduce a model's head path; the message says why."""
 

@@ -13,7 +13,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.model_loading.liger.cross_entropy import build_lce_forward
+from halo.model_loading.liger.cross_entropy import TRAINED_ROWS_MARKER, build_lce_forward, build_trained_rows_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -218,6 +218,27 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
         for name in spec.causal_lm:
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
+
+    if flags.get("cross_entropy") and spec.trained_rows_head:
+        aux_loss_func = getattr(module, "load_balancing_loss_func", None)
+        if aux_loss_func is None:
+            raise ValueError(
+                f"LigerFamilySpec for {spec.model_types} lists {spec.trained_rows_head} under trained_rows_head, but "
+                f"{module.__name__} defines no load_balancing_loss_func for the head's router aux loss; drop the "
+                f"classes from trained_rows_head."
+            )
+        for name in spec.trained_rows_head:
+            owner = _named_class(module, name, spec)
+            if getattr(owner.forward, TRAINED_ROWS_MARKER, False):
+                continue
+            if owner.forward.__module__ != module.__name__:
+                raise ValueError(
+                    f"Liger applier for {spec.model_types[0]}: {name}.forward is {owner.forward.__module__}'s, not "
+                    f"the family's own, so the trained-rows head would wrap another head (a fused loss applied "
+                    f"earlier in the process). Apply one loss configuration per process."
+                )
+            patch_layer_forward(owner, build_trained_rows_forward(owner.forward, aux_loss_func))
+        patched.append(f"TrainedRowsHead({', '.join(spec.trained_rows_head)})")
 
     return patched
 

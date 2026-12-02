@@ -42,6 +42,10 @@ class LigerFamilySpec:
     glu_mlp: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
+    # `*ForCausalLM` classes whose head is exactly `lm_head`, `loss_function` and, with router logits on,
+    # `router_aux_loss_coef` times the modeling module's `load_balancing_loss_func`. Under `cross_entropy`, a forward
+    # told to skip the logits projects only the positions with a target. A transformed head must not be listed.
+    trained_rows_head: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
     fp32_logits: bool = False
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
@@ -70,7 +74,8 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm + self.trained_rows_head)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
@@ -107,7 +112,8 @@ class LigerFamilySpec:
                 )
         # A role upstream also claims is caught at patch time, on the class upstream replaced.
         if self.delegates_to_upstream and not (
-            self.modeling_module and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.causal_lm)
+            self.modeling_module
+            and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.causal_lm or self.trained_rows_head)
         ):
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
@@ -247,13 +253,14 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
     # GptOss: upstream owns the rotary (half-width cos/sin, algebraically `rotate_half`) and the head, but applies the
     # llama-cast `LigerRMSNorm` to a norm multiplying its weight in fp32 before the cast back, Gemma's mode, so the
     # norm is taken over on torch's fused kernel. Upstream's `swiglu` is a no-op and the EP layer runs the clamped GLU
-    # through its own fused kernel.
+    # through its own fused kernel. The unfused loss scores only the positions with a target.
     LigerFamilySpec(
         model_types=("gpt_oss",),
         modeling_module="transformers.models.gpt_oss.modeling_gpt_oss",
         rms_norm=("GptOssRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        trained_rows_head=("GptOssForCausalLM",),
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
