@@ -37,7 +37,7 @@ A per-step table, copied to the device pinned and non-blocking, holds one row pe
 
 Every launch on a device searches a table of that device's launch width and leaves its tensor count unspecialized, so the number of tensors in a launch selects no kernel variant. A step whose set of gradient-bearing tensors changes, such as an EP rank whose local experts get no tokens in a layer, compiles a variant mid-run only for a grad dtype, divisibility or clip/skip mode no earlier step launched.
 
-The kernel is capped at a lone launch's 32 registers, so an SM holds as many of its programs as of a lone launch's. Each tensor gets the specialization Triton's launcher would give it alone: whether its element count is a multiple of 16, and which of its four local tensors start 16-byte aligned. It therefore compiles to its lone launch's per-element code, with the same vector widths and register layout.
+The kernel is capped at a lone launch's register count, 32 per thread, so an SM holds as many of its programs as of a lone launch's. On sm_90 the cap is 48, as 32 spills there. Each tensor gets the specialization Triton's launcher would give it alone: whether its element count is a multiple of 16, and which of its four local tensors start 16-byte aligned. It therefore compiles to its lone launch's per-element code, with the same vector widths and register layout.
 
 The compiled FMA association of an element depends on its register, so a launch hinted with any other alignment can change the element's last bit. Most LLM parameters and FSDP2 shards are aligned throughout, and an FSDP2 grad view shifted off the boundary keeps its parameter and moments vectorized. The step refuses a local shard that is not contiguous or not element-aligned, which the kernel's flat indexing would misread.
 
@@ -55,7 +55,7 @@ Measured on Halo 1.1.0 or earlier, except the fused launch.
 
 The fused launch, checked bit for bit against one tensor per launch, gains 4.1% under FSDP2, 2.1% at ep1 and 1.5% at ep8, and changes ep2 by −0.1% (Halo 1.2.0, 8× B300, 4,096-token sequences). The fixed launch table compiles no variant mid-run, which holds the worst ep8 step to 1.01× the median, against 1.44–1.48× on a table that grows.
 
-On one H200, the optimizer alone on gpt-oss-20b's EP2 rank shard (459 bf16 tensors, 10.5B elements) steps in 43.4 ms against 47.8 ms at one tensor per launch. The host enqueues that step in 5.1 ms against 45.0 ms, so it is free for the next step while the GPU runs. The effect on a training row on H200 is not measured.
+On one H200, the optimizer alone on gpt-oss-20b's EP2 rank shard (459 bf16 tensors, 10.5B elements) steps in 43.4 ms against 47.8 ms at one tensor per launch. The host enqueues that step in 5.1 ms against 45.0 ms, so it is free for the next step while the GPU runs. The step's GPU time is 35.9 ms at the 48-register cap against 40.3 ms at 32, or 4.1 TB/s against 3.6 TB/s of its 146 GB of traffic, with the same bits.
 
 On GPT-OSS-20B, AdamWBF16 steps in 31.8 ms against 62.0 ms for `adamw_torch_fused` (−49%), at the same 134.2 GB peak and the same bf16 (4B) state dtype. The model has 24 layers, 32 experts and 20.91B parameters, about 14B of them trainable with the first 8 layers frozen, on one B300 (SM103) in the Blackwell image.
 
