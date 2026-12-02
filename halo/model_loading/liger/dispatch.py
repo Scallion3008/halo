@@ -109,6 +109,15 @@ def _toolkit_applier(model_type: str | None, applier) -> LigerApplier | None:
     return applier
 
 
+def has_trained_rows_head(model_config) -> bool:
+    """Whether the classes were patched with the trained-rows head: ``cross_entropy`` on for a family listing one."""
+    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+    if not applied.get("cross_entropy"):
+        return False
+    toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
+    return toolkit is not None and bool(toolkit.spec.trained_rows_head)
+
+
 def liger_ep_disables_fused_glu(needs_ep_layers: bool, model_config) -> bool:
     """True only when an EP layer replaces every module the applier's GLU patch swaps: upstream swaps the routed
     experts the EP layer replaces, a toolkit spec the dense and shared-expert MLPs every EP layer adopts."""
@@ -460,11 +469,12 @@ def apply_liger_kernel(
 
 def finalize_liger_after_direct_load(training_config, original_use_liger: bool, model) -> None:
     """Reconcile TRL's ``use_liger_kernel`` after a direct load applied Liger. Under FLCE the model returns no logits,
-    so the flag stays on (or TRL slices ``None``) with the applied config pinned; otherwise it clears, so TRL does not
-    re-apply over the patches."""
+    so the flag stays on (or TRL slices ``None``) with the applied config pinned, as it does under a trained-rows head,
+    which the trainer asks to skip the logits only under the flag; otherwise it clears, so TRL does not re-apply over
+    the patches."""
     if not original_use_liger:
         return
-    if fused_loss_applied(model.config):
+    if fused_loss_applied(model.config) or has_trained_rows_head(model.config):
         training_config.use_liger_kernel = True
         training_config.liger_kernel_config = trl_reapplication_config(
             model.config, getattr(model.config, LIGER_APPLIED_CONFIG_ATTR)

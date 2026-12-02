@@ -611,6 +611,33 @@ def test_reapplication_hands_no_installed_upstream_applier_a_role_the_toolkit_ow
     assert not leaks, f"HF's re-application would run these toolkit-owned roles through upstream: {leaks}"
 
 
+def test_finalize_keeps_flag_for_a_trained_rows_head():
+    """The trainer passes ``skip_logits`` only under the flag, so clearing it would leave the head projecting every
+    position; the toolkit-owned roles stay off in TRL's re-application."""
+    applied = {
+        "rope": True,
+        "cross_entropy": True,
+        "fused_linear_cross_entropy": False,
+        "rms_norm": True,
+        "swiglu": False,
+    }
+    model = types.SimpleNamespace(
+        config=types.SimpleNamespace(model_type="gpt_oss", text_config=None, _halo_liger_applied_config=applied)
+    )
+    training_config = _training_config(None)
+    finalize_liger_after_direct_load(training_config, True, model)
+    assert training_config.use_liger_kernel is True
+    assert training_config.liger_kernel_config == {**applied, "cross_entropy": False, "rms_norm": False}
+
+    # A family whose spec lists no trained-rows head keeps the cleared flag under the same flags.
+    qwen = types.SimpleNamespace(
+        config=types.SimpleNamespace(model_type="qwen3_moe", text_config=None, _halo_liger_applied_config=applied)
+    )
+    training_config = _training_config(None)
+    finalize_liger_after_direct_load(training_config, True, qwen)
+    assert training_config.use_liger_kernel is False
+
+
 def test_finalize_disables_flag_when_flce_forced_off():
     """The model returns real logits; keeping the flag would drop TRL onto the no-logits branches."""
     training_config = _training_config({"fused_linear_cross_entropy": True})
