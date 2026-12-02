@@ -203,9 +203,12 @@ class MoEExpertBiasGather(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (eids,) = ctx.saved_tensors
-        # onehot[e, t] = 1 where token t routed to expert e; ([E, N] @ [N, I]) sums grad per expert.
-        onehot = (torch.arange(ctx.num_experts, device=eids.device).unsqueeze(1) == eids).to(grad_out.dtype)
-        return onehot @ grad_out, None
+        # onehot[t, e] = 1 where token t routed to expert e; (onehotᵀ [E, N] @ [N, I]) sums grad per expert. Stored
+        # token-major over the experts rounded up to 8, no leading dimension is the receive's length, which off a
+        # multiple of 8 sends cuBLAS to an unaligned kernel three times slower.
+        experts = torch.arange(-(-ctx.num_experts // 8) * 8, device=eids.device)
+        onehot = (eids.unsqueeze(1) == experts).to(grad_out.dtype)
+        return (onehot.T @ grad_out)[: ctx.num_experts], None
 
 
 def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:

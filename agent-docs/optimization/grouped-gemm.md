@@ -63,6 +63,8 @@ Never let a duplicate-valued gather fall back to the default `index_add_` backwa
 
 The bias gather, `MoEExpertBiasGather` in `EPGptOssMoELayer`'s grouped path, computes `grad_bias` as one GEMM, `onehot(eids)ᵀ @ grad_out`, accumulated in fp32 on the tensor cores for a bf16 bias. It takes no atomic and is more accurate than the bf16 atomic add.
 
+The one-hot is stored token-major over the local experts rounded up to 8, so no leading dimension of the GEMM is the receive's length. An `[E, N]` one-hot sends cuBLAS to an unaligned kernel at every receive off a multiple of 8 ([Multiples of 8](../reference/gpu-training-theory.md#multiples-of-8)): on one H200 at gpt-oss-20b's EP2 receives that kernel takes 0.59 ms where the token-major GEMM takes 0.18 ms, about 9 ms of a 2,048 × 6 step.
+
 On that gpt-oss-20b EP step the atomic-free path runs about 5× faster than the default backward, and board power rises from about 34% to about 56% of the limit. Plain FSDP with grouped GEMM runs about 1.65× faster. The loss curve is identical.
 
 ### The atomic-free gather-reduce permute
