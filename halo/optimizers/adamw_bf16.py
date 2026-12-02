@@ -64,9 +64,11 @@ _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
 _BLOCKS_PER_PROGRAM = 16
-# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped, the per-tensor scalars a program holds
-# across its blocks take 48, and an SM fits 5 programs instead of 8.
+# 64K registers over 2,048 threads, a lone tensor's launch's count. Uncapped on B200/B300, the per-tensor scalars a
+# program holds across its blocks take 48, and an SM fits 5 programs instead of 8.
 _ADAM_MAX_REGISTERS = 32
+# On H100/H200 the cap of 32 spills: at 48 the step over gpt-oss-20b's EP2 shard runs at 4.1 TB/s against 3.6.
+_ADAM_MAX_REGISTERS_BY_CAPABILITY = {(9, 0): 48}
 # Triton's launcher specializes an integer argument as divisible when it is a multiple of this, and a pointer
 # argument when its address is.
 _DIVISIBILITY = tl.constexpr(16)
@@ -287,6 +289,14 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
     return index, hparams, num_programs
 
 
+@functools.cache
+def _max_registers(device: torch.device) -> int:
+    """The interpreter steps host tensors and compiles nothing, so only a CUDA device has a capability to read."""
+    if device.type != "cuda":
+        return _ADAM_MAX_REGISTERS
+    return _ADAM_MAX_REGISTERS_BY_CAPABILITY.get(torch.cuda.get_device_capability(device), _ADAM_MAX_REGISTERS)
+
+
 def _launch_fused(
     updates: Sequence[_FusedUpdate],
     index: Tensor,
@@ -318,7 +328,7 @@ def _launch_fused(
         BLOCKS_PER_PROGRAM=_BLOCKS_PER_PROGRAM,
         BLOCK_SIZE=SR_BLOCK_SIZE,
         num_warps=_ADAM_NUM_WARPS,
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_max_registers(p.device),
         **_specialization(update.divisible for update in updates),
     )
 
