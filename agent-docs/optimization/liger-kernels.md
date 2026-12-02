@@ -154,7 +154,7 @@ over (`upstream_off`) a role upstream gets wrong for the family.
 | Qwen3.5 / 3.6 dense | `qwen3_5`, `qwen3_5_text` | RMSNorm, `Qwen3_5MLP`, FLCE | GDN gated norm → `fla` |
 | Qwen3.5 / 3.6 MoE | `qwen3_5_moe`, `qwen3_5_moe_text` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: shared-expert `Qwen3_5MoeMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
 | Qwen3-Next | `qwen3_next` | RMSNorm, FLCE | GDN gated norm → `fla`; takes over `swiglu`: dense + shared-expert `Qwen3NextMLP`, withholding upstream's [routed-expert swap](#routed-experts) |
-| GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm |
+| GptOss | `gpt_oss` | RoPE, FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`): `GptOssRMSNorm` multiplies its weight in fp32 before the cast back (Gemma's casting mode); upstream applies the llama-cast `LigerRMSNorm`, a bf16-ULP deviation on every norm. Under `cross_entropy`, the [trained-rows head](#trained-rows-head) |
 | Gemma 4 | `gemma4_text` (the `gemma4` wrapper resolves here) | FLCE | takes over RMSNorm with torch's fused `F.rms_norm` (`rms_norm_kernel="native"`: fp32 normalize and weight multiply, one cast; covers the weightless `with_scale=False` norms too). At [2048, 2816] bf16 on one B300 it runs fwd+bwd in 51 µs against LigerRMSNorm's gemma mode at 203 µs, and launches in 75 µs against 218 µs, with the same error against fp64. Takes over GeGLU: `Gemma4TextMLP` is the dense MLP every decoder layer keeps beside its experts, so the EP layer never replaces it; Halo's fused GLU probes its activation and survives EP, where upstream's swap is forced off |
 
 `delegates_to_upstream` makes that a build-time contract: the upstream applier is looked up in liger-kernel's
@@ -248,7 +248,7 @@ resolved applier's signature does not accept is dropped with a warning naming it
 | `rms_norm` | On | Fused RMS normalization. Also covers a family's gated (GDN) norm where its spec declares one, so one knob turns both norm kernels |
 | `swiglu` | On | Auto-off where the applier's own default is `False` (GptOss, whose upstream applier has no SwiGLU patch block; Qwen3-VL), and where an upstream applier's expert-FFN swap is replaced by an EP layer, which runs Halo's own fused GLU combine instead. A Halo spec patches the dense and shared-expert MLPs, which survive EP ([EP behavior](#ep--cp--tp--pp-behavior)). Forced off, even when requested, wherever upstream's swap would reach [routed experts Halo does not wrap](#routed-experts) |
 | `geglu` | On | Gemma 4. Served by Halo's spec on the always-on dense `Gemma4TextMLP`, which survives the EP layer, so it is not forced off under EP |
-| `cross_entropy` | On | Keeps logits for metrics. Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
+| `cross_entropy` | On | Keeps logits for metrics, bar the SFT training step of a family with a [trained-rows head](#trained-rows-head) (GptOss). Always Halo's scoped patch. Force-off under TP, CP and PP, and defaulted off when the config explicitly requests `fused_linear_cross_entropy` (the two are mutually exclusive; setting both explicitly raises) |
 | `fused_linear_cross_entropy` | Off (On for Zaya, DeepSeek-V4, GLM-4.7-Flash and text-only Nemotron-H) | Fuses lm_head + CE, no logits materialization. Mutually exclusive with `cross_entropy`. Force-off under TP and PP, [under a multimodal wrapper](#fused-loss-under-a-multimodal-wrapper) and on a prefix LM (PaliGemma, same section); under CP the [Ulysses wrapper](../parallelism/context-parallelism.md#fused-head-loss) runs it instead of the model's head |
 
 Precedence is generic defaults < per-model defaults < user keys, and user keys win except over the TP/CP
@@ -306,6 +306,21 @@ In eval, Liger's `lce_forward` defaults `skip_logits` to `self.training and labe
 `DistributedSFTTrainer.prediction_step` injects `skip_logits=True` on a loss-only eval batch carrying labels,
 unless something still needs real logits: CP mode, a subclass loss that reads `outputs.logits`, or a forward
 with no `skip_logits` parameter.
+
+### Trained-rows head
+
+Under `cross_entropy`, a family whose spec lists its `*ForCausalLM` in `trained_rows_head` (GptOss) honors the
+`skip_logits=True` the SFT training step passes. The head projects only the positions that carry a target, adds the
+router aux loss as the family's head does, and returns the loss and `token_accuracy` with `outputs.logits` `None`, so
+the training step logs no `entropy`, as under the fused loss. Any other call runs the family's own forward: one with no
+labels or no target, with `logits_to_keep`, `shift_labels` or DFT's token scaling, or asking for a tuple. The wrapper
+keeps the forward's signature, which has no `skip_logits`, so eval keeps its logits and metrics. Counting the rows is
+one host read per forward.
+
+The loss and gradients equal the full head's up to the order of the sums, as the cross-entropy and the GEMMs run over
+fewer rows. About a quarter of an UltraChat row is prompt. On one H200, gpt-oss-20b's head forward and backward with
+the step's metrics takes 91.6 ms at 2,048 × 6 and 62.9 ms at 8,192 × 1 over every position, and 68.0 ms and 49.8 ms
+over the trained ones, with a 5 GiB lower peak at 2,048 × 6.
 
 ### Known issue: metrics on fp32 logits
 
