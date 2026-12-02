@@ -14,12 +14,13 @@ from transformers import AutoConfig
 
 from halo.kernels.jit_cache import pin_liger_impls
 from halo.model_loading.liger.applier import LigerApplier, build_liger_appliers
-from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
+from halo.model_loading.liger.cross_entropy import TRAINED_ROWS_MARKER, patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.upstream_outputs import ensure_folded_output_classes
 from halo.models.attention.prefix_lm import has_prefix_lm_attention
 from halo.models.introspection.config_access import set_config_field_run_scoped, text_config
 from halo.models.introspection.model_classes import is_remote_code_class
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import wraps_experts
 from halo.runtime.ranks import is_global_main_process
@@ -109,13 +110,13 @@ def _toolkit_applier(model_type: str | None, applier) -> LigerApplier | None:
     return applier
 
 
-def has_trained_rows_head(model_config) -> bool:
-    """Whether the classes were patched with the trained-rows head: ``cross_entropy`` on for a family listing one."""
-    applied = getattr(model_config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
+def has_trained_rows_head(model) -> bool:
+    """Whether ``model`` was loaded with ``cross_entropy`` applied and its class's forward is the trained-rows head; a
+    family's other classes (sequence classification, the bare backbone) keep their own forward."""
+    applied = getattr(model.config, LIGER_APPLIED_CONFIG_ATTR, None) or {}
     if not applied.get("cross_entropy"):
         return False
-    toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
-    return toolkit is not None and bool(toolkit.spec.trained_rows_head)
+    return bool(getattr(type(base_transformers_model(model)).forward, TRAINED_ROWS_MARKER, False))
 
 
 def liger_ep_disables_fused_glu(needs_ep_layers: bool, model_config) -> bool:
@@ -474,7 +475,7 @@ def finalize_liger_after_direct_load(training_config, original_use_liger: bool, 
     the patches. A DFT run clears it under the trained-rows head, so TRL installs its own loss, which that head lacks."""
     if not original_use_liger:
         return
-    scores_trained_rows = has_trained_rows_head(model.config) and getattr(training_config, "loss_type", None) != "dft"
+    scores_trained_rows = has_trained_rows_head(model) and getattr(training_config, "loss_type", None) != "dft"
     if fused_loss_applied(model.config) or scores_trained_rows:
         training_config.use_liger_kernel = True
         training_config.liger_kernel_config = trl_reapplication_config(

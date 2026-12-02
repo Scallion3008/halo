@@ -242,6 +242,7 @@ _HEAD_KEYWORDS = ("labels", "logits_to_keep", *_LIGER_KEYWORDS)
 def _scores_trained_rows(model: nn.Module, args: tuple, kwargs: dict) -> bool:
     """Whether a call asks for the loss alone: ``skip_logits`` set for labels a forward shifts itself, every position
     kept and a dict returned. Given ``shift_labels`` and positional calls keep the full head."""
+    return_dict = kwargs.get("return_dict")
     return (
         not args
         and kwargs.get("skip_logits") is True
@@ -249,7 +250,7 @@ def _scores_trained_rows(model: nn.Module, args: tuple, kwargs: dict) -> bool:
         and kwargs.get("shift_labels") is None
         and isinstance(kwargs.get("logits_to_keep", 0), int)
         and kwargs.get("logits_to_keep", 0) == 0
-        and kwargs.get("return_dict", model.config.return_dict) is not False
+        and (model.config.return_dict if return_dict is None else return_dict) is not False
     )
 
 
@@ -262,8 +263,8 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
     router logits on, ``router_aux_loss_coef`` times ``load_balancing_loss_func``, with Liger's ``skip_logits`` honored:
     a call asking for the loss alone projects only the positions with a target and returns the token accuracy over
     them in place of the logits. A quarter of an SFT row is prompt, and its logits were the head's largest cost. Any
-    other call, or one with no target, runs ``forward`` without Liger's keywords; the wrapper keeps its signature.
-    Raises on DFT's ``use_token_scaling``, which neither head applies."""
+    other call runs ``forward`` without Liger's keywords; the wrapper keeps its signature. Raises on DFT's
+    ``use_token_scaling``, which neither head applies."""
 
     @functools.wraps(forward)
     def trained_rows_forward(self, *args, **kwargs):
@@ -276,10 +277,6 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
             return forward(self, *args, **_without_liger_keywords(kwargs))
         labels = kwargs["labels"]
         targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
-        # The one host read: the count of rows sizes the head's GEMMs.
-        rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
-        if rows.numel() == 0:
-            return forward(self, *args, **_without_liger_keywords(kwargs))
         return_token_accuracy = kwargs.get("return_token_accuracy", False)
         backbone_kwargs = {key: value for key, value in kwargs.items() if key not in _HEAD_KEYWORDS}
         output_router_logits = backbone_kwargs.pop("output_router_logits", None)
@@ -288,8 +285,19 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
 
         outputs = self.model(output_router_logits=output_router_logits, **backbone_kwargs)
         hidden_states = outputs.last_hidden_state
+        # The one host read, after the backbone so the step's launches run ahead of it: the count sizes the GEMMs.
+        rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
+        trained = rows.numel()
+        if trained == 0:
+            # Every position, as the family's head scores them, so the loss is its own: 0, or NaN with no item count.
+            rows = torch.arange(targets.numel(), device=targets.device)
         logits = self.lm_head(hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, rows))
         row_targets = targets.index_select(0, rows)
+        token_accuracy = None
+        if return_token_accuracy:
+            # Before the loss, as Liger's CE writes its gradient into fp32 logits.
+            with torch.no_grad():
+                token_accuracy = (logits.argmax(dim=-1) == row_targets).sum() / max(trained, 1)
         loss = self.loss_function(
             logits,
             None,
@@ -303,10 +311,6 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
                 outputs.router_logits, self.num_experts, self.num_experts_per_tok, kwargs.get("attention_mask")
             )
             loss = loss + self.router_aux_loss_coef * aux_loss.to(loss.device)
-        token_accuracy = None
-        if return_token_accuracy:
-            with torch.no_grad():
-                token_accuracy = (logits.argmax(dim=-1) == row_targets).float().mean()
 
         cache_name = resolve_cache_name(self.model.forward)
         return LigerMoeCausalLMOutputWithPast(

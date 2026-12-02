@@ -19,7 +19,11 @@ from transformers.utils import CONFIG_NAME
 from halo.checkpoint.config_export import save_model_config
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.applier import LigerApplier
-from halo.model_loading.liger.cross_entropy import _TORCH_CROSS_ENTROPY, liger_cross_entropy
+from halo.model_loading.liger.cross_entropy import (
+    _TORCH_CROSS_ENTROPY,
+    build_trained_rows_forward,
+    liger_cross_entropy,
+)
 from halo.model_loading.liger.dispatch import finalize_liger_after_direct_load
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.models.attention.gpt_oss_sinks import RESOLVED_SINKS_RESET_ATTR, SinksPolicy
@@ -611,6 +615,10 @@ def test_reapplication_hands_no_installed_upstream_applier_a_role_the_toolkit_ow
     assert not leaks, f"HF's re-application would run these toolkit-owned roles through upstream: {leaks}"
 
 
+class _TrainedRowsCausalLM(torch.nn.Module):
+    forward = build_trained_rows_forward(lambda self, **kwargs: kwargs, None)
+
+
 def test_finalize_keeps_flag_for_a_trained_rows_head():
     """The trainer passes ``skip_logits`` only under the flag, so clearing it would leave the head projecting every
     position; the toolkit-owned roles stay off in TRL's re-application."""
@@ -621,26 +629,28 @@ def test_finalize_keeps_flag_for_a_trained_rows_head():
         "rms_norm": True,
         "swiglu": False,
     }
-    model = types.SimpleNamespace(
-        config=types.SimpleNamespace(model_type="gpt_oss", text_config=None, _halo_liger_applied_config=applied)
-    )
+
+    def loaded(model_class, model_type="gpt_oss"):
+        model = model_class()
+        model.config = types.SimpleNamespace(
+            model_type=model_type, text_config=None, _halo_liger_applied_config=applied
+        )
+        return model
+
     training_config = _training_config(None)
-    finalize_liger_after_direct_load(training_config, True, model)
+    finalize_liger_after_direct_load(training_config, True, loaded(_TrainedRowsCausalLM))
     assert training_config.use_liger_kernel is True
     assert training_config.liger_kernel_config == {**applied, "cross_entropy": False, "rms_norm": False}
 
-    # A family whose spec lists no trained-rows head keeps the cleared flag under the same flags.
-    qwen = types.SimpleNamespace(
-        config=types.SimpleNamespace(model_type="qwen3_moe", text_config=None, _halo_liger_applied_config=applied)
-    )
+    # The family's sequence-classification or bare-backbone class keeps its own forward and the cleared flag.
     training_config = _training_config(None)
-    finalize_liger_after_direct_load(training_config, True, qwen)
+    finalize_liger_after_direct_load(training_config, True, loaded(torch.nn.Identity))
     assert training_config.use_liger_kernel is False
 
     # DFT keeps TRL's own loss, which TRL installs only with the flag off; the head scales no token.
     training_config = _training_config(None)
     training_config.loss_type = "dft"
-    finalize_liger_after_direct_load(training_config, True, model)
+    finalize_liger_after_direct_load(training_config, True, loaded(_TrainedRowsCausalLM))
     assert training_config.use_liger_kernel is False
 
 

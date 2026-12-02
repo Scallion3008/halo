@@ -98,7 +98,6 @@ LABELS = torch.tensor([[IGNORE, 5, 6, IGNORE]])
         ((), {"skip_logits": False}),
         ((), {"skip_logits": None}),
         ((), {"labels": None}),
-        ((), {"labels": torch.full((1, 4), IGNORE)}),
         ((), {"shift_labels": LABELS}),
         ((), {"logits_to_keep": 1}),
         ((), {"logits_to_keep": torch.tensor([2])}),
@@ -109,7 +108,6 @@ LABELS = torch.tensor([[IGNORE, 5, 6, IGNORE]])
         "no-skip",
         "skip-unset",
         "no-labels",
-        "no-target",
         "shift-labels",
         "kept-int",
         "kept-tensor",
@@ -134,6 +132,30 @@ def test_any_other_call_runs_the_family_forward_without_ligers_keywords(args, ov
     assert {key: id(value) for key, value in called_kwargs.items()} == {
         key: id(value) for key, value in kwargs.items() if key not in LIGER_FLAGS
     }
+
+
+def test_a_batch_with_no_target_gives_the_familys_loss():
+    """Counted after the backbone, so the head cannot hand the call back: it scores every position as the family's
+    does, and the accuracy over no target is 0 rather than NaN, which would poison the logged sum."""
+    model = _model()
+    inputs = {**_batch(model), "num_items_in_batch": torch.tensor(5)}
+    inputs["labels"] = torch.full_like(inputs["labels"], IGNORE)
+    family, family_grads = _loss_and_grads(FAMILY_FORWARD, model, inputs)
+    trained, trained_grads = _loss_and_grads(TRAINED_ROWS_FORWARD, model, {**inputs, **LIGER_FLAGS})
+    torch.testing.assert_close(trained.loss, family.loss, rtol=0, atol=0)
+    assert float(trained.token_accuracy) == 0
+    assert trained_grads.keys() == family_grads.keys()
+    for name, grad in trained_grads.items():
+        torch.testing.assert_close(grad, family_grads[name], rtol=0, atol=0, msg=name)
+
+
+def test_an_unset_return_dict_reads_the_config():
+    """PEFT passes ``return_dict=None``, which transformers resolves from the config."""
+    calls = []
+    forward = build_trained_rows_forward(lambda self, **kwargs: calls.append(kwargs), None)
+    host = types.SimpleNamespace(config=types.SimpleNamespace(return_dict=False))
+    forward(host, labels=LABELS, return_dict=None, **LIGER_FLAGS)
+    assert len(calls) == 1, "a tuple-returning config took the head's dict-only path"
 
 
 def test_token_scaling_is_refused():
