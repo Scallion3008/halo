@@ -39,7 +39,7 @@ description: ""
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: "a7d02b5d56f41fd53ab51a26f8fa7770c5405388"
+base_commit: "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
