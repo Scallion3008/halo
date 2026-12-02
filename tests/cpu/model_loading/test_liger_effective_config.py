@@ -637,6 +637,12 @@ def test_finalize_keeps_flag_for_a_trained_rows_head():
     finalize_liger_after_direct_load(training_config, True, qwen)
     assert training_config.use_liger_kernel is False
 
+    # DFT keeps TRL's own loss, which TRL installs only with the flag off; the head scales no token.
+    training_config = _training_config(None)
+    training_config.loss_type = "dft"
+    finalize_liger_after_direct_load(training_config, True, model)
+    assert training_config.use_liger_kernel is False
+
 
 def test_finalize_disables_flag_when_flce_forced_off():
     """The model returns real logits; keeping the flag would drop TRL onto the no-logits branches."""

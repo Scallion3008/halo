@@ -100,7 +100,6 @@ LABELS = torch.tensor([[IGNORE, 5, 6, IGNORE]])
         ((), {"labels": None}),
         ((), {"labels": torch.full((1, 4), IGNORE)}),
         ((), {"shift_labels": LABELS}),
-        ((), {"use_token_scaling": True}),
         ((), {"logits_to_keep": 1}),
         ((), {"logits_to_keep": torch.tensor([2])}),
         ((), {"return_dict": False}),
@@ -112,14 +111,14 @@ LABELS = torch.tensor([[IGNORE, 5, 6, IGNORE]])
         "no-labels",
         "no-target",
         "shift-labels",
-        "dft-scaling",
         "kept-int",
         "kept-tensor",
         "tuple-return",
         "positional",
     ],
 )
-def test_any_other_call_runs_the_family_forward_as_given(args, overrides):
+def test_any_other_call_runs_the_family_forward_without_ligers_keywords(args, overrides):
+    """The family forward declares none of Liger's keywords and would hand them on to the backbone."""
     calls = []
 
     def family_forward(self, *args, **kwargs):
@@ -133,8 +132,15 @@ def test_any_other_call_runs_the_family_forward_as_given(args, overrides):
     [(called_self, called_args, called_kwargs)] = calls
     assert called_self is host and called_args == args
     assert {key: id(value) for key, value in called_kwargs.items()} == {
-        key: id(value) for key, value in kwargs.items()
+        key: id(value) for key, value in kwargs.items() if key not in LIGER_FLAGS
     }
+
+
+def test_token_scaling_is_refused():
+    """DFT's scaling would otherwise be dropped on the way to a forward that never applies it."""
+    forward = build_trained_rows_forward(FAMILY_FORWARD, modeling_gpt_oss.load_balancing_loss_func)
+    with pytest.raises(ValueError, match="use_token_scaling"):
+        forward(types.SimpleNamespace(), labels=LABELS, **{**LIGER_FLAGS, "use_token_scaling": True})
 
 
 def _family_module(forward_module: str) -> types.ModuleType:

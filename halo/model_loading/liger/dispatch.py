@@ -471,10 +471,11 @@ def finalize_liger_after_direct_load(training_config, original_use_liger: bool, 
     """Reconcile TRL's ``use_liger_kernel`` after a direct load applied Liger. Under FLCE the model returns no logits,
     so the flag stays on (or TRL slices ``None``) with the applied config pinned, as it does under a trained-rows head,
     which the trainer asks to skip the logits only under the flag; otherwise it clears, so TRL does not re-apply over
-    the patches."""
+    the patches. A DFT run clears it under the trained-rows head, so TRL installs its own loss, which that head lacks."""
     if not original_use_liger:
         return
-    if fused_loss_applied(model.config) or has_trained_rows_head(model.config):
+    scores_trained_rows = has_trained_rows_head(model.config) and getattr(training_config, "loss_type", None) != "dft"
+    if fused_loss_applied(model.config) or scores_trained_rows:
         training_config.use_liger_kernel = True
         training_config.liger_kernel_config = trl_reapplication_config(
             model.config, getattr(model.config, LIGER_APPLIED_CONFIG_ATTR)

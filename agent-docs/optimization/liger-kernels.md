@@ -312,10 +312,11 @@ with no `skip_logits` parameter.
 Under `cross_entropy`, a family whose spec lists its `*ForCausalLM` in `trained_rows_head` (GptOss) honors the
 `skip_logits=True` the SFT training step passes. The head projects only the positions that carry a target, adds the
 router aux loss as the family's head does, and returns the loss and `token_accuracy` with `outputs.logits` `None`, so
-the training step logs no `entropy`, as under the fused loss. Any other call runs the family's own forward: one with no
-labels or no target, with `logits_to_keep`, `shift_labels` or DFT's token scaling, or asking for a tuple. The trainer
-asks for the loss alone only under TRL's `use_liger_kernel`, which the load keeps on for such a model as it does under
-the fused loss. A loss-only eval, where transformers' `Trainer` passes `skip_logits=True` too, takes the same path and
+the training step logs no `entropy`, as under the fused loss. Any other call runs the family's own forward without
+Liger's keywords: one with no labels or no target, with `logits_to_keep` or `shift_labels`, or asking for a tuple. The
+trainer asks for the loss alone only under TRL's `use_liger_kernel`, which the load keeps on for such a model as it does
+under the fused loss, bar a DFT run: TRL installs its DFT loss only with the flag off, and the head scales no token, so
+it raises on `use_token_scaling`. A loss-only eval, where transformers' `Trainer` passes `skip_logits=True` too, takes the same path and
 logs no `entropy` either; an eval with a `compute_metrics` keeps its logits. Counting the rows is one host read per
 forward.
 

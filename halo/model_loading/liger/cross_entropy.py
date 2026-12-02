@@ -233,23 +233,28 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
 
 # Set on a forward :func:`build_trained_rows_forward` returns, so a second application leaves it as it is.
 TRAINED_ROWS_MARKER = "_halo_trained_rows_head"
+# Liger's forward keywords, which the family's own forward does not take.
+_LIGER_KEYWORDS = ("skip_logits", "return_token_accuracy", "use_token_scaling")
 # The keywords the head reads; the backbone takes every other one, as the family's own forward passes it.
-_HEAD_KEYWORDS = ("labels", "skip_logits", "return_token_accuracy", "use_token_scaling", "logits_to_keep")
+_HEAD_KEYWORDS = ("labels", "logits_to_keep", *_LIGER_KEYWORDS)
 
 
 def _scores_trained_rows(model: nn.Module, args: tuple, kwargs: dict) -> bool:
     """Whether a call asks for the loss alone: ``skip_logits`` set for labels a forward shifts itself, every position
-    kept and a dict returned. DFT's token scaling, given ``shift_labels`` and positional calls keep the full head."""
+    kept and a dict returned. Given ``shift_labels`` and positional calls keep the full head."""
     return (
         not args
         and kwargs.get("skip_logits") is True
         and kwargs.get("labels") is not None
         and kwargs.get("shift_labels") is None
-        and not kwargs.get("use_token_scaling")
         and isinstance(kwargs.get("logits_to_keep", 0), int)
         and kwargs.get("logits_to_keep", 0) == 0
         and kwargs.get("return_dict", model.config.return_dict) is not False
     )
+
+
+def _without_liger_keywords(kwargs: dict) -> dict:
+    return {key: value for key, value in kwargs.items() if key not in _LIGER_KEYWORDS}
 
 
 def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Callable) -> Callable:
@@ -257,18 +262,24 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
     router logits on, ``router_aux_loss_coef`` times ``load_balancing_loss_func``, with Liger's ``skip_logits`` honored:
     a call asking for the loss alone projects only the positions with a target and returns the token accuracy over
     them in place of the logits. A quarter of an SFT row is prompt, and its logits were the head's largest cost. Any
-    other call, or one with no target, runs ``forward``; the wrapper keeps its signature."""
+    other call, or one with no target, runs ``forward`` without Liger's keywords; the wrapper keeps its signature.
+    Raises on DFT's ``use_token_scaling``, which neither head applies."""
 
     @functools.wraps(forward)
     def trained_rows_forward(self, *args, **kwargs):
+        if kwargs.get("use_token_scaling"):
+            raise ValueError(
+                "use_token_scaling (TRL's DFT loss) reached a trained-rows head, which scales no token's loss. A DFT "
+                "run keeps TRL's own loss: finalize_liger_after_direct_load leaves use_liger_kernel off for it."
+            )
         if not _scores_trained_rows(self, args, kwargs):
-            return forward(self, *args, **kwargs)
+            return forward(self, *args, **_without_liger_keywords(kwargs))
         labels = kwargs["labels"]
         targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
         # The one host read: the count of rows sizes the head's GEMMs.
         rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
         if rows.numel() == 0:
-            return forward(self, *args, **kwargs)
+            return forward(self, *args, **_without_liger_keywords(kwargs))
         return_token_accuracy = kwargs.get("return_token_accuracy", False)
         backbone_kwargs = {key: value for key, value in kwargs.items() if key not in _HEAD_KEYWORDS}
         output_router_logits = backbone_kwargs.pop("output_router_logits", None)
