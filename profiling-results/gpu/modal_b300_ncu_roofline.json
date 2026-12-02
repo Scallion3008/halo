@@ -1,0 +1,2321 @@
+{
+  "gpu_name": "NVIDIA B300 SXM6 AC",
+  "capability": [
+    10,
+    3
+  ],
+  "targets": {
+    "nemotron_mamba_scan_4k": {
+      "status": "ok",
+      "elapsed_s": 60.8,
+      "kernels_profiled": 35,
+      "top_kernels": [
+        {
+          "id": 28,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<float, float, float, binary_internal::MulFunctor<float>>>(at::TensorIterat",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994725522.33",
+            "Memory Throughput (%)": "78.90",
+            "DRAM Throughput (%)": "31.67",
+            "Duration (ns)": "156224",
+            "L1/TEX Cache Throughput (%)": "81.42",
+            "L2 Cache Throughput (%)": "25.99",
+            "Compute (SM) Throughput (%)": "29.01",
+            "Average DRAM Active Cycles (cycle)": "185312.62",
+            "Total DRAM Elapsed Cycles (cycle)": "39940608"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the L1 bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes trans"
+          ]
+        },
+        {
+          "id": 29,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994826784.47",
+            "Memory Throughput (%)": "84.44",
+            "DRAM Throughput (%)": "22.25",
+            "Duration (ns)": "137632",
+            "L1/TEX Cache Throughput (%)": "92.02",
+            "L2 Cache Throughput (%)": "70.31",
+            "Compute (SM) Throughput (%)": "33.05",
+            "Average DRAM Active Cycles (cycle)": "114669.88",
+            "Total DRAM Elapsed Cycles (cycle)": "35188224"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 31,
+          "kernel": "cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_64x32x16_1x1x1_3_nnn_align1_bias_f32_relu",
+          "grid": "(1, 4, 2048)",
+          "block": "(64, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993684210.53",
+            "Memory Throughput (%)": "72.51",
+            "DRAM Throughput (%)": "30.40",
+            "Duration (ns)": "106400",
+            "L1/TEX Cache Throughput (%)": "76.03",
+            "L2 Cache Throughput (%)": "19.11",
+            "Compute (SM) Throughput (%)": "62.21",
+            "Average DRAM Active Cycles (cycle)": "121109.88",
+            "Total DRAM Elapsed Cycles (cycle)": "27195392"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the L1 bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes trans"
+          ]
+        },
+        {
+          "id": 22,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::<unnamed>::masked_fill_kernel(at::TensorIterator &, const c10::Scalar &)::[lambda() (ins",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994069681.25",
+            "Memory Throughput (%)": "31.58",
+            "DRAM Throughput (%)": "31.58",
+            "Duration (ns)": "86336",
+            "L1/TEX Cache Throughput (%)": "21.03",
+            "L2 Cache Throughput (%)": "17.27",
+            "Compute (SM) Throughput (%)": "52.83",
+            "Average DRAM Active Cycles (cycle)": "102107.25",
+            "Total DRAM Elapsed Cycles (cycle)": "22069248"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 17,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::<unnamed>::masked_fill_kernel(at::TensorIterator &, const c10::Scalar &)::[lambda() (ins",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993055555.56",
+            "Memory Throughput (%)": "31.80",
+            "DRAM Throughput (%)": "31.80",
+            "Duration (ns)": "85824",
+            "L1/TEX Cache Throughput (%)": "21.06",
+            "L2 Cache Throughput (%)": "17.33",
+            "Compute (SM) Throughput (%)": "53.90",
+            "Average DRAM Active Cycles (cycle)": "102171.62",
+            "Total DRAM Elapsed Cycles (cycle)": "21932800"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 27,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3992972302.60",
+            "Memory Throughput (%)": "26.14",
+            "DRAM Throughput (%)": "15.42",
+            "Duration (ns)": "77408",
+            "L1/TEX Cache Throughput (%)": "27.32",
+            "L2 Cache Throughput (%)": "18.53",
+            "Compute (SM) Throughput (%)": "75.91",
+            "Average DRAM Active Cycles (cycle)": "44672.50",
+            "Total DRAM Elapsed Cycles (cycle)": "19781632"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 18,
+          "kernel": "void at::tensor_kernel_scan_outer_dim<float, unsigned int, std::plus<float>>(T1 *, const T1 *, unsigned int, unsigned int, unsigned int, T1, T3)",
+          "grid": "(2048, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993491250.53",
+            "Memory Throughput (%)": "39.26",
+            "DRAM Throughput (%)": "39.26",
+            "Duration (ns)": "74976",
+            "L1/TEX Cache Throughput (%)": "25.22",
+            "L2 Cache Throughput (%)": "20.02",
+            "Compute (SM) Throughput (%)": "9.46",
+            "Average DRAM Active Cycles (cycle)": "110208.88",
+            "Total DRAM Elapsed Cycles (cycle)": "19162624"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.86 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        },
+        {
+          "id": 16,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993324432.58",
+            "Memory Throughput (%)": "20.44",
+            "DRAM Throughput (%)": "13.73",
+            "Duration (ns)": "71904",
+            "L1/TEX Cache Throughput (%)": "21.74",
+            "L2 Cache Throughput (%)": "17.20",
+            "Compute (SM) Throughput (%)": "66.22",
+            "Average DRAM Active Cycles (cycle)": "36964.88",
+            "Total DRAM Elapsed Cycles (cycle)": "18376704"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 30,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(65536, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3992866407.26",
+            "Memory Throughput (%)": "24.65",
+            "DRAM Throughput (%)": "24.65",
+            "Duration (ns)": "49344",
+            "L1/TEX Cache Throughput (%)": "19.05",
+            "L2 Cache Throughput (%)": "14.89",
+            "Compute (SM) Throughput (%)": "52.26",
+            "Average DRAM Active Cycles (cycle)": "45536.88",
+            "Total DRAM Elapsed Cycles (cycle)": "12609536"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 34,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<float, float, float, binary_internal::MulFunctor<float>>>(at::TensorIterat",
+          "grid": "(65536, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993991989.32",
+            "Memory Throughput (%)": "25.84",
+            "DRAM Throughput (%)": "25.84",
+            "Duration (ns)": "47936",
+            "L1/TEX Cache Throughput (%)": "21.23",
+            "L2 Cache Throughput (%)": "16.76",
+            "Compute (SM) Throughput (%)": "59.78",
+            "Average DRAM Active Cycles (cycle)": "46374.38",
+            "Total DRAM Elapsed Cycles (cycle)": "12253184"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 6,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<float, float, float, binary_internal::MulFunctor<float>>>(at::TensorIterat",
+          "grid": "(65536, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3991729195.09",
+            "Memory Throughput (%)": "26.01",
+            "DRAM Throughput (%)": "26.01",
+            "Duration (ns)": "46912",
+            "L1/TEX Cache Throughput (%)": "19.79",
+            "L2 Cache Throughput (%)": "15.69",
+            "Compute (SM) Throughput (%)": "61.18",
+            "Average DRAM Active Cycles (cycle)": "45665.75",
+            "Total DRAM Elapsed Cycles (cycle)": "11984640"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 7,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::BinaryFunctor<float, float, float, binary_internal::MulFunctor<float>>>(at::TensorIterat",
+          "grid": "(65536, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3989928057.55",
+            "Memory Throughput (%)": "27.92",
+            "DRAM Throughput (%)": "27.92",
+            "Duration (ns)": "44480",
+            "L1/TEX Cache Throughput (%)": "20.86",
+            "L2 Cache Throughput (%)": "16.93",
+            "Compute (SM) Throughput (%)": "50.60",
+            "Average DRAM Active Cycles (cycle)": "46449.38",
+            "Total DRAM Elapsed Cycles (cycle)": "11358208"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(32768, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3991720662.35",
+            "Memory Throughput (%)": "19.13",
+            "DRAM Throughput (%)": "13.62",
+            "Duration (ns)": "44448",
+            "L1/TEX Cache Throughput (%)": "20.82",
+            "L2 Cache Throughput (%)": "16.22",
+            "Compute (SM) Throughput (%)": "53.31",
+            "Average DRAM Active Cycles (cycle)": "22653.38",
+            "Total DRAM Elapsed Cycles (cycle)": "11355136"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 23,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::exp_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 2)]::",
+          "grid": "(32768, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3991593886.46",
+            "Memory Throughput (%)": "76.30",
+            "DRAM Throughput (%)": "76.30",
+            "Duration (ns)": "36640",
+            "L1/TEX Cache Throughput (%)": "48.69",
+            "L2 Cache Throughput (%)": "41.17",
+            "Compute (SM) Throughput (%)": "25.96",
+            "Average DRAM Active Cycles (cycle)": "104618.38",
+            "Total DRAM Elapsed Cycles (cycle)": "9360128"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the DRAM bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes tra",
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 7.29% above the average, while the minimum instance value is 49.79% below the average."
+          ]
+        },
+        {
+          "id": 26,
+          "kernel": "cutlass3x_sm100_simt_sgemm_f32_f32_f32_f32_f32_64x32x16_1x1x1_3_nnn_align1_bias_f32_relu",
+          "grid": "(2, 4, 256)",
+          "block": "(64, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3991292938.93",
+            "Memory Throughput (%)": "53.92",
+            "DRAM Throughput (%)": "13.07",
+            "Duration (ns)": "33536",
+            "L1/TEX Cache Throughput (%)": "71.77",
+            "L2 Cache Throughput (%)": "12.12",
+            "Compute (SM) Throughput (%)": "46.58",
+            "Average DRAM Active Cycles (cycle)": "16404.25",
+            "Total DRAM Elapsed Cycles (cycle)": "8566528"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 11.38% above the average, while the minimum instance value is 13.54% below the average.",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Additionally, other SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum"
+          ]
+        }
+      ]
+    },
+    "nemotron_moe_grouped_gemm_4k": {
+      "status": "ok",
+      "elapsed_s": 19.94,
+      "kernels_profiled": 15,
+      "top_kernels": [
+        {
+          "id": 14,
+          "kernel": "void cutlass::device_kernel<cuda::enable_3x_kernel_for_sm10<gemm::GemmUniversal<gemm::GroupProblemShape<cute::tuple<int, int, int>>, gemm::CollectiveMma<gemm::M",
+          "grid": "(148, 1, 1)",
+          "block": "(384, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3992522432.70",
+            "Memory Throughput (%)": "35.00",
+            "DRAM Throughput (%)": "27.55",
+            "Duration (ns)": "64192",
+            "L1/TEX Cache Throughput (%)": "46.03",
+            "L2 Cache Throughput (%)": "30.88",
+            "Compute (SM) Throughput (%)": "22.68",
+            "Average DRAM Active Cycles (cycle)": "66185.62",
+            "Total DRAM Elapsed Cycles (cycle)": "16402432"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much higher number of active cycles than the average number of active cycles. Additionally, other SMs have a much lower number of active cycles than the average number of active cycles. Maximum ins",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Additionally, other SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum"
+          ]
+        },
+        {
+          "id": 7,
+          "kernel": "void cutlass::device_kernel<cuda::enable_3x_kernel_for_sm10<gemm::GemmUniversal<gemm::GroupProblemShape<cute::tuple<int, int, int>>, gemm::CollectiveMma<gemm::M",
+          "grid": "(148, 1, 1)",
+          "block": "(384, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993733681.46",
+            "Memory Throughput (%)": "40.88",
+            "DRAM Throughput (%)": "28.80",
+            "Duration (ns)": "61280",
+            "L1/TEX Cache Throughput (%)": "46.48",
+            "L2 Cache Throughput (%)": "32.32",
+            "Compute (SM) Throughput (%)": "26.46",
+            "Average DRAM Active Cycles (cycle)": "66069.25",
+            "Total DRAM Elapsed Cycles (cycle)": "15663104"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much higher number of active cycles than the average number of active cycles. Additionally, other SMs have a much lower number of active cycles than the average number of active cycles. Maximum ins",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Additionally, other SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum"
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void cutlass::device_kernel<cuda::enable_3x_kernel_for_sm10<gemm::GemmUniversal<gemm::GroupProblemShape<cute::tuple<int, int, int>>, gemm::CollectiveMma<gemm::M",
+          "grid": "(148, 1, 1)",
+          "block": "(384, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3987377543.33",
+            "Memory Throughput (%)": "55.20",
+            "DRAM Throughput (%)": "55.20",
+            "Duration (ns)": "42464",
+            "L1/TEX Cache Throughput (%)": "34.15",
+            "L2 Cache Throughput (%)": "36.42",
+            "Compute (SM) Throughput (%)": "46.13",
+            "Average DRAM Active Cycles (cycle)": "87625.75",
+            "Total DRAM Elapsed Cycles (cycle)": "10836480"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 18.09% above the average, while the minimum instance value is 13.52% below the average.",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 16.94% above the average, while the minimum instance value is 12.75% below the average."
+          ]
+        },
+        {
+          "id": 9,
+          "kernel": "void cutlass::device_kernel<cuda::enable_3x_kernel_for_sm10<gemm::GemmUniversal<gemm::GroupProblemShape<cute::tuple<int, int, int>>, gemm::CollectiveMma<gemm::M",
+          "grid": "(148, 1, 1)",
+          "block": "(384, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993911719.94",
+            "Memory Throughput (%)": "56.10",
+            "DRAM Throughput (%)": "56.10",
+            "Duration (ns)": "42048",
+            "L1/TEX Cache Throughput (%)": "32.48",
+            "L2 Cache Throughput (%)": "37.81",
+            "Compute (SM) Throughput (%)": "41.51",
+            "Average DRAM Active Cycles (cycle)": "88328.62",
+            "Total DRAM Elapsed Cycles (cycle)": "10747904"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 12.64% above the average, while the minimum instance value is 30.42% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 12.90% above the average, while the minimum instance value is 30.64% below the average."
+          ]
+        },
+        {
+          "id": 1,
+          "kernel": "void cutlass::device_kernel<cuda::enable_3x_kernel_for_sm10<gemm::GemmUniversal<gemm::GroupProblemShape<cute::tuple<int, int, int>>, gemm::CollectiveMma<gemm::M",
+          "grid": "(148, 1, 1)",
+          "block": "(384, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3992304656.67",
+            "Memory Throughput (%)": "58.45",
+            "DRAM Throughput (%)": "58.45",
+            "Duration (ns)": "40544",
+            "L1/TEX Cache Throughput (%)": "33.02",
+            "L2 Cache Throughput (%)": "39.28",
+            "Compute (SM) Throughput (%)": "51.61",
+            "Average DRAM Active Cycles (cycle)": "88689.75",
+            "Total DRAM Elapsed Cycles (cycle)": "10359296"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 12.75% above the average, while the minimum instance value is 29.92% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 12.93% above the average, while the minimum instance value is 30.13% below the average."
+          ]
+        },
+        {
+          "id": 11,
+          "kernel": "void native::vectorized_elementwise_kernel<8, native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array",
+          "grid": "(5568, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3975585937.50",
+            "Memory Throughput (%)": "36.48",
+            "DRAM Throughput (%)": "36.48",
+            "Duration (ns)": "8192",
+            "L1/TEX Cache Throughput (%)": "32.56",
+            "L2 Cache Throughput (%)": "24.45",
+            "Compute (SM) Throughput (%)": "13.05",
+            "Average DRAM Active Cycles (cycle)": "11139.62",
+            "Total DRAM Elapsed Cycles (cycle)": "2084352"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 8.65% above the average, while the minimum instance value is 5.52% below the average."
+          ]
+        },
+        {
+          "id": 12,
+          "kernel": "void native::vectorized_elementwise_kernel<8, native::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, void native::<unnamed>::threshold_kernel_impl<c",
+          "grid": "(5568, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3964705882.35",
+            "Memory Throughput (%)": "36.73",
+            "DRAM Throughput (%)": "36.73",
+            "Duration (ns)": "8160",
+            "L1/TEX Cache Throughput (%)": "33.16",
+            "L2 Cache Throughput (%)": "24.55",
+            "Compute (SM) Throughput (%)": "13.96",
+            "Average DRAM Active Cycles (cycle)": "11139.25",
+            "Total DRAM Elapsed Cycles (cycle)": "2070528"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 16.16% above the average, while the minimum instance value is 5.07% below the average."
+          ]
+        },
+        {
+          "id": 2,
+          "kernel": "void native::vectorized_elementwise_kernel<8, native::<unnamed>::launch_clamp_scalar(TensorIteratorBase &, c10::Scalar, c10::Scalar, native::ClampLimits)::[lamb",
+          "grid": "(5568, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3979729729.73",
+            "Memory Throughput (%)": "21.03",
+            "DRAM Throughput (%)": "21.03",
+            "Duration (ns)": "7104",
+            "L1/TEX Cache Throughput (%)": "35.44",
+            "L2 Cache Throughput (%)": "18.31",
+            "Compute (SM) Throughput (%)": "22.52",
+            "Average DRAM Active Cycles (cycle)": "5574",
+            "Total DRAM Elapsed Cycles (cycle)": "1809408"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 10.70% above the average, while the minimum instance value is 7.31% below the average."
+          ]
+        },
+        {
+          "id": 10,
+          "kernel": "void native::vectorized_elementwise_kernel<8, native::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array",
+          "grid": "(5568, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3964772727.27",
+            "Memory Throughput (%)": "21.29",
+            "DRAM Throughput (%)": "21.29",
+            "Duration (ns)": "7040",
+            "L1/TEX Cache Throughput (%)": "41.29",
+            "L2 Cache Throughput (%)": "18.54",
+            "Compute (SM) Throughput (%)": "5.59",
+            "Average DRAM Active Cycles (cycle)": "5570.75",
+            "Total DRAM Elapsed Cycles (cycle)": "1786368"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 10.49% above the average, while the minimum instance value is 4.36% below the average."
+          ]
+        },
+        {
+          "id": 3,
+          "kernel": "void native::vectorized_elementwise_kernel<8, void native::<unnamed>::pow_tensor_scalar_kernel_impl<c10::BFloat16, c10::BFloat16>(TensorIteratorBase &, T2)::[la",
+          "grid": "(5568, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3981220657.28",
+            "Memory Throughput (%)": "21.90",
+            "DRAM Throughput (%)": "21.90",
+            "Duration (ns)": "6816",
+            "L1/TEX Cache Throughput (%)": "41.67",
+            "L2 Cache Throughput (%)": "19.02",
+            "Compute (SM) Throughput (%)": "6.89",
+            "Average DRAM Active Cycles (cycle)": "5570.62",
+            "Total DRAM Elapsed Cycles (cycle)": "1736704"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 11.82% above the average, while the minimum instance value is 6.37% below the average."
+          ]
+        },
+        {
+          "id": 8,
+          "kernel": "void cuda::prepare_grouped_gemm_data<cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, cute::tuple<int, int, int>, cute::tuple<long, cute::C",
+          "grid": "(1, 1, 1)",
+          "block": "(16, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3944444444.44",
+            "Memory Throughput (%)": "2.52",
+            "DRAM Throughput (%)": "0.03",
+            "Duration (ns)": "4608",
+            "L1/TEX Cache Throughput (%)": "45.35",
+            "L2 Cache Throughput (%)": "0.25",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "5.62",
+            "Total DRAM Elapsed Cycles (cycle)": "1163264"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        },
+        {
+          "id": 6,
+          "kernel": "void cuda::prepare_grouped_gemm_data<cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, cute::tuple<int, int, int>, cute::tuple<cute::C<1>, l",
+          "grid": "(1, 1, 1)",
+          "block": "(16, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3947552447.55",
+            "Memory Throughput (%)": "2.52",
+            "DRAM Throughput (%)": "0.03",
+            "Duration (ns)": "4576",
+            "L1/TEX Cache Throughput (%)": "38.72",
+            "L2 Cache Throughput (%)": "0.25",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "5.50",
+            "Total DRAM Elapsed Cycles (cycle)": "1156096"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        },
+        {
+          "id": 13,
+          "kernel": "void cuda::prepare_grouped_gemm_data<cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, cute::tuple<int, int, int>, cute::tuple<cute::C<1>, l",
+          "grid": "(1, 1, 1)",
+          "block": "(16, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3943661971.83",
+            "Memory Throughput (%)": "2.57",
+            "DRAM Throughput (%)": "0.03",
+            "Duration (ns)": "4544",
+            "L1/TEX Cache Throughput (%)": "40.33",
+            "L2 Cache Throughput (%)": "0.26",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "5.50",
+            "Total DRAM Elapsed Cycles (cycle)": "1146880"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        },
+        {
+          "id": 4,
+          "kernel": "void cuda::prepare_grouped_gemm_data<cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, cute::tuple<int, int, int>, cute::tuple<long, cute::C",
+          "grid": "(1, 1, 1)",
+          "block": "(16, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3943840579.71",
+            "Memory Throughput (%)": "2.62",
+            "DRAM Throughput (%)": "0.03",
+            "Duration (ns)": "4416",
+            "L1/TEX Cache Throughput (%)": "39.36",
+            "L2 Cache Throughput (%)": "0.26",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "5.62",
+            "Total DRAM Elapsed Cycles (cycle)": "1114624"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        },
+        {
+          "id": 0,
+          "kernel": "void cuda::prepare_grouped_gemm_data<cutlass::bfloat16_t, cutlass::bfloat16_t, cutlass::bfloat16_t, float, cute::tuple<int, int, int>, cute::tuple<long, cute::C",
+          "grid": "(1, 1, 1)",
+          "block": "(16, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3952425373.13",
+            "Memory Throughput (%)": "2.72",
+            "DRAM Throughput (%)": "0.03",
+            "Duration (ns)": "4288",
+            "L1/TEX Cache Throughput (%)": "42.65",
+            "L2 Cache Throughput (%)": "0.27",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "5.38",
+            "Total DRAM Elapsed Cycles (cycle)": "1084672"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        }
+      ]
+    },
+    "gemma4_global_attn_4k": {
+      "status": "ok",
+      "elapsed_s": 34.71,
+      "kernels_profiled": 20,
+      "top_kernels": [
+        {
+          "id": 5,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxForwardReg<float, float, float, at::<unnamed>::SoftMaxForwardEpilogue, long, 4>(T3 *, const T1 *, T5)",
+          "grid": "(65536, 1, 1)",
+          "block": "(1024, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995906851.06",
+            "Memory Throughput (%)": "19.46",
+            "DRAM Throughput (%)": "19.46",
+            "Duration (ns)": "1409184",
+            "L1/TEX Cache Throughput (%)": "14.50",
+            "L2 Cache Throughput (%)": "8.96",
+            "Compute (SM) Throughput (%)": "81.76",
+            "Average DRAM Active Cycles (cycle)": "1027492.88",
+            "Total DRAM Elapsed Cycles (cycle)": "360381952"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 15,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::<unnamed>::masked_fill_kernel(at::TensorIterator &, const c10::Scalar &)::[lambda() (ins",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995706301.97",
+            "Memory Throughput (%)": "40.79",
+            "DRAM Throughput (%)": "40.79",
+            "Duration (ns)": "704288",
+            "L1/TEX Cache Throughput (%)": "22.39",
+            "L2 Cache Throughput (%)": "19.66",
+            "Compute (SM) Throughput (%)": "52.57",
+            "Average DRAM Active Cycles (cycle)": "1076024",
+            "Total DRAM Elapsed Cycles (cycle)": "180104192"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 4,
+          "kernel": "void at::elementwise_kernel<128, 2, void at::gpu_kernel_impl_nocast<at::<unnamed>::masked_fill_kernel(at::TensorIterator &, const c10::Scalar &)::[lambda() (ins",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995770804.91",
+            "Memory Throughput (%)": "40.84",
+            "DRAM Throughput (%)": "40.84",
+            "Duration (ns)": "703680",
+            "L1/TEX Cache Throughput (%)": "22.36",
+            "L2 Cache Throughput (%)": "19.68",
+            "Compute (SM) Throughput (%)": "52.55",
+            "Average DRAM Active Cycles (cycle)": "1076656.75",
+            "Total DRAM Elapsed Cycles (cycle)": "179951616"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 12,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(524288, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995693779.90",
+            "Memory Throughput (%)": "30.30",
+            "DRAM Throughput (%)": "30.30",
+            "Duration (ns)": "668800",
+            "L1/TEX Cache Throughput (%)": "20.08",
+            "L2 Cache Throughput (%)": "16.89",
+            "Compute (SM) Throughput (%)": "55.75",
+            "Average DRAM Active Cycles (cycle)": "759096.38",
+            "Total DRAM Elapsed Cycles (cycle)": "171028480"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 14,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxBackwardSmem<4, float, float, float, at::<unnamed>::SoftMaxBackwardEpilogue>(T2 *, const T4 *, const T4 *, long)",
+          "grid": "(65536, 1, 1)",
+          "block": "(512, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995708885.86",
+            "Memory Throughput (%)": "80.58",
+            "DRAM Throughput (%)": "80.58",
+            "Duration (ns)": "516416",
+            "L1/TEX Cache Throughput (%)": "38.76",
+            "L2 Cache Throughput (%)": "37.96",
+            "Compute (SM) Throughput (%)": "22.28",
+            "Average DRAM Active Cycles (cycle)": "1558877",
+            "Total DRAM Elapsed Cycles (cycle)": "132060672"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 13,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::BinaryFunctor<float, float, float, binary_internal::MulFunctor<float>>, std::array<char *, 3>>(int, T2, T3)",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995481502.40",
+            "Memory Throughput (%)": "91.59",
+            "DRAM Throughput (%)": "91.59",
+            "Duration (ns)": "453248",
+            "L1/TEX Cache Throughput (%)": "31.39",
+            "L2 Cache Throughput (%)": "43.33",
+            "Compute (SM) Throughput (%)": "7.71",
+            "Average DRAM Active Cycles (cycle)": "1554967.88",
+            "Total DRAM Elapsed Cycles (cycle)": "115900416"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.43% above the average, while the minimum instance value is 46.84% below the average."
+          ]
+        },
+        {
+          "id": 0,
+          "kernel": "nvjet_sm103_tss_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(8192, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995190380.76",
+            "Memory Throughput (%)": "65.32",
+            "DRAM Throughput (%)": "59.64",
+            "Duration (ns)": "239520",
+            "L1/TEX Cache Throughput (%)": "67.22",
+            "L2 Cache Throughput (%)": "54.80",
+            "Compute (SM) Throughput (%)": "52.53",
+            "Average DRAM Active Cycles (cycle)": "535012.38",
+            "Total DRAM Elapsed Cycles (cycle)": "61243392"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the L1 bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes trans"
+          ]
+        },
+        {
+          "id": 16,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char *, 2>>(int, T2,",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995454867.01",
+            "Memory Throughput (%)": "90.50",
+            "DRAM Throughput (%)": "90.50",
+            "Duration (ns)": "226176",
+            "L1/TEX Cache Throughput (%)": "31.93",
+            "L2 Cache Throughput (%)": "43.33",
+            "Compute (SM) Throughput (%)": "12.34",
+            "Average DRAM Active Cycles (cycle)": "766736.38",
+            "Total DRAM Elapsed Cycles (cycle)": "57835264"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.58% above the average, while the minimum instance value is 47.02% below the average."
+          ]
+        },
+        {
+          "id": 6,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char *, 2>>(int, T2,",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994975941.13",
+            "Memory Throughput (%)": "90.52",
+            "DRAM Throughput (%)": "90.52",
+            "Duration (ns)": "226112",
+            "L1/TEX Cache Throughput (%)": "31.93",
+            "L2 Cache Throughput (%)": "43.27",
+            "Compute (SM) Throughput (%)": "12.52",
+            "Average DRAM Active Cycles (cycle)": "766545",
+            "Total DRAM Elapsed Cycles (cycle)": "57811968"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.58% above the average, while the minimum instance value is 46.94% below the average."
+          ]
+        },
+        {
+          "id": 11,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(8192, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995323460.64",
+            "Memory Throughput (%)": "60.61",
+            "DRAM Throughput (%)": "43.91",
+            "Duration (ns)": "164224",
+            "L1/TEX Cache Throughput (%)": "65.27",
+            "L2 Cache Throughput (%)": "56.52",
+            "Compute (SM) Throughput (%)": "80.56",
+            "Average DRAM Active Cycles (cycle)": "270119",
+            "Total DRAM Elapsed Cycles (cycle)": "41992192"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 18,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x2_2cta_h_bz_NTT",
+          "grid": "(128, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994340602.28",
+            "Memory Throughput (%)": "51.41",
+            "DRAM Throughput (%)": "51.41",
+            "Duration (ns)": "154080",
+            "L1/TEX Cache Throughput (%)": "48.61",
+            "L2 Cache Throughput (%)": "40.59",
+            "Compute (SM) Throughput (%)": "81.69",
+            "Average DRAM Active Cycles (cycle)": "296613.38",
+            "Total DRAM Elapsed Cycles (cycle)": "39388672"
+          },
+          "recommendations": [
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.75% above the average, while the minimum instance value is 100.00% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.74% above the average, while the minimum instance value is 100.00% below the average.",
+            "One or more L1 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.75% above the average, while the minimum instance value is 100.00% below the average."
+          ]
+        },
+        {
+          "id": 10,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x2_2cta_h_bz_NTT",
+          "grid": "(128, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994656084.66",
+            "Memory Throughput (%)": "52.40",
+            "DRAM Throughput (%)": "52.40",
+            "Duration (ns)": "151200",
+            "L1/TEX Cache Throughput (%)": "48.64",
+            "L2 Cache Throughput (%)": "47.47",
+            "Compute (SM) Throughput (%)": "81.55",
+            "Average DRAM Active Cycles (cycle)": "296686.25",
+            "Total DRAM Elapsed Cycles (cycle)": "38655488"
+          },
+          "recommendations": [
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.82% above the average, while the minimum instance value is 100.00% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.87% above the average, while the minimum instance value is 100.00% below the average.",
+            "One or more L1 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.82% above the average, while the minimum instance value is 100.00% below the average."
+          ]
+        },
+        {
+          "id": 17,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NNT",
+          "grid": "(1024, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994009413.78",
+            "Memory Throughput (%)": "58.72",
+            "DRAM Throughput (%)": "58.72",
+            "Duration (ns)": "149568",
+            "L1/TEX Cache Throughput (%)": "45.77",
+            "L2 Cache Throughput (%)": "58.44",
+            "Compute (SM) Throughput (%)": "88.26",
+            "Average DRAM Active Cycles (cycle)": "328867.88",
+            "Total DRAM Elapsed Cycles (cycle)": "38232064"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 7,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NNT",
+          "grid": "(1024, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995296280.28",
+            "Memory Throughput (%)": "59.31",
+            "DRAM Throughput (%)": "59.31",
+            "Duration (ns)": "147968",
+            "L1/TEX Cache Throughput (%)": "45.22",
+            "L2 Cache Throughput (%)": "58.48",
+            "Compute (SM) Throughput (%)": "87.24",
+            "Average DRAM Active Cycles (cycle)": "328690.88",
+            "Total DRAM Elapsed Cycles (cycle)": "37835264"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 9,
+          "kernel": "void at::elementwise_kernel<128, 4, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(65536, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993654560.46",
+            "Memory Throughput (%)": "15.90",
+            "DRAM Throughput (%)": "15.90",
+            "Duration (ns)": "77536",
+            "L1/TEX Cache Throughput (%)": "13.48",
+            "L2 Cache Throughput (%)": "10.94",
+            "Compute (SM) Throughput (%)": "59.61",
+            "Average DRAM Active Cycles (cycle)": "46145.38",
+            "Total DRAM Elapsed Cycles (cycle)": "19817728"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        }
+      ]
+    },
+    "gemma4_global_attn_16k": {
+      "status": "ok",
+      "elapsed_s": 27.12,
+      "kernels_profiled": 8,
+      "top_kernels": [
+        {
+          "id": 4,
+          "kernel": "fmha_cutlassB_bf16_aligned_128x64_k65536_sm80(PyTorchMemEffAttention::AttentionBackwardKernel<cutlass::Sm80, cutlass::bfloat16_t, 1, 0, 0, 128, 64, 65536, 0>::P",
+          "grid": "(12, 16, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995999049.04",
+            "Memory Throughput (%)": "21.25",
+            "DRAM Throughput (%)": "15.11",
+            "Duration (ns)": "214285056",
+            "L1/TEX Cache Throughput (%)": "31.03",
+            "L2 Cache Throughput (%)": "14.64",
+            "Compute (SM) Throughput (%)": "17.89",
+            "Average DRAM Active Cycles (cycle)": "121260488.62",
+            "Total DRAM Elapsed Cycles (cycle)": "54802104320"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 31.59% above the average, while the minimum instance value is 21.33% below the average.",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 31.52% above the average, while the minimum instance value is 21.42% below the average."
+          ]
+        },
+        {
+          "id": 2,
+          "kernel": "fmha_cutlassF_bf16_aligned_32x128_gmem_sm80(PyTorchMemEffAttention::AttentionKernel<cutlass::bfloat16_t, cutlass::Sm80, 1, 32, 128, 65536, 1, 1>::Params)",
+          "grid": "(512, 16, 1)",
+          "block": "(32, 4, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995992609.06",
+            "Memory Throughput (%)": "64.55",
+            "DRAM Throughput (%)": "18.68",
+            "Duration (ns)": "24211264",
+            "L1/TEX Cache Throughput (%)": "68.41",
+            "L2 Cache Throughput (%)": "36.17",
+            "Compute (SM) Throughput (%)": "62.55",
+            "Average DRAM Active Cycles (cycle)": "16943859.75",
+            "Total DRAM Elapsed Cycles (cycle)": "6191874048"
+          },
+          "recommendations": [
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 5.49% above the average, while the minimum instance value is 4.67% below the average."
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void at::elementwise_kernel<128, 4, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995589329.37",
+            "Memory Throughput (%)": "21.49",
+            "DRAM Throughput (%)": "21.49",
+            "Duration (ns)": "301088",
+            "L1/TEX Cache Throughput (%)": "13.23",
+            "L2 Cache Throughput (%)": "11.18",
+            "Compute (SM) Throughput (%)": "61.06",
+            "Average DRAM Active Cycles (cycle)": "242384.25",
+            "Total DRAM Elapsed Cycles (cycle)": "76993536"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 0,
+          "kernel": "void at::elementwise_kernel<128, 4, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994983976.59",
+            "Memory Throughput (%)": "17.76",
+            "DRAM Throughput (%)": "14.36",
+            "Duration (ns)": "229664",
+            "L1/TEX Cache Throughput (%)": "18.06",
+            "L2 Cache Throughput (%)": "14.94",
+            "Compute (SM) Throughput (%)": "79.90",
+            "Average DRAM Active Cycles (cycle)": "123546.62",
+            "Total DRAM Elapsed Cycles (cycle)": "58720256"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 1,
+          "kernel": "void at::elementwise_kernel<128, 4, void at::gpu_kernel_impl_nocast<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()(",
+          "grid": "(262144, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994912182.88",
+            "Memory Throughput (%)": "17.20",
+            "DRAM Throughput (%)": "14.36",
+            "Duration (ns)": "229568",
+            "L1/TEX Cache Throughput (%)": "18.07",
+            "L2 Cache Throughput (%)": "14.94",
+            "Compute (SM) Throughput (%)": "77.35",
+            "Average DRAM Active Cycles (cycle)": "123452.88",
+            "Total DRAM Elapsed Cycles (cycle)": "58694656"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 3,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<unsigned char>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(286848, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994655644.48",
+            "Memory Throughput (%)": "45.31",
+            "DRAM Throughput (%)": "45.31",
+            "Duration (ns)": "151936",
+            "L1/TEX Cache Throughput (%)": "43.89",
+            "L2 Cache Throughput (%)": "33.47",
+            "Compute (SM) Throughput (%)": "15.21",
+            "Average DRAM Active Cycles (cycle)": "257832.88",
+            "Total DRAM Elapsed Cycles (cycle)": "38843648"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 9.40% above the average, while the minimum instance value is 13.78% below the average."
+          ]
+        },
+        {
+          "id": 7,
+          "kernel": "void at::reduce_kernel<128, 4, at::ReduceOp<c10::BFloat16, at::func_wrapper_t<c10::BFloat16, at::sum_functor<c10::BFloat16, float, c10::BFloat16>::operator ()(a",
+          "grid": "(32768, 1, 1)",
+          "block": "(32, 4, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994166666.67",
+            "Memory Throughput (%)": "44.40",
+            "DRAM Throughput (%)": "44.40",
+            "Duration (ns)": "86400",
+            "L1/TEX Cache Throughput (%)": "25.53",
+            "L2 Cache Throughput (%)": "26.93",
+            "Compute (SM) Throughput (%)": "65.49",
+            "Average DRAM Active Cycles (cycle)": "143645.88",
+            "Total DRAM Elapsed Cycles (cycle)": "22086144"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 6,
+          "kernel": "void at::reduce_kernel<128, 4, at::ReduceOp<c10::BFloat16, at::func_wrapper_t<c10::BFloat16, at::sum_functor<c10::BFloat16, float, c10::BFloat16>::operator ()(a",
+          "grid": "(32768, 1, 1)",
+          "block": "(32, 4, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993875278.40",
+            "Memory Throughput (%)": "44.56",
+            "DRAM Throughput (%)": "44.56",
+            "Duration (ns)": "86208",
+            "L1/TEX Cache Throughput (%)": "25.50",
+            "L2 Cache Throughput (%)": "26.95",
+            "Compute (SM) Throughput (%)": "60.40",
+            "Average DRAM Active Cycles (cycle)": "143836.25",
+            "Total DRAM Elapsed Cycles (cycle)": "22035456"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        }
+      ]
+    },
+    "gemma4_sliding_attn_4k": {
+      "status": "failed",
+      "rc": 1,
+      "elapsed_s": 25.32,
+      "stderr_tail": "Box(\n    InputBuffer(name='primals_16', layout=FixedLayout('cuda:0', torch.int32, size=[1, 1, s8, s8], stride=[s8**2, s8**2, s8, 1]))\n  )), TensorBox(StorageBox(\n    InputBuffer(name='primals_17', layout=FixedLayout('cuda:0', torch.int32, size=[1, 1, s8], stride=[s8, s8, 1]))\n  )), TensorBox(StorageBox(\n    InputBuffer(name='primals_18', layout=FixedLayout('cuda:0', torch.int32, size=[1, 1, s8, s8], stride=[s8**2, s8**2, s8, 1]))\n  )), s59, s30, Subgraph(name='sdpa_mask0', graph_module=<lambda>(), graph=None))\n  args[5]: 1.0\n  args[6]: {'BLOCK_M': s62, 'BLOCK_N': s63, 'BLOCK_M1': s65, 'BLOCK_N1': s50, 'BLOCK_M2': s44, 'BLOCK_N2': s81, 'num_warps': s25, 'num_stages': s82, 'BACKEND': 'AUTO', 'PRESCALE_QK': False, 'ROWS_GUARANTEED_SAFE': False, 'BLOCKS_ARE_CONTIGUOUS': False, 'WRITE_DQ': True, 'OUTPUT_LOGSUMEXP': True, 'OUTPUT_MAX': False}\n  args[7]: ()\n  args[8]: (s37, TensorBox(StorageBox(\n    InputBuffer(name='primals_11', layout=FixedLayout('cuda:0', torch.int32, size=[s37], stride=[1]))\n  )), TensorBox(StorageBox(\n    InputBuffer(name='primals_12', layout=FixedLayout('cuda:0', torch.int32, size=[s37], stride=[1]))\n  )))\nFound from : \n   File \"/usr/local/lib/python3.12/dist-packages/torch/nn/attention/flex_attention.py\", line 1690, in flex_attention\n    out, lse, max_scores = flex_attention_hop(\n\n\nSet TORCHDYNAMO_VERBOSE=1 for the internal stack trace (please do this especially if you're reporting a bug to PyTorch). For even more developer context, set TORCH_LOGS=\"+dynamo\"\n\n"
+    },
+    "gemma4_lm_head_262k_4k": {
+      "status": "ok",
+      "elapsed_s": 19.75,
+      "kernels_profiled": 15,
+      "top_kernels": [
+        {
+          "id": 0,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(32768, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995925010.80",
+            "Memory Throughput (%)": "59.89",
+            "DRAM Throughput (%)": "24.97",
+            "Duration (ns)": "3406144",
+            "L1/TEX Cache Throughput (%)": "60.30",
+            "L2 Cache Throughput (%)": "50.97",
+            "Compute (SM) Throughput (%)": "99.14",
+            "Average DRAM Active Cycles (cycle)": "3185861.62",
+            "Total DRAM Elapsed Cycles (cycle)": "871084544"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 12,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxBackward<4, float, float, float, at::<unnamed>::LogSoftMaxBackwardEpilogue>(T2 *, const T4 *, const T4 *, long)",
+          "grid": "(4096, 1, 1)",
+          "block": "(512, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995913881.36",
+            "Memory Throughput (%)": "84.15",
+            "DRAM Throughput (%)": "84.15",
+            "Duration (ns)": "2656800",
+            "L1/TEX Cache Throughput (%)": "23.93",
+            "L2 Cache Throughput (%)": "41.77",
+            "Compute (SM) Throughput (%)": "15.85",
+            "Average DRAM Active Cycles (cycle)": "8375379",
+            "Total DRAM Elapsed Cycles (cycle)": "679446016"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 6,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxForward<4, float, float, float, at::<unnamed>::LogSoftMaxForwardEpilogue>(T4 *, const T2 *, int)",
+          "grid": "(4096, 1, 1)",
+          "block": "(1024, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995903140.72",
+            "Memory Throughput (%)": "85.24",
+            "DRAM Throughput (%)": "85.24",
+            "Duration (ns)": "2620544",
+            "L1/TEX Cache Throughput (%)": "23.64",
+            "L2 Cache Throughput (%)": "42.37",
+            "Compute (SM) Throughput (%)": "19.01",
+            "Average DRAM Active Cycles (cycle)": "8367514.25",
+            "Total DRAM Elapsed Cycles (cycle)": "670172160"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.28% above the average, while the minimum instance value is 46.73% below the average."
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995916167.66",
+            "Memory Throughput (%)": "30.90",
+            "DRAM Throughput (%)": "30.90",
+            "Duration (ns)": "1336000",
+            "L1/TEX Cache Throughput (%)": "20.05",
+            "L2 Cache Throughput (%)": "16.90",
+            "Compute (SM) Throughput (%)": "55.89",
+            "Average DRAM Active Cycles (cycle)": "1546390.62",
+            "Total DRAM Elapsed Cycles (cycle)": "341666816"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 4,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995894422.88",
+            "Memory Throughput (%)": "30.90",
+            "DRAM Throughput (%)": "30.90",
+            "Duration (ns)": "1335744",
+            "L1/TEX Cache Throughput (%)": "20.06",
+            "L2 Cache Throughput (%)": "16.92",
+            "Compute (SM) Throughput (%)": "55.89",
+            "Average DRAM Active Cycles (cycle)": "1546018.50",
+            "Total DRAM Elapsed Cycles (cycle)": "341599488"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 2,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::tanh_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 4)]:",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995805901.48",
+            "Memory Throughput (%)": "68.68",
+            "DRAM Throughput (%)": "68.68",
+            "Duration (ns)": "806848",
+            "L1/TEX Cache Throughput (%)": "31.36",
+            "L2 Cache Throughput (%)": "31.47",
+            "Compute (SM) Throughput (%)": "67.62",
+            "Average DRAM Active Cycles (cycle)": "2076003.62",
+            "Total DRAM Elapsed Cycles (cycle)": "206336512"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 3,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995689216.68",
+            "Memory Throughput (%)": "88.06",
+            "DRAM Throughput (%)": "88.06",
+            "Duration (ns)": "629120",
+            "L1/TEX Cache Throughput (%)": "40.29",
+            "L2 Cache Throughput (%)": "40.34",
+            "Compute (SM) Throughput (%)": "23.67",
+            "Average DRAM Active Cycles (cycle)": "2075246",
+            "Total DRAM Elapsed Cycles (cycle)": "160881152"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.32% above the average, while the minimum instance value is 46.86% below the average."
+          ]
+        },
+        {
+          "id": 1,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(1048576, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995595274.47",
+            "Memory Throughput (%)": "88.13",
+            "DRAM Throughput (%)": "88.13",
+            "Duration (ns)": "628416",
+            "L1/TEX Cache Throughput (%)": "40.28",
+            "L2 Cache Throughput (%)": "40.37",
+            "Compute (SM) Throughput (%)": "23.94",
+            "Average DRAM Active Cycles (cycle)": "2074639.62",
+            "Total DRAM Elapsed Cycles (cycle)": "160697344"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.32% above the average, while the minimum instance value is 46.88% below the average."
+          ]
+        },
+        {
+          "id": 13,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char *, 2>>(int, T2,",
+          "grid": "(524288, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995442984.32",
+            "Memory Throughput (%)": "91.78",
+            "DRAM Throughput (%)": "91.78",
+            "Duration (ns)": "452928",
+            "L1/TEX Cache Throughput (%)": "31.34",
+            "L2 Cache Throughput (%)": "43.39",
+            "Compute (SM) Throughput (%)": "12.38",
+            "Average DRAM Active Cycles (cycle)": "1557115",
+            "Total DRAM Elapsed Cycles (cycle)": "115817472"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.40% above the average, while the minimum instance value is 46.82% below the average."
+          ]
+        },
+        {
+          "id": 14,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char *, 2>>(int, T2,",
+          "grid": "(524288, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995746490.85",
+            "Memory Throughput (%)": "91.98",
+            "DRAM Throughput (%)": "91.98",
+            "Duration (ns)": "451392",
+            "L1/TEX Cache Throughput (%)": "31.39",
+            "L2 Cache Throughput (%)": "43.51",
+            "Compute (SM) Throughput (%)": "12.21",
+            "Average DRAM Active Cycles (cycle)": "1555386.62",
+            "Total DRAM Elapsed Cycles (cycle)": "115433472"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.45% above the average, while the minimum instance value is 46.84% below the average."
+          ]
+        },
+        {
+          "id": 10,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(524288, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995084584.36",
+            "Memory Throughput (%)": "95.30",
+            "DRAM Throughput (%)": "95.30",
+            "Duration (ns)": "285632",
+            "L1/TEX Cache Throughput (%)": "80.15",
+            "L2 Cache Throughput (%)": "64.86",
+            "Compute (SM) Throughput (%)": "19.68",
+            "Average DRAM Active Cycles (cycle)": "1019495.38",
+            "Total DRAM Elapsed Cycles (cycle)": "73031936"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.39% above the average, while the minimum instance value is 47.18% below the average."
+          ]
+        },
+        {
+          "id": 9,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(524288, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995414650.61",
+            "Memory Throughput (%)": "95.71",
+            "DRAM Throughput (%)": "95.71",
+            "Duration (ns)": "284384",
+            "L1/TEX Cache Throughput (%)": "79.96",
+            "L2 Cache Throughput (%)": "65.09",
+            "Compute (SM) Throughput (%)": "19.64",
+            "Average DRAM Active Cycles (cycle)": "1019570.75",
+            "Total DRAM Elapsed Cycles (cycle)": "72718848"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.40% above the average, while the minimum instance value is 47.20% below the average."
+          ]
+        },
+        {
+          "id": 7,
+          "kernel": "void at::<unnamed>::nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>(T1 *, T1 *, const T1 *, const T3 *, const T1 *, bool, long, long, long, long)",
+          "grid": "(1, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3992024965.33",
+            "Memory Throughput (%)": "0.50",
+            "DRAM Throughput (%)": "0.32",
+            "Duration (ns)": "23072",
+            "L1/TEX Cache Throughput (%)": "10.98",
+            "L2 Cache Throughput (%)": "0.21",
+            "Compute (SM) Throughput (%)": "0.02",
+            "Average DRAM Active Cycles (cycle)": "275.62",
+            "Total DRAM Elapsed Cycles (cycle)": "5894656"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details.",
+            "One or more L2 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 31.14% above the average, while the minimum instance value is 66.66% below the average."
+          ]
+        },
+        {
+          "id": 11,
+          "kernel": "void at::<unnamed>::nll_loss_backward_reduce_cuda_kernel_2d<float, long>(T1 *, const T1 *, const T2 *, const T1 *, const T1 *, bool, int, int, long, long)",
+          "grid": "(1, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3974452554.74",
+            "Memory Throughput (%)": "0.87",
+            "DRAM Throughput (%)": "0.04",
+            "Duration (ns)": "13152",
+            "L1/TEX Cache Throughput (%)": "22.36",
+            "L2 Cache Throughput (%)": "0.23",
+            "Compute (SM) Throughput (%)": "0.01",
+            "Average DRAM Active Cycles (cycle)": "19.12",
+            "Total DRAM Elapsed Cycles (cycle)": "3345408"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details.",
+            "One or more L2 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 56.99% above the average, while the minimum instance value is 83.70% below the average."
+          ]
+        },
+        {
+          "id": 8,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(1, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3922008547.01",
+            "Memory Throughput (%)": "3.12",
+            "DRAM Throughput (%)": "0.01",
+            "Duration (ns)": "3744",
+            "L1/TEX Cache Throughput (%)": "87.38",
+            "L2 Cache Throughput (%)": "0.27",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "1.88",
+            "Total DRAM Elapsed Cycles (cycle)": "939776"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        }
+      ]
+    },
+    "muse_glimmer_attn_fa4_4k": {
+      "status": "ok",
+      "elapsed_s": 30.78,
+      "kernels_profiled": 19,
+      "top_kernels": [
+        {
+          "id": 12,
+          "kernel": "kernel_cutlass_kernel_flash_attncuteflash_bwd_sm100FlashAttentionBackwardSm100_object_at__tensor0000o11101213_tensor0000_o_10111213_tensor0000o11101213_tensor00",
+          "grid": "(32, 32, 1)",
+          "block": "(512, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995341783.12",
+            "Memory Throughput (%)": "57.41",
+            "DRAM Throughput (%)": "8.03",
+            "Duration (ns)": "295392",
+            "L1/TEX Cache Throughput (%)": "66.47",
+            "L2 Cache Throughput (%)": "35.07",
+            "Compute (SM) Throughput (%)": "58.04",
+            "Average DRAM Active Cycles (cycle)": "88795.62",
+            "Total DRAM Elapsed Cycles (cycle)": "75532288"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 11.70% above the average, while the minimum instance value is 7.70% below the average.",
+            "One or more SMSPs have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 12.53% above the average, while the minimum instance value is 8.46% below the average."
+          ]
+        },
+        {
+          "id": 3,
+          "kernel": "kernel_cutlass_kernel_flash_attncuteflash_fwd_sm100FlashAttentionForwardSm100_object_at__tensor00000o161112101314_tensor0000o11101213_tensor0000o10111213_None_N",
+          "grid": "(512, 1, 1)",
+          "block": "(512, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993906455.86",
+            "Memory Throughput (%)": "26.15",
+            "DRAM Throughput (%)": "5.17",
+            "Duration (ns)": "97152",
+            "L1/TEX Cache Throughput (%)": "56.29",
+            "L2 Cache Throughput (%)": "23.42",
+            "Compute (SM) Throughput (%)": "69.12",
+            "Average DRAM Active Cycles (cycle)": "18822.75",
+            "Total DRAM Elapsed Cycles (cycle)": "24833024"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 0,
+          "kernel": "void at::<unnamed>::vectorized_layer_norm_kernel<c10::BFloat16, float, 1>(int, T2, const T1 *, const T1 *, const T1 *, T2 *, T2 *, T1 *)",
+          "grid": "(131072, 1, 1)",
+          "block": "(32, 4, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993185689.95",
+            "Memory Throughput (%)": "30.25",
+            "DRAM Throughput (%)": "4.71",
+            "Duration (ns)": "93920",
+            "L1/TEX Cache Throughput (%)": "31.33",
+            "L2 Cache Throughput (%)": "4.33",
+            "Compute (SM) Throughput (%)": "72.69",
+            "Average DRAM Active Cycles (cycle)": "16560.50",
+            "Total DRAM Elapsed Cycles (cycle)": "24002560"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 18,
+          "kernel": "void at::<unnamed>::layer_norm_grad_input_kernel_vectorized<c10::BFloat16, float, 1>(const T1 *, const T1 *, const T2 *, const T2 *, const T1 *, T1 *, int)",
+          "grid": "(131072, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994648626.82",
+            "Memory Throughput (%)": "32.53",
+            "DRAM Throughput (%)": "12.54",
+            "Duration (ns)": "79232",
+            "L1/TEX Cache Throughput (%)": "37.31",
+            "L2 Cache Throughput (%)": "7.37",
+            "Compute (SM) Throughput (%)": "59.77",
+            "Average DRAM Active Cycles (cycle)": "37208.50",
+            "Total DRAM Elapsed Cycles (cycle)": "20256256"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 11,
+          "kernel": "kernel_cutlass_kernel_flash_attncuteflash_bwd_preprocessFlashAttentionBackwardPreprocess_object_at__tensorptrbf16gmemalign16oi64div81i64div8i64div8_tensorptrbf1",
+          "grid": "(32, 32, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3983618233.62",
+            "Memory Throughput (%)": "50.45",
+            "DRAM Throughput (%)": "50.45",
+            "Duration (ns)": "22464",
+            "L1/TEX Cache Throughput (%)": "49.74",
+            "L2 Cache Throughput (%)": "34.26",
+            "Compute (SM) Throughput (%)": "24.37",
+            "Average DRAM Active Cycles (cycle)": "42326.12",
+            "Total DRAM Elapsed Cycles (cycle)": "5727232"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 9.66% above the average, while the minimum instance value is 18.27% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 11.65% above the average, while the minimum instance value is 17.79% below the average."
+          ]
+        },
+        {
+          "id": 4,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::sigmoid_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 4",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3986379613.36",
+            "Memory Throughput (%)": "24.25",
+            "DRAM Throughput (%)": "24.25",
+            "Duration (ns)": "18208",
+            "L1/TEX Cache Throughput (%)": "28.13",
+            "L2 Cache Throughput (%)": "20.59",
+            "Compute (SM) Throughput (%)": "62.47",
+            "Average DRAM Active Cycles (cycle)": "16504.50",
+            "Total DRAM Elapsed Cycles (cycle)": "4645376"
+          },
+          "recommendations": [
+            "Compute is more heavily utilized than Memory: Look at the Compute Workload Analysis section to see what the compute pipelines are spending their time doing. Also, consider whether any computation is redundant and could b"
+          ]
+        },
+        {
+          "id": 13,
+          "kernel": "kernel_cutlass_kernel_flash_attncuteflash_bwd_postprocessFlashAttentionBackwardPostprocess_object_at__tensorptrf32gmemalign16oi64div4i64div41_tensorptrbf16gmema",
+          "grid": "(32, 32, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3987249544.63",
+            "Memory Throughput (%)": "52.59",
+            "DRAM Throughput (%)": "52.59",
+            "Duration (ns)": "17568",
+            "L1/TEX Cache Throughput (%)": "39.29",
+            "L2 Cache Throughput (%)": "33.36",
+            "Compute (SM) Throughput (%)": "13.26",
+            "Average DRAM Active Cycles (cycle)": "34533",
+            "Total DRAM Elapsed Cycles (cycle)": "4483072"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more SMs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 8.47% above the average, while the minimum instance value is 13.60% below the average.",
+            "One or more SMSPs have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 7.62% above the average, while the minimum instance value is 15.36% below the average."
+          ]
+        },
+        {
+          "id": 6,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3983234714.00",
+            "Memory Throughput (%)": "59.24",
+            "DRAM Throughput (%)": "59.24",
+            "Duration (ns)": "16224",
+            "L1/TEX Cache Throughput (%)": "37.47",
+            "L2 Cache Throughput (%)": "36.19",
+            "Compute (SM) Throughput (%)": "20.43",
+            "Average DRAM Active Cycles (cycle)": "35893.50",
+            "Total DRAM Elapsed Cycles (cycle)": "4135936"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 7,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3983163265.31",
+            "Memory Throughput (%)": "60.83",
+            "DRAM Throughput (%)": "60.83",
+            "Duration (ns)": "15680",
+            "L1/TEX Cache Throughput (%)": "37.72",
+            "L2 Cache Throughput (%)": "37.48",
+            "Compute (SM) Throughput (%)": "15.51",
+            "Average DRAM Active Cycles (cycle)": "35619.25",
+            "Total DRAM Elapsed Cycles (cycle)": "3997184"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the DRAM bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes tra",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Maximum instance value is 7.13% above the average, while the minimum instance value is 2.37% below the average."
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3981288981.29",
+            "Memory Throughput (%)": "61.30",
+            "DRAM Throughput (%)": "61.30",
+            "Duration (ns)": "15392",
+            "L1/TEX Cache Throughput (%)": "38.43",
+            "L2 Cache Throughput (%)": "38.26",
+            "Compute (SM) Throughput (%)": "20.91",
+            "Average DRAM Active Cycles (cycle)": "35216.25",
+            "Total DRAM Elapsed Cycles (cycle)": "3921920"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the DRAM bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes tra"
+          ]
+        },
+        {
+          "id": 8,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::sigmoid_backward_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (i",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3987709205.02",
+            "Memory Throughput (%)": "62.00",
+            "DRAM Throughput (%)": "62.00",
+            "Duration (ns)": "15296",
+            "L1/TEX Cache Throughput (%)": "38.99",
+            "L2 Cache Throughput (%)": "38.61",
+            "Compute (SM) Throughput (%)": "46.96",
+            "Average DRAM Active Cycles (cycle)": "35456",
+            "Total DRAM Elapsed Cycles (cycle)": "3903744"
+          },
+          "recommendations": [
+            "Memory is more heavily utilized than Compute: Look at the Memory Workload Analysis section to identify the DRAM bottleneck. Check memory replay (coalescing) metrics to make sure you're efficiently utilizing the bytes tra"
+          ]
+        },
+        {
+          "id": 1,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3978535353.54",
+            "Memory Throughput (%)": "34.88",
+            "DRAM Throughput (%)": "34.88",
+            "Duration (ns)": "12672",
+            "L1/TEX Cache Throughput (%)": "44.52",
+            "L2 Cache Throughput (%)": "29.44",
+            "Compute (SM) Throughput (%)": "18.45",
+            "Average DRAM Active Cycles (cycle)": "16486.25",
+            "Total DRAM Elapsed Cycles (cycle)": "3226624"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 17,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(16384, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3986075949.37",
+            "Memory Throughput (%)": "35.03",
+            "DRAM Throughput (%)": "35.03",
+            "Duration (ns)": "12640",
+            "L1/TEX Cache Throughput (%)": "44.54",
+            "L2 Cache Throughput (%)": "29.46",
+            "Compute (SM) Throughput (%)": "18.39",
+            "Average DRAM Active Cycles (cycle)": "16545.62",
+            "Total DRAM Elapsed Cycles (cycle)": "3224576"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 2,
+          "kernel": "void at::<unnamed>::vectorized_layer_norm_kernel<c10::BFloat16, float, 1>(int, T2, const T1 *, const T1 *, const T1 *, T2 *, T2 *, T1 *)",
+          "grid": "(8192, 1, 1)",
+          "block": "(32, 4, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3982142857.14",
+            "Memory Throughput (%)": "16.42",
+            "DRAM Throughput (%)": "2.58",
+            "Duration (ns)": "10752",
+            "L1/TEX Cache Throughput (%)": "24.73",
+            "L2 Cache Throughput (%)": "2.82",
+            "Compute (SM) Throughput (%)": "39.93",
+            "Average DRAM Active Cycles (cycle)": "1034.25",
+            "Total DRAM Elapsed Cycles (cycle)": "2740224"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 13.47% above the average, while the minimum instance value is 15.61% below the average."
+          ]
+        },
+        {
+          "id": 16,
+          "kernel": "void at::<unnamed>::layer_norm_grad_input_kernel_vectorized<c10::BFloat16, float, 1>(const T1 *, const T1 *, const T2 *, const T2 *, const T1 *, T1 *, int)",
+          "grid": "(8192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3964605734.77",
+            "Memory Throughput (%)": "18.44",
+            "DRAM Throughput (%)": "6.24",
+            "Duration (ns)": "8928",
+            "L1/TEX Cache Throughput (%)": "31.26",
+            "L2 Cache Throughput (%)": "4.15",
+            "Compute (SM) Throughput (%)": "34.06",
+            "Average DRAM Active Cycles (cycle)": "2071.75",
+            "Total DRAM Elapsed Cycles (cycle)": "2265344"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l",
+            "One or more L2 Slices have a much higher number of active cycles than the average number of active cycles. Additionally, other L2 Slices have a much lower number of active cycles than the average number of active cycles."
+          ]
+        }
+      ]
+    },
+    "muse_glimmer_mlp_eager_4k": {
+      "status": "ok",
+      "elapsed_s": 23.31,
+      "kernels_profiled": 20,
+      "top_kernels": [
+        {
+          "id": 15,
+          "kernel": "nvjet_sm103_tst_256x192_64x4_2x1_2cta_v_bz_NNT",
+          "grid": "(440, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995586793.07",
+            "Memory Throughput (%)": "48.20",
+            "DRAM Throughput (%)": "24.40",
+            "Duration (ns)": "489440",
+            "L1/TEX Cache Throughput (%)": "57.32",
+            "L2 Cache Throughput (%)": "48.89",
+            "Compute (SM) Throughput (%)": "95.86",
+            "Average DRAM Active Cycles (cycle)": "447346.25",
+            "Total DRAM Elapsed Cycles (cycle)": "125158400"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 9,
+          "kernel": "nvjet_sm103_tst_256x192_64x4_2x1_2cta_v_bz_TNT",
+          "grid": "(440, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995680062.84",
+            "Memory Throughput (%)": "48.64",
+            "DRAM Throughput (%)": "24.42",
+            "Duration (ns)": "488896",
+            "L1/TEX Cache Throughput (%)": "57.30",
+            "L2 Cache Throughput (%)": "49.33",
+            "Compute (SM) Throughput (%)": "95.50",
+            "Average DRAM Active Cycles (cycle)": "447291.50",
+            "Total DRAM Elapsed Cycles (cycle)": "125022208"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 18,
+          "kernel": "nvjet_sm103_tst_256x192_64x4_2x1_2cta_v_bz_NNT",
+          "grid": "(440, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995812532.84",
+            "Memory Throughput (%)": "47.76",
+            "DRAM Throughput (%)": "24.53",
+            "Duration (ns)": "487168",
+            "L1/TEX Cache Throughput (%)": "57.32",
+            "L2 Cache Throughput (%)": "48.12",
+            "Compute (SM) Throughput (%)": "94.08",
+            "Average DRAM Active Cycles (cycle)": "447593.12",
+            "Total DRAM Elapsed Cycles (cycle)": "124584448"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 14,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NTT",
+          "grid": "(3200, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995598293.49",
+            "Memory Throughput (%)": "55.24",
+            "DRAM Throughput (%)": "17.98",
+            "Duration (ns)": "472544",
+            "L1/TEX Cache Throughput (%)": "56.81",
+            "L2 Cache Throughput (%)": "51.89",
+            "Compute (SM) Throughput (%)": "96.06",
+            "Average DRAM Active Cycles (cycle)": "318306.25",
+            "Total DRAM Elapsed Cycles (cycle)": "120838144"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 17,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NTT",
+          "grid": "(3200, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995572899.03",
+            "Memory Throughput (%)": "55.21",
+            "DRAM Throughput (%)": "18.10",
+            "Duration (ns)": "472544",
+            "L1/TEX Cache Throughput (%)": "56.86",
+            "L2 Cache Throughput (%)": "51.67",
+            "Compute (SM) Throughput (%)": "95.97",
+            "Average DRAM Active Cycles (cycle)": "320360.25",
+            "Total DRAM Elapsed Cycles (cycle)": "120837376"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 7,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(2560, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995465245.08",
+            "Memory Throughput (%)": "53.54",
+            "DRAM Throughput (%)": "22.63",
+            "Duration (ns)": "462208",
+            "L1/TEX Cache Throughput (%)": "55.85",
+            "L2 Cache Throughput (%)": "48.63",
+            "Compute (SM) Throughput (%)": "95.01",
+            "Average DRAM Active Cycles (cycle)": "391749.88",
+            "Total DRAM Elapsed Cycles (cycle)": "118191104"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 11,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NNT",
+          "grid": "(2560, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995566638.96",
+            "Memory Throughput (%)": "53.03",
+            "DRAM Throughput (%)": "23.32",
+            "Duration (ns)": "461952",
+            "L1/TEX Cache Throughput (%)": "55.70",
+            "L2 Cache Throughput (%)": "47.98",
+            "Compute (SM) Throughput (%)": "94.15",
+            "Average DRAM Active Cycles (cycle)": "403446",
+            "Total DRAM Elapsed Cycles (cycle)": "118128640"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 5,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(2560, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995705841.45",
+            "Memory Throughput (%)": "52.95",
+            "DRAM Throughput (%)": "22.45",
+            "Duration (ns)": "460160",
+            "L1/TEX Cache Throughput (%)": "55.80",
+            "L2 Cache Throughput (%)": "49.99",
+            "Compute (SM) Throughput (%)": "93.97",
+            "Average DRAM Active Cycles (cycle)": "387034.12",
+            "Total DRAM Elapsed Cycles (cycle)": "117674496"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 10,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_NTT",
+          "grid": "(3200, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995568502.82",
+            "Memory Throughput (%)": "55.06",
+            "DRAM Throughput (%)": "24.38",
+            "Duration (ns)": "453120",
+            "L1/TEX Cache Throughput (%)": "56.70",
+            "L2 Cache Throughput (%)": "50.73",
+            "Compute (SM) Throughput (%)": "95.71",
+            "Average DRAM Active Cycles (cycle)": "413815.88",
+            "Total DRAM Elapsed Cycles (cycle)": "115870208"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 6,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::<unnamed>::silu_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda() (instanc",
+          "grid": "(81920, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994859628.31",
+            "Memory Throughput (%)": "23.63",
+            "DRAM Throughput (%)": "23.63",
+            "Duration (ns)": "161856",
+            "L1/TEX Cache Throughput (%)": "12.44",
+            "L2 Cache Throughput (%)": "11.75",
+            "Compute (SM) Throughput (%)": "87.41",
+            "Average DRAM Active Cycles (cycle)": "143237",
+            "Total DRAM Elapsed Cycles (cycle)": "41381888"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 16,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::<unnamed>::silu_backward_kernel(at::TensorIteratorBase &)::[lambda() (instance 1)]::operator ()() const::[lambda()",
+          "grid": "(81920, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994630872.48",
+            "Memory Throughput (%)": "43.34",
+            "DRAM Throughput (%)": "43.34",
+            "Duration (ns)": "143040",
+            "L1/TEX Cache Throughput (%)": "15.71",
+            "L2 Cache Throughput (%)": "21.15",
+            "Compute (SM) Throughput (%)": "83.37",
+            "Average DRAM Active Cycles (cycle)": "232158.62",
+            "Total DRAM Elapsed Cycles (cycle)": "36569088"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 12,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(81920, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993619109.95",
+            "Memory Throughput (%)": "84.41",
+            "DRAM Throughput (%)": "84.41",
+            "Duration (ns)": "73344",
+            "L1/TEX Cache Throughput (%)": "32.01",
+            "L2 Cache Throughput (%)": "41.81",
+            "Compute (SM) Throughput (%)": "20.38",
+            "Average DRAM Active Cycles (cycle)": "231790.62",
+            "Total DRAM Elapsed Cycles (cycle)": "18746112"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.61% above the average, while the minimum instance value is 47.79% below the average."
+          ]
+        },
+        {
+          "id": 8,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(81920, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993013100.44",
+            "Memory Throughput (%)": "84.51",
+            "DRAM Throughput (%)": "84.51",
+            "Duration (ns)": "73280",
+            "L1/TEX Cache Throughput (%)": "32.31",
+            "L2 Cache Throughput (%)": "41.65",
+            "Compute (SM) Throughput (%)": "21.69",
+            "Average DRAM Active Cycles (cycle)": "231833.38",
+            "Total DRAM Elapsed Cycles (cycle)": "18726912"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.64% above the average, while the minimum instance value is 47.97% below the average."
+          ]
+        },
+        {
+          "id": 13,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BinaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(81920, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3993013100.44",
+            "Memory Throughput (%)": "84.19",
+            "DRAM Throughput (%)": "84.19",
+            "Duration (ns)": "73280",
+            "L1/TEX Cache Throughput (%)": "32.40",
+            "L2 Cache Throughput (%)": "41.56",
+            "Compute (SM) Throughput (%)": "21.97",
+            "Average DRAM Active Cycles (cycle)": "230943.62",
+            "Total DRAM Elapsed Cycles (cycle)": "18726912"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.65% above the average, while the minimum instance value is 47.84% below the average."
+          ]
+        },
+        {
+          "id": 0,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(40960, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3994294909.30",
+            "Memory Throughput (%)": "19.32",
+            "DRAM Throughput (%)": "16.93",
+            "Duration (ns)": "54688",
+            "L1/TEX Cache Throughput (%)": "20.60",
+            "L2 Cache Throughput (%)": "16.44",
+            "Compute (SM) Throughput (%)": "53.90",
+            "Average DRAM Active Cycles (cycle)": "34674.12",
+            "Total DRAM Elapsed Cycles (cycle)": "13980160"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        }
+      ]
+    },
+    "muse_glimmer_head_202k_4k": {
+      "status": "ok",
+      "elapsed_s": 20.56,
+      "kernels_profiled": 15,
+      "top_kernels": [
+        {
+          "id": 0,
+          "kernel": "nvjet_sm103_tst_128x256_64x6_2x1_2cta_v_bz_TNT",
+          "grid": "(25280, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995971397.26",
+            "Memory Throughput (%)": "56.02",
+            "DRAM Throughput (%)": "21.70",
+            "Duration (ns)": "4730176",
+            "L1/TEX Cache Throughput (%)": "56.24",
+            "L2 Cache Throughput (%)": "50.52",
+            "Compute (SM) Throughput (%)": "99.50",
+            "Average DRAM Active Cycles (cycle)": "3844586",
+            "Total DRAM Elapsed Cycles (cycle)": "1209705472"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 13,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxBackward<4, float, float, float, at::<unnamed>::LogSoftMaxBackwardEpilogue>(T2 *, const T4 *, const T4 *, long)",
+          "grid": "(4096, 1, 1)",
+          "block": "(512, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995941333.83",
+            "Memory Throughput (%)": "82.74",
+            "DRAM Throughput (%)": "82.74",
+            "Duration (ns)": "2081472",
+            "L1/TEX Cache Throughput (%)": "23.57",
+            "L2 Cache Throughput (%)": "41.13",
+            "Compute (SM) Throughput (%)": "15.78",
+            "Average DRAM Active Cycles (cycle)": "6451540.88",
+            "Total DRAM Elapsed Cycles (cycle)": "532316160"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 7,
+          "kernel": "void at::<unnamed>::cunn_SoftMaxForward<4, float, float, float, at::<unnamed>::LogSoftMaxForwardEpilogue>(T4 *, const T2 *, int)",
+          "grid": "(4096, 1, 1)",
+          "block": "(1024, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995889255.16",
+            "Memory Throughput (%)": "84.37",
+            "DRAM Throughput (%)": "84.37",
+            "Duration (ns)": "2038560",
+            "L1/TEX Cache Throughput (%)": "23.47",
+            "L2 Cache Throughput (%)": "41.97",
+            "Compute (SM) Throughput (%)": "19.14",
+            "Average DRAM Active Cycles (cycle)": "6443391.62",
+            "Total DRAM Elapsed Cycles (cycle)": "521335040"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 6,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995867993.05",
+            "Memory Throughput (%)": "30.71",
+            "DRAM Throughput (%)": "30.71",
+            "Duration (ns)": "1030976",
+            "L1/TEX Cache Throughput (%)": "20.06",
+            "L2 Cache Throughput (%)": "16.90",
+            "Compute (SM) Throughput (%)": "55.87",
+            "Average DRAM Active Cycles (cycle)": "1185879.88",
+            "Total DRAM Elapsed Cycles (cycle)": "263657216"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 5,
+          "kernel": "void at::unrolled_elementwise_kernel<at::direct_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 3)]::operator ()() const::[lambda() (instance 7)",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995836440.47",
+            "Memory Throughput (%)": "30.72",
+            "DRAM Throughput (%)": "30.72",
+            "Duration (ns)": "1029888",
+            "L1/TEX Cache Throughput (%)": "20.06",
+            "L2 Cache Throughput (%)": "16.90",
+            "Compute (SM) Throughput (%)": "55.82",
+            "Average DRAM Active Cycles (cycle)": "1185291.75",
+            "Total DRAM Elapsed Cycles (cycle)": "263376896"
+          },
+          "recommendations": [
+            "This workload exhibits low compute throughput and memory bandwidth utilization relative to the peak performance of this device. Achieved compute throughput and/or memory bandwidth below 60.0% of peak typically indicate l"
+          ]
+        },
+        {
+          "id": 3,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::tanh_kernel_cuda(at::TensorIteratorBase &)::[lambda() (instance 2)]::operator ()() const::[lambda() (instance 4)]:",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995827556.10",
+            "Memory Throughput (%)": "68.35",
+            "DRAM Throughput (%)": "68.35",
+            "Duration (ns)": "623136",
+            "L1/TEX Cache Throughput (%)": "31.36",
+            "L2 Cache Throughput (%)": "31.41",
+            "Compute (SM) Throughput (%)": "67.52",
+            "Average DRAM Active Cycles (cycle)": "1595600.38",
+            "Total DRAM Elapsed Cycles (cycle)": "159356416"
+          },
+          "recommendations": []
+        },
+        {
+          "id": 2,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::BUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995781703.14",
+            "Memory Throughput (%)": "87.65",
+            "DRAM Throughput (%)": "87.65",
+            "Duration (ns)": "485504",
+            "L1/TEX Cache Throughput (%)": "40.30",
+            "L2 Cache Throughput (%)": "40.28",
+            "Compute (SM) Throughput (%)": "23.88",
+            "Average DRAM Active Cycles (cycle)": "1594040.12",
+            "Total DRAM Elapsed Cycles (cycle)": "124157952"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.35% above the average, while the minimum instance value is 46.92% below the average."
+          ]
+        },
+        {
+          "id": 1,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995363342.35",
+            "Memory Throughput (%)": "87.76",
+            "DRAM Throughput (%)": "87.76",
+            "Duration (ns)": "484832",
+            "L1/TEX Cache Throughput (%)": "40.32",
+            "L2 Cache Throughput (%)": "40.27",
+            "Compute (SM) Throughput (%)": "23.57",
+            "Average DRAM Active Cycles (cycle)": "1593772.50",
+            "Total DRAM Elapsed Cycles (cycle)": "123973120"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.34% above the average, while the minimum instance value is 46.94% below the average."
+          ]
+        },
+        {
+          "id": 4,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::AUnaryFunctor<c10::BFloat16, c10::BFloat16, c10::BFloat16, binary_internal::MulFunctor<float>>, std::array<char *,",
+          "grid": "(808192, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995643564.36",
+            "Memory Throughput (%)": "87.79",
+            "DRAM Throughput (%)": "87.79",
+            "Duration (ns)": "484800",
+            "L1/TEX Cache Throughput (%)": "40.33",
+            "L2 Cache Throughput (%)": "40.34",
+            "Compute (SM) Throughput (%)": "23.80",
+            "Average DRAM Active Cycles (cycle)": "1594362.62",
+            "Total DRAM Elapsed Cycles (cycle)": "123973632"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.33% above the average, while the minimum instance value is 46.96% below the average."
+          ]
+        },
+        {
+          "id": 14,
+          "kernel": "void at::vectorized_elementwise_kernel<8, at::bfloat16_copy_kernel_cuda(at::TensorIteratorBase &)::[lambda(float) (instance 1)], std::array<char *, 2>>(int, T2,",
+          "grid": "(404096, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995464125.36",
+            "Memory Throughput (%)": "91.39",
+            "DRAM Throughput (%)": "91.39",
+            "Duration (ns)": "349216",
+            "L1/TEX Cache Throughput (%)": "31.53",
+            "L2 Cache Throughput (%)": "43.30",
+            "Compute (SM) Throughput (%)": "12.20",
+            "Average DRAM Active Cycles (cycle)": "1195475.38",
+            "Total DRAM Elapsed Cycles (cycle)": "89297920"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.48% above the average, while the minimum instance value is 46.88% below the average."
+          ]
+        },
+        {
+          "id": 10,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(404096, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995344777.42",
+            "Memory Throughput (%)": "94.55",
+            "DRAM Throughput (%)": "94.55",
+            "Duration (ns)": "219968",
+            "L1/TEX Cache Throughput (%)": "79.77",
+            "L2 Cache Throughput (%)": "64.86",
+            "Compute (SM) Throughput (%)": "19.05",
+            "Average DRAM Active Cycles (cycle)": "779043.88",
+            "Total DRAM Elapsed Cycles (cycle)": "56246272"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.42% above the average, while the minimum instance value is 47.35% below the average."
+          ]
+        },
+        {
+          "id": 11,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(404096, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3995614354.35",
+            "Memory Throughput (%)": "94.62",
+            "DRAM Throughput (%)": "94.62",
+            "Duration (ns)": "219808",
+            "L1/TEX Cache Throughput (%)": "79.86",
+            "L2 Cache Throughput (%)": "64.92",
+            "Compute (SM) Throughput (%)": "18.93",
+            "Average DRAM Active Cycles (cycle)": "779090.38",
+            "Total DRAM Elapsed Cycles (cycle)": "56209152"
+          },
+          "recommendations": [
+            "One or more DRAM Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 6.43% above the average, while the minimum instance value is 47.34% below the average."
+          ]
+        },
+        {
+          "id": 8,
+          "kernel": "void at::<unnamed>::nll_loss_forward_reduce_cuda_kernel_2d<float, float, long>(T1 *, T1 *, const T1 *, const T3 *, const T1 *, bool, long, long, long, long)",
+          "grid": "(1, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3988292011.02",
+            "Memory Throughput (%)": "0.49",
+            "DRAM Throughput (%)": "0.32",
+            "Duration (ns)": "23232",
+            "L1/TEX Cache Throughput (%)": "11.07",
+            "L2 Cache Throughput (%)": "0.21",
+            "Compute (SM) Throughput (%)": "0.02",
+            "Average DRAM Active Cycles (cycle)": "276.12",
+            "Total DRAM Elapsed Cycles (cycle)": "5929984"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details.",
+            "One or more L2 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 30.46% above the average, while the minimum instance value is 48.90% below the average."
+          ]
+        },
+        {
+          "id": 12,
+          "kernel": "void at::<unnamed>::nll_loss_backward_reduce_cuda_kernel_2d<float, long>(T1 *, const T1 *, const T2 *, const T1 *, const T1 *, bool, int, int, long, long)",
+          "grid": "(1, 1, 1)",
+          "block": "(256, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3987195121.95",
+            "Memory Throughput (%)": "0.87",
+            "DRAM Throughput (%)": "0.04",
+            "Duration (ns)": "13120",
+            "L1/TEX Cache Throughput (%)": "22.42",
+            "L2 Cache Throughput (%)": "0.23",
+            "Compute (SM) Throughput (%)": "0.02",
+            "Average DRAM Active Cycles (cycle)": "19.12",
+            "Total DRAM Elapsed Cycles (cycle)": "3347968"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details.",
+            "One or more L2 Slices have a much lower number of active cycles than the average number of active cycles. Maximum instance value is 53.63% above the average, while the minimum instance value is 85.19% below the average."
+          ]
+        },
+        {
+          "id": 9,
+          "kernel": "void at::vectorized_elementwise_kernel<4, at::FillFunctor<float>, std::array<char *, 1>>(int, T2, T3)",
+          "grid": "(1, 1, 1)",
+          "block": "(128, 1, 1)",
+          "metrics": {
+            "DRAM Frequency (hz)": "3925675675.68",
+            "Memory Throughput (%)": "3.29",
+            "DRAM Throughput (%)": "0.02",
+            "Duration (ns)": "3552",
+            "L1/TEX Cache Throughput (%)": "106.96",
+            "L2 Cache Throughput (%)": "0.28",
+            "Compute (SM) Throughput (%)": "0.00",
+            "Average DRAM Active Cycles (cycle)": "2",
+            "Total DRAM Elapsed Cycles (cycle)": "892416"
+          },
+          "recommendations": [
+            "This kernel grid is too small to fill the available resources on this device, resulting in only 0.00 full waves across all SMs. Look at Launch Statistics for more details."
+          ]
+        }
+      ]
+    }
+  }
+}
