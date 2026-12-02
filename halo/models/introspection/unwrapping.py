@@ -1,7 +1,7 @@
 """Peeling framework, toolkit and PEFT wrappers off a live model, and respelling wrapped names as hub-model ones."""
 
 import torch
-from accelerate.utils import extract_model_from_parallel, is_peft_model
+from accelerate.utils import extract_model_from_parallel
 from peft import PeftModel
 
 # The levels a ``PeftModel`` and ``UlyssesModel`` insert above the base model, in live names and saved adapter keys.
@@ -33,7 +33,9 @@ def base_transformers_model(model: torch.nn.Module) -> torch.nn.Module:
     """Under every wrapper, PEFT included. A wrapper answers ``.model`` with what it wraps, so the same name read off
     the wrapper lands one level above the plain tree's."""
     base = unwrap_toolkit_wrappers(model)
-    return unwrap_toolkit_wrappers(base.get_base_model()) if is_peft_model(base) else base
+    # ``base`` is already out of every framework wrapper, so the type check is accelerate's ``is_peft_model``
+    # without its uncached ``importlib.metadata`` scan, which this per-micro-step call paid on every step.
+    return unwrap_toolkit_wrappers(base.get_base_model()) if isinstance(base, PeftModel) else base
 
 
 def plain_module_name(name: str) -> str:
