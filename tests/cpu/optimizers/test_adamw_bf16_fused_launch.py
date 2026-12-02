@@ -18,6 +18,7 @@ from triton.runtime.jit import create_function_from_signature, native_specialize
 from halo.optimizers import adamw_bf16
 from halo.optimizers.adamw_bf16 import (
     _ADAM_MAX_REGISTERS,
+    _ADAM_MAX_REGISTERS_BY_CAPABILITY,
     _ADAM_NUM_WARPS,
     _BLOCKS_PER_PROGRAM,
     _MAX_TENSORS_PER_LAUNCH,
@@ -545,7 +546,7 @@ def test_compiled_kernel_matches_a_lone_tensor_launch(grad_dtype, has_scale, div
             **specialization,
         },
         (*(f"{role}_base" for role in roles), "index_table", "hparam_table", "grad_scale_ptr"),
-        maxnreg=_ADAM_MAX_REGISTERS,
+        maxnreg=_ADAM_MAX_REGISTERS_BY_CAPABILITY.get(divmod(target.arch, 10), _ADAM_MAX_REGISTERS),
     )
 
     def data_accesses(ptx: str) -> collections.Counter:
