@@ -125,6 +125,32 @@ def _cast_rtne(x, dtype: tl.constexpr):
     return x.to(dtype, fp_downcast_rounding="rtne")
 
 
+@triton.jit
+def _add_no_fma(a, b):
+    # Separate-round fp32 add: prevents LLVM/NVPTX from contracting ``bf16(x1 * c1) + bf16(...)``
+    # into ``fma.rn.bf16``, keeping both forward and backward bitwise-identical to eager PyTorch.
+    return tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _sub_no_fma(a, b):
+    return tl.inline_asm_elementwise(
+        "sub.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
 @triton.jit(
     do_not_specialize=[
         "seq_len",
@@ -200,11 +226,19 @@ def _rope_single_kernel(
             x1 = tl.load(x_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
             x2 = tl.load(x_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
             if IS_BACKWARD:
-                y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
-                y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
+                y1 = _add_no_fma(
+                    _cast_rtne(x1 * c1, term_ty).to(tl.float32), _cast_rtne(x2 * s2, term_ty).to(tl.float32)
+                )
+                y2 = _sub_no_fma(
+                    _cast_rtne(x2 * c2, term_ty).to(tl.float32), _cast_rtne(x1 * s1, term_ty).to(tl.float32)
+                )
             else:
-                y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
-                y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                y1 = _sub_no_fma(
+                    _cast_rtne(x1 * c1, term_ty).to(tl.float32), _cast_rtne(x2 * s1, term_ty).to(tl.float32)
+                )
+                y2 = _add_no_fma(
+                    _cast_rtne(x2 * c2, term_ty).to(tl.float32), _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                )
             tl.store(y_ptr + y_base + half_offs, _cast_rtne(y1, y_ptr.dtype.element_ty), mask=half_mask)
             tl.store(y_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, y_ptr.dtype.element_ty), mask=half_mask)
             if HAS_PASS:
@@ -293,8 +327,10 @@ def _rope_qk_kernel(
         pass_mask = pass_offs < pass_dim
         rot_dim = 2 * half_dim
 
+    q_term_ty = q_ptr.dtype.element_ty if IS_BACKWARD else oq_ptr.dtype.element_ty
+    k_term_ty = k_ptr.dtype.element_ty if IS_BACKWARD else ok_ptr.dtype.element_ty
+
     if pid_h < q_head_blocks:
-        term_ty = q_ptr.dtype.element_ty if IS_BACKWARD else oq_ptr.dtype.element_ty
         h0 = pid_h.to(tl.int64) * BLOCK_H
         x_bs = b * q_stride_b + s * q_stride_s
         y_bs = b * oq_stride_b + s * oq_stride_s
@@ -306,11 +342,19 @@ def _rope_qk_kernel(
                 x1 = tl.load(q_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 x2 = tl.load(q_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 if IS_BACKWARD:
-                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
-                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
+                    y1 = _add_no_fma(
+                        _cast_rtne(x1 * c1, q_term_ty).to(tl.float32), _cast_rtne(x2 * s2, q_term_ty).to(tl.float32)
+                    )
+                    y2 = _sub_no_fma(
+                        _cast_rtne(x2 * c2, q_term_ty).to(tl.float32), _cast_rtne(x1 * s1, q_term_ty).to(tl.float32)
+                    )
                 else:
-                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
-                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                    y1 = _sub_no_fma(
+                        _cast_rtne(x1 * c1, q_term_ty).to(tl.float32), _cast_rtne(x2 * s1, q_term_ty).to(tl.float32)
+                    )
+                    y2 = _add_no_fma(
+                        _cast_rtne(x2 * c2, q_term_ty).to(tl.float32), _cast_rtne(x1 * s2, q_term_ty).to(tl.float32)
+                    )
                 tl.store(oq_ptr + y_base + half_offs, _cast_rtne(y1, oq_ptr.dtype.element_ty), mask=half_mask)
                 tl.store(
                     oq_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, oq_ptr.dtype.element_ty), mask=half_mask
@@ -319,7 +363,6 @@ def _rope_qk_kernel(
                     p = tl.load(q_ptr + x_base + rot_dim + pass_offs, mask=pass_mask, other=0.0)
                     tl.store(oq_ptr + y_base + rot_dim + pass_offs, p.to(oq_ptr.dtype.element_ty), mask=pass_mask)
     else:
-        term_ty = k_ptr.dtype.element_ty if IS_BACKWARD else ok_ptr.dtype.element_ty
         h0 = (pid_h - q_head_blocks).to(tl.int64) * BLOCK_H
         x_bs = b * k_stride_b + s * k_stride_s
         y_bs = b * ok_stride_b + s * ok_stride_s
@@ -331,11 +374,19 @@ def _rope_qk_kernel(
                 x1 = tl.load(k_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 x2 = tl.load(k_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 if IS_BACKWARD:
-                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
-                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
+                    y1 = _add_no_fma(
+                        _cast_rtne(x1 * c1, k_term_ty).to(tl.float32), _cast_rtne(x2 * s2, k_term_ty).to(tl.float32)
+                    )
+                    y2 = _sub_no_fma(
+                        _cast_rtne(x2 * c2, k_term_ty).to(tl.float32), _cast_rtne(x1 * s1, k_term_ty).to(tl.float32)
+                    )
                 else:
-                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
-                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                    y1 = _sub_no_fma(
+                        _cast_rtne(x1 * c1, k_term_ty).to(tl.float32), _cast_rtne(x2 * s1, k_term_ty).to(tl.float32)
+                    )
+                    y2 = _add_no_fma(
+                        _cast_rtne(x2 * c2, k_term_ty).to(tl.float32), _cast_rtne(x1 * s2, k_term_ty).to(tl.float32)
+                    )
                 tl.store(ok_ptr + y_base + half_offs, _cast_rtne(y1, ok_ptr.dtype.element_ty), mask=half_mask)
                 tl.store(
                     ok_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, ok_ptr.dtype.element_ty), mask=half_mask
