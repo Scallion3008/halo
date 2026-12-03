@@ -272,6 +272,8 @@ class DistributedTrainerMixin(
         self._moe_balancing = kwargs.pop("moe_balancing", "auto")
         # Datasets pre-sharded per DP rank: re-sharding in the DataLoader drops ~(N-1)/N of each slice.
         self._dataset_presharded = kwargs.pop("dataset_presharded", False)
+        # Text-only runs on a multimodal checkpoint isolate unused media towers into their own FSDP2 groups.
+        self._separate_media_groups = bool(kwargs.pop("separate_media_groups", False))
         self._eval_dataloaders: dict[str, Any] = {}
 
         model, ctor_training_args = get_ctor_model_and_config(ctor_args, kwargs, ctor_positions)

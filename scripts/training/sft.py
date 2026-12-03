@@ -532,6 +532,7 @@ def main():
         peft_config=peft_config,
         data_collator=collator,
         callbacks=callbacks,
+        separate_media_groups=not is_vlm,
         **distributed_trainer_kwargs(args, parallelism_config, dataset_presharded=dataset_presharded),
     )
     run_trainer(trainer, context, method_name="SFT", extra_start_log=[f"modality: {'vlm' if is_vlm else 'text'}"])

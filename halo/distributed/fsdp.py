@@ -31,6 +31,7 @@ from halo.models.introspection.module_tree import (
     backbone_with_layers,
     decoder_layers,
     input_embedding_backbone,
+    media_module_names,
 )
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
@@ -45,6 +46,8 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# Forward kwargs that route into media towers; refused when those towers sit in separate FSDP2 groups.
+_MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos", "input_features")
 
 
 class IdentityParamSet:
@@ -279,6 +282,32 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _reject_media_inputs(_module: nn.Module, _args: tuple, kwargs: dict) -> None:
+    """Refuse media kwargs on a model whose media modules were isolated into separate FSDP2 groups."""
+    present = [key for key in _MEDIA_INPUT_KEYS if kwargs.get(key) is not None]
+    if not present:
+        return
+    raise ValueError(
+        f"Received media input(s) {present} on a model whose media towers were isolated into separate FSDP2 "
+        f"groups (separate_media_groups=True) for text-only training: a rank receiving media while peers do not "
+        f"would deadlock on the isolated tower's AllGather/ReduceScatter. Run with separate_media_groups=False "
+        f"(a multimodal dataset path) when training on media rows."
+    )
+
+
+def _install_media_input_refusal(model: nn.Module) -> None:
+    """Idempotently guard ``model`` against media inputs when its media towers live in separate FSDP2 groups."""
+    if _reject_media_inputs in model._forward_pre_hooks.values():
+        return
+    model.register_forward_pre_hook(_reject_media_inputs, with_kwargs=True)
+
+
+def _group_holds_any_param(module: nn.Module, param_ids: set[int]) -> bool:
+    """Whether ``module``'s FSDP2 parameter group owns at least one parameter whose id is in ``param_ids``."""
+    group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
+    return group is not None and any(id(fsdp_param.sharded_param) in param_ids for fsdp_param in group.fsdp_params)
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -290,15 +319,18 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
         fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None
         for fsdp_param in trainable
     ]
-    present = torch.tensor(local, dtype=torch.uint8, device=group.device)
+    is_cuda = group.device.type == "cuda"
+    present = torch.tensor(local, dtype=torch.uint8, pin_memory=is_cuda).to(group.device, non_blocking=is_cuda)
     # MAX along the shard dim, then along the replicate dim, is the MAX over every rank of an HSDP mesh.
     if isinstance(group.mesh_info, FSDPMeshInfo):
         dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._reduce_scatter_process_group)
     if isinstance(group.mesh_info, DDPMeshInfo):
         dist.all_reduce(present, op=dist.ReduceOp.MAX, group=group._all_reduce_process_group)
-    for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
-        if anywhere and not here:
-            fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
+    # Every rank joins the all_reduce above, but a rank already holding every grad needs no DtoH readback.
+    if not all(local):
+        for fsdp_param, here, anywhere in zip(trainable, local, present.tolist(), strict=True):
+            if anywhere and not here:
+                fsdp_param.unsharded_param.grad = torch.zeros_like(fsdp_param.unsharded_param)
     # The reduce takes one dtype, and an earlier microstep moved its parameters' gradients to the reduce dtype.
     if any(fsdp_param.unsharded_accumulated_grad is not None for fsdp_param in trainable):
         for fsdp_param in trainable:
@@ -331,11 +363,14 @@ def apply_fsdp2_per_layer(
     ignored_params: "IdentityParamSet",
     *,
     layers_per_unit: int | None = None,
+    separate_media_groups: bool = False,
 ) -> int:
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
     runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
-    backward reads before the gradient reaches the hidden state that would re-gather them."""
+    backward reads before the gradient reaches the hidden state that would re-gather them. With
+    ``separate_media_groups=True``, each media tower sits in its own shard group before the backbone so text-only runs
+    never all-gather or reduce-scatter it."""
     _warn_fp32_pins_cast_by_policy(model, mp_policy)
     underlying_model = backbone_with_layers(model) or model
 
@@ -368,6 +403,32 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    media_names = media_module_names(model)
+    if separate_media_groups and media_names:
+        isolated_media: list[str] = []
+        for name in media_names:
+            media_mod = model.get_submodule(name)
+            if media_mod is model or media_mod is embed_backbone:
+                continue
+            media_left_out = _left_out((media_mod,), root_reserved)
+            if not any(param not in media_left_out for param in media_mod.parameters()):
+                continue
+            media_splits = _uniform_dtype_split(media_mod, media_left_out)
+            for sub in media_splits:
+                _shard(sub, reserved=root_reserved)
+            _shard(media_mod, reserved=root_reserved)
+            if media_splits:
+                _unshard_with_layer(media_mod, media_splits)
+            sharded += 1 + len(media_splits)
+            isolated_media.append(name)
+        if isolated_media:
+            _install_media_input_refusal(model)
+            if is_global_main_process():
+                logger.info(
+                    f"    - Isolated {len(isolated_media)} unused media module(s) into separate FSDP2 group(s): "
+                    f"{isolated_media}"
+                )
+
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -405,9 +466,17 @@ def apply_fsdp2_per_layer(
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
 
-    if config_declares_multimodality(getattr(model, "config", None)):
-        for module in {embed_backbone, model}:
-            _agree_grad_presence_before_reducing(module)
+    if config_declares_multimodality(getattr(model, "config", None)) and media_names:
+        media_trainable_ids = {
+            id(param)
+            for name in media_names
+            for param in model.get_submodule(name).parameters()
+            if param.requires_grad
+        }
+        if media_trainable_ids:
+            for module in {embed_backbone, model}:
+                if _group_holds_any_param(module, media_trainable_ids):
+                    _agree_grad_presence_before_reducing(module)
     return sharded
 
 
@@ -420,6 +489,7 @@ def _apply_fsdp2(
     topology: str,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    separate_media_groups: bool = False,
 ) -> None:
     mp_policy = mixed_precision_policy(
         compute_dtype,
@@ -445,6 +515,7 @@ def _apply_fsdp2(
         mp_policy,
         reshard_after_forward,
         IdentityParamSet(ignored_params or ()),
+        separate_media_groups=separate_media_groups,
     )
 
     if is_global_main_process():
@@ -506,6 +577,7 @@ def apply_fsdp2_for_dp(
     reshard_after_forward: bool = False,
     dp_replicate_size: int = 1,
     ignored_params_replicated: bool = False,
+    separate_media_groups: bool = False,
 ) -> bool:
     """Wrap ``model`` per unit of decoder layers for data-parallel grad sync in place; returns whether it ran.
     ``ignored_params`` (EP modules, frozen params of a dtype no trainable one shares) stay out;
@@ -531,6 +603,7 @@ def apply_fsdp2_for_dp(
         ),
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        separate_media_groups=separate_media_groups,
     )
     replicated = IdentityParamSet((ignored_params or ()) if ignored_params_replicated else ())
     broadcast = _start_replicas_identical(model, dp_mesh, replicated)
@@ -548,6 +621,7 @@ def apply_fsdp2_for_tp(
     dp_size: int,
     ignored_params: list[nn.Parameter] | None = None,
     reshard_after_forward: bool = False,
+    separate_media_groups: bool = False,
 ) -> bool:
     """Wrap the DP dimension of a TP run over ``device_mesh``, the one its params are sharded on; returns whether it
     ran. ``dp_size`` is the caller's ``data_parallel_size``, never ``world // tp_size``. ``ignored_params`` are EP
@@ -573,6 +647,7 @@ def apply_fsdp2_for_tp(
         topology=f"DP×TP {dp_size}×{device_mesh[MeshDim.TP].size()}",
         ignored_params=ignored_params,
         reshard_after_forward=reshard_after_forward,
+        separate_media_groups=separate_media_groups,
     )
     return True
 
