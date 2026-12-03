@@ -44,3 +44,4 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 - Rules read and accepted by: @Scallion3008, 2026-12-02
 - Rules read and accepted by: @N00bcak, 2026-12-03
+- Rules read and accepted by: @waterpingy, 2026-12-03
