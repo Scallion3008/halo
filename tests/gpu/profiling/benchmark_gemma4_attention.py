@@ -12,6 +12,7 @@ import torch.nn.functional as F
 import triton
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from halo.kernels.split_head_attention import split_head_attention
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import flex_sliding_attention
 from tests.common.attention_stubs import causal_attention
@@ -22,7 +23,7 @@ HEADS = 16
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--backend", choices=("sdpa", "eager", "halo", "fa2", "fa4"), required=True)
+    parser.add_argument("--backend", choices=("sdpa", "eager", "halo", "triton", "fa2", "fa4"), required=True)
     parser.add_argument("--layer", choices=tuple(LAYERS), required=True)
     parser.add_argument("--seq", type=int, required=True)
     parser.add_argument("--out", required=True)
@@ -56,7 +57,7 @@ def main():
             (torch.softmax(scores.float(), -1).to(q.dtype) @ vv).backward(grad)
     elif args.backend == "halo":
         patch_sdpa_for_wide_heads()  # The Gemma 4 loader's process-wide SDPA pin.
-        module = causal_attention(HEADS, kv_heads, head_dim)
+        module = causal_attention(HEADS, kv_heads, head_dim, sliding_window=window)
         # The ``sdpa`` rows' masks: the dense window on a sliding layer, none (causal) on a global one.
         pos = torch.arange(seq, device="cuda")
         mask = ((pos[None] <= pos[:, None]) & (pos[:, None] - pos[None] < window))[None, None] if window else None
@@ -64,6 +65,12 @@ def main():
 
         def step():
             out, _ = flex_sliding_attention(module, q, k, v, mask, scaling=1.0, sliding_window=window)
+            out.backward(grad_t)
+    elif args.backend == "triton":
+        grad_t = grad.transpose(1, 2).contiguous()
+
+        def step():
+            out = split_head_attention(q, k, v, scale=1.0, window_size=window)
             out.backward(grad_t)
     elif args.backend == "fa2":
         from flash_attn import flash_attn_func  # noqa: PLC0415 - optional dependency
@@ -95,6 +102,12 @@ def main():
 
     record = {"backend": args.backend, "layer": args.layer, "seq": seq, "torch": torch.__version__}
     try:
+        fwd_bwd()
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats()
+        fwd_bwd()
+        torch.cuda.synchronize()
+        record["peak_gib"] = round(torch.cuda.max_memory_allocated() / 2**30, 3)
         record["fwd_bwd_ms"] = triton.testing.do_bench(fwd_bwd, warmup=5, rep=40)
     except Exception as exc:  # A backend rejecting this shape is a result, not a crash.
         record["error"] = f"{type(exc).__name__}: {str(exc)[:200]}"
