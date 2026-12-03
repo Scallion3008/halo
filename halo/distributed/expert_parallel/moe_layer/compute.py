@@ -7,16 +7,34 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.kernels.expert_gemm import expert_gemm
-from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
-from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
+from halo.kernels.fused_glu import (
+    GluCombine,
+    fused_glu_enabled,
+    glu_bwd_weighted,
+    glu_forward,
+    resolve_fused_glu_mul,
+    warm_glu_bwd_weighted,
+)
+from halo.kernels.grouped_mm import (
+    GROUPED_MM_SMALL_TILE_DIM,
+    gather_dual_grouped_mm,
+    gather_grouped_mm,
+    materialize_grouped_mm_grad,
+)
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
+from halo.kernels.moe_permute import (
+    MoEGatherPermute,
+    MoEWeightedUnpermute,
+    gather_reduce_rows,
+    warm_permute_kernels,
+)
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
@@ -26,6 +44,141 @@ logger = logging.getLogger(__name__)
 # Tokens the expert-kernel warmup runs. The kernels do not specialize on their row count
 # (``do_not_specialize``), so one count compiles the binary every dispatch size runs.
 _WARMUP_TOKENS = 16
+# Minimum sorted-token buffer size (bytes) before trading a backward index_select for saving recv tokens instead.
+_RECOMPUTE_SORTED_MIN_BYTES = 256 * 1024 * 1024
+
+
+class _FusedGluDownUnpermute(torch.autograd.Function):
+    """Fused ``GLU -> down_proj -> MoEWeightedUnpermute`` using the linear-adjoint identity in backward:
+    ``<g_raw, h @ W_down> == <g_raw @ W_down.T, h>`` and ``dL/dW_down == (w * h).T @ g_raw``. Drops both
+    ``expert_out`` and ``glu_out`` from saved activations while recomputing ``h`` in registers inside one Triton pass."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        gate_or_gate_up: torch.Tensor,
+        up_or_none: torch.Tensor | None,
+        down_w: torch.Tensor,
+        weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+        combine: GluCombine,
+    ) -> torch.Tensor:
+        packed = up_or_none is None
+        if gate_or_gate_up.stride(-1) != 1:
+            gate_or_gate_up = gate_or_gate_up.contiguous()
+        if up_or_none is not None and up_or_none.stride(-1) != 1:
+            up_or_none = up_or_none.contiguous()
+        weights = weights.contiguous()
+        sorted_token_idx = sorted_token_idx.contiguous()
+        offs = offs.to(torch.int32)
+
+        if packed:
+            width = gate_or_gate_up.shape[-1] // 2
+            gate, up = gate_or_gate_up[:, :width], gate_or_gate_up[:, width:]
+        else:
+            assert up_or_none is not None
+            gate, up = gate_or_gate_up, up_or_none
+
+        glu_out = glu_forward(gate, up, combine)
+        expert_out = F.grouped_mm(glu_out, down_w, offs=offs)
+        out = gather_reduce_rows(expert_out, inv_map, weights)
+
+        needs_gate = ctx.needs_input_grad[0]
+        needs_up = (not packed) and ctx.needs_input_grad[1]
+        needs_glu = needs_gate or needs_up
+        needs_down_w = ctx.needs_input_grad[2]
+        needs_weights = ctx.needs_input_grad[3]
+        needs_any = needs_glu or needs_down_w or needs_weights
+
+        ctx.save_for_backward(
+            gate_or_gate_up if needs_any else None,
+            up_or_none if (not packed and needs_any) else None,
+            down_w if (needs_glu or needs_weights) else None,
+            weights if needs_any else None,
+            sorted_token_idx,
+            offs if needs_any else None,
+        )
+        ctx.combine = combine
+        ctx.packed = packed
+        ctx.down_w_shape, ctx.down_w_dtype = down_w.shape, down_w.dtype
+        ctx.weights_dtype = weights.dtype
+        ctx.gate_shape, ctx.gate_dtype = gate_or_gate_up.shape, gate_or_gate_up.dtype
+        ctx.up_shape, ctx.up_dtype = (None, None) if packed else (up_or_none.shape, up_or_none.dtype)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        gate_or_gate_up, up_or_none, down_w, weights, sorted_token_idx, offs = ctx.saved_tensors
+        needs_gate = ctx.needs_input_grad[0]
+        needs_up = (not ctx.packed) and ctx.needs_input_grad[1]
+        needs_glu = needs_gate or needs_up
+        needs_down_w = ctx.needs_input_grad[2]
+        needs_weights = ctx.needs_input_grad[3]
+
+        n_sorted = sorted_token_idx.shape[0]
+        if n_sorted == 0:
+            grad_gate = (
+                torch.empty(ctx.gate_shape, device=grad_out.device, dtype=ctx.gate_dtype) if needs_gate else None
+            )
+            grad_up = torch.empty(ctx.up_shape, device=grad_out.device, dtype=ctx.up_dtype) if needs_up else None
+            grad_down_w = (
+                torch.zeros(ctx.down_w_shape, device=grad_out.device, dtype=ctx.down_w_dtype) if needs_down_w else None
+            )
+            grad_weights = (
+                torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
+            )
+            return grad_gate, grad_up, grad_down_w, grad_weights, None, None, None, None
+
+        if grad_out.stride(-1) != 1:
+            grad_out = grad_out.contiguous()
+        g_raw = materialize_grouped_mm_grad(grad_out.index_select(0, sorted_token_idx))
+
+        if ctx.packed:
+            width = gate_or_gate_up.shape[-1] // 2
+            gate, up = gate_or_gate_up[:, :width], gate_or_gate_up[:, width:]
+        else:
+            gate, up = gate_or_gate_up, up_or_none
+
+        if not (needs_glu or needs_weights):
+            grad_down_w = None
+            if needs_down_w:
+                h = glu_forward(gate, up, ctx.combine)
+                h_weighted = h * weights.unsqueeze(-1).to(h.dtype)
+                grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs)
+            return None, None, grad_down_w, None, None, None, None, None
+
+        u = F.grouped_mm(g_raw, down_w.transpose(-2, -1), offs=offs)
+
+        grad_gate = None
+        grad_up = None
+        dgate = None
+        dup = None
+        if needs_glu:
+            if ctx.packed:
+                grad_gate = torch.empty_like(gate_or_gate_up)
+                dgate, dup = grad_gate[:, :width], grad_gate[:, width:]
+            else:
+                dgate = torch.empty_like(gate)
+                dup = torch.empty_like(up)
+                grad_gate = dgate if needs_gate else None
+                grad_up = dup if needs_up else None
+
+        grad_weights, h_weighted = glu_bwd_weighted(
+            gate,
+            up,
+            u,
+            weights,
+            dgate,
+            dup,
+            ctx.combine,
+            write_glu_grad=needs_glu,
+            weight_grad=needs_weights,
+            needs_h_weighted=needs_down_w,
+        )
+        grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs) if needs_down_w else None
+        return grad_gate, grad_up, grad_down_w, grad_weights, None, None, None, None
 
 
 class EPExpertComputeMixin:
@@ -172,6 +325,16 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    if self._supports_fused_glu_down_unpermute(device):
+                        assert isinstance(self._fused_glu_mul, GluCombine)
+                        warm_glu_bwd_weighted(
+                            _WARMUP_TOKENS,
+                            self._expert_intermediate_width(),
+                            self._fused_glu_mul,
+                            packed=self._stores_fused_glu,
+                            device=device,
+                            dtype=dtype,
+                        )
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -233,6 +396,34 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _supports_fused_glu_down_unpermute(self, device: torch.device) -> bool:
+        """Whether this layer's architecture and precision run the fused linear-adjoint ``GLU + down_proj + unpermute``
+        backward (independent of per-projection LoRA toggles so warm-up compiles it ahead of dispatch)."""
+        return (
+            device.type == "cuda"
+            and fused_glu_enabled()
+            and isinstance(self._fused_glu_mul, GluCombine)
+            and (self._lowp is None or not self._lowp.enabled)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        )
+
+    def _can_fuse_glu_down_unpermute(self, tokens: torch.Tensor) -> bool:
+        return self._supports_fused_glu_down_unpermute(tokens.device) and not (
+            self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs
+        )
+
+    @staticmethod
+    def _should_recompute_sorted_tokens(tokens: torch.Tensor, n_sorted: int, needs_weight_grad: bool) -> bool:
+        """Trade one backward ``index_select`` for saving ``[recv_N, H]`` instead of ``[n_sorted, H]`` when
+        ``sorted_tokens`` is both large and substantially expanded over ``tokens``."""
+        if not (needs_weight_grad and torch.is_grad_enabled()):
+            return False
+        if tokens.shape[0] * 4 >= n_sorted * 3:
+            return False
+        return n_sorted * tokens.shape[-1] * tokens.element_size() >= _RECOMPUTE_SORTED_MIN_BYTES
+
     def _compute_experts_grouped(
         self,
         tokens: torch.Tensor,
@@ -244,6 +435,9 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
+        if self._can_fuse_glu_down_unpermute(tokens):
+            return self._compute_experts_grouped_fused(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
+
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
             self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
@@ -253,6 +447,69 @@ class EPExpertComputeMixin:
 
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
+        )
+
+    def _compute_experts_grouped_fused(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Grouped-GEMM path with conditional ``sorted_tokens`` recompute and fused linear-adjoint
+        ``GLU + down_proj + weighted unpermute``."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
+        )
+        n_sorted = sorted_token_idx.shape[0]
+        x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
+
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            if self._stores_fused_glu:
+                can_recompute = not (
+                    self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs
+                ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.gate_up_proj.requires_grad)
+                if can_recompute:
+                    gate_up = gather_grouped_mm(
+                        x_tokens, self.gate_up_proj.to(output_dtype), sorted_token_idx, inv_map, offs=offs
+                    )
+                else:
+                    sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+                gate_arg, up_arg = gate_up, None
+            else:
+                can_recompute = not (
+                    self._expert_adapters_enabled
+                    and ("gate_proj" in self._expert_lora_attrs or "up_proj" in self._expert_lora_attrs)
+                ) and self._should_recompute_sorted_tokens(
+                    x_tokens, n_sorted, self.gate_proj.requires_grad or self.up_proj.requires_grad
+                )
+                if can_recompute:
+                    gate_arg, up_arg = gather_dual_grouped_mm(
+                        x_tokens,
+                        self.gate_proj.to(output_dtype),
+                        self.up_proj.to(output_dtype),
+                        sorted_token_idx,
+                        inv_map,
+                        offs=offs,
+                    )
+                else:
+                    sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    gate_arg = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype)
+                    up_arg = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+
+        return _FusedGluDownUnpermute.apply(
+            gate_arg,
+            up_arg,
+            self.down_proj.to(output_dtype),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            offs,
+            self._fused_glu_mul,
         )
 
     def _grouped_expert_ffn(

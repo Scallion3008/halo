@@ -16,8 +16,8 @@ DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 # A bf16 result accumulated in fp32 is the exact result rounded once; rounding a partial sum to bf16 lands 1.4x-1.7x
 # that floor at dense routings.
 BF16_FLOOR_RATIO_MAX = 1.1
-# (tokens, top_k, hidden, fraction of the top_k slots that hold a row)
-ROUTINGS = ((517, 8, 2816, 0.5), (64, 4, 100, 1.0), (33, 8, 1025, 0.1))
+# (tokens, top_k, hidden, fraction of the top_k slots that hold a row) — includes >4096 for the multi-tile bwd path.
+ROUTINGS = ((517, 8, 2816, 0.5), (64, 4, 100, 1.0), (33, 8, 1025, 0.1), (41, 4, 5120, 0.5))
 
 
 def _routing(n_tokens: int, top_k: int, n_sorted: int, generator: torch.Generator):
@@ -92,9 +92,10 @@ def test_one_backward_compile_serves_every_gradient_row_stride():
 
 def test_gather_reduce_sums_only_real_rows():
     src = torch.arange(1, 7, device="cuda", dtype=torch.float32).unsqueeze(-1).expand(6, 3).contiguous()
-    inv_map = torch.tensor([[0, 3], [5, 6], [6, 6]], device="cuda")  # 6 == len(src): sentinel.
+    # 6 == len(src): sentinel, including a sentinel preceding a real slot.
+    inv_map = torch.tensor([[0, 3], [5, 6], [6, 2], [6, 6]], device="cuda")
     out = gather_reduce_rows(src, inv_map)
-    torch.testing.assert_close(out[:, 0], torch.tensor([1.0 + 4.0, 6.0, 0.0], device="cuda"))
+    torch.testing.assert_close(out[:, 0], torch.tensor([1.0 + 4.0, 6.0, 3.0, 0.0], device="cuda"))
 
 
 def test_gather_reduce_takes_a_strided_weight():

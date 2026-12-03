@@ -16,6 +16,7 @@ from halo.kernels.fused_glu import (
     GluCombine,
     clamped_silu_mul_eager,
     gelu_tanh_mul_eager,
+    glu_bwd_weighted,
     gptoss_glu_eager,
     silu_mul_eager,
     silu_then_clamp_mul_eager,
@@ -283,6 +284,96 @@ def test_one_compile_serves_every_row_count():
     assert [_compiled_binaries(kernel) for kernel in kernels] == warm, "a row count compiled a new binary"
 
 
+def test_glu_bwd_weighted_matches_fp64_reference():
+    """Fused linear-adjoint GLU backward matches fp64 eager across all combines, packed/separate layouts,
+    zero-weight rows, and multi-tile widths (>4096)."""
+    combines = (
+        (GluCombine.silu(), silu_mul_eager),
+        (GluCombine.gelu_tanh(), gelu_tanh_mul_eager),
+        (GluCombine.clamped_silu(2.0), lambda g, p: clamped_silu_mul_eager(g, p, 2.0)),
+        (GluCombine.clamped_silu(2.0, clamp_activated=True), lambda g, p: silu_then_clamp_mul_eager(g, p, 2.0)),
+        (GluCombine.gptoss(ALPHA, 2.0), lambda g, p: gptoss_glu_eager(g, p, ALPHA, 2.0)),
+    )
+    for combine, eager_fn in combines:
+        for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 5e-2)):
+            for width in (5, 704, 5120):
+                n = 67
+                generator = torch.Generator(device="cuda").manual_seed(width)
+                base = torch.randn(n, 2 * width, generator=generator, device="cuda", dtype=dtype) * 2.5
+                u = torch.randn(n, width, generator=generator, device="cuda", dtype=dtype)
+                weights = torch.randn(n, generator=generator, device="cuda", dtype=dtype)
+                weights[::7] = 0.0  # Explicit w=0 rows: grad_w stays nonzero while dgate/dup/h_weighted vanish.
+
+                ref_g = base[:, :width].double().requires_grad_(True)
+                ref_p = base[:, width:].double().requires_grad_(True)
+                ref_h = eager_fn(ref_g, ref_p)
+                ref_h.backward(u.double() * weights.double().unsqueeze(-1))
+                ref_grad_w = (u.double() * ref_h.detach()).sum(dim=-1)
+                ref_hw = ref_h.detach() * weights.double().unsqueeze(-1)
+
+                # Packed layout.
+                dgate_up = torch.empty_like(base)
+                gw, hw = glu_bwd_weighted(
+                    base[:, :width],
+                    base[:, width:],
+                    u,
+                    weights,
+                    dgate_up[:, :width],
+                    dgate_up[:, width:],
+                    combine,
+                )
+                assert max_abs_rel_err(dgate_up[:, :width], ref_g.grad) < tol, (combine.name, dtype, width, "dgate")
+                assert max_abs_rel_err(dgate_up[:, width:], ref_p.grad) < tol, (combine.name, dtype, width, "dup")
+                assert max_abs_rel_err(gw, ref_grad_w) < tol, (combine.name, dtype, width, "grad_w")
+                assert max_abs_rel_err(hw, ref_hw) < tol, (combine.name, dtype, width, "h_weighted")
+                assert torch.all(dgate_up[::7] == 0) and torch.all(hw[::7] == 0)
+
+                # Separate contiguous layout must match packed bit for bit.
+                g_sep, p_sep = base[:, :width].contiguous(), base[:, width:].contiguous()
+                dg_sep, dp_sep = torch.empty_like(g_sep), torch.empty_like(p_sep)
+                gw_sep, hw_sep = glu_bwd_weighted(g_sep, p_sep, u, weights, dg_sep, dp_sep, combine)
+                assert torch.equal(dg_sep, dgate_up[:, :width])
+                assert torch.equal(dp_sep, dgate_up[:, width:])
+                assert torch.equal(gw_sep, gw) and torch.equal(hw_sep, hw)
+
+
+def test_glu_bwd_weighted_one_compile_serves_all_flags_and_row_counts():
+    """All grad-flag combinations and varying dispatch sizes must reuse the one warmed binary."""
+    kernel = fused_glu._glu_bwd_weighted_kernel
+    combine = GluCombine.gelu_tanh()
+    width = 704
+
+    def run(rows: int, *, write_glu_grad: bool, weight_grad: bool, needs_h_weighted: bool):
+        gate_up = torch.randn(rows, 2 * width, device="cuda", dtype=torch.bfloat16)
+        u = torch.randn(rows, width, device="cuda", dtype=torch.bfloat16)
+        w = torch.randn(rows, device="cuda", dtype=torch.bfloat16)
+        dgu = torch.empty_like(gate_up) if write_glu_grad else None
+        return glu_bwd_weighted(
+            gate_up[:, :width],
+            gate_up[:, width:],
+            u,
+            w,
+            dgu[:, :width] if dgu is not None else None,
+            dgu[:, width:] if dgu is not None else None,
+            combine,
+            write_glu_grad=write_glu_grad,
+            weight_grad=weight_grad,
+            needs_h_weighted=needs_h_weighted,
+        )
+
+    kernel.device_caches.clear()
+    run(16, write_glu_grad=True, weight_grad=True, needs_h_weighted=True)
+    warm = _compiled_binaries(kernel)
+    for rows in (1, 17, 64, 513):
+        for write_glu in (True, False):
+            for w_grad in (True, False):
+                for need_hw in (True, False):
+                    gw, hw = run(rows, write_glu_grad=write_glu, weight_grad=w_grad, needs_h_weighted=need_hw)
+                    assert (gw is not None) is w_grad
+                    assert (hw is not None) is need_hw
+    assert _compiled_binaries(kernel) == warm, "a flag combo or row count compiled a new weighted GLU backward binary"
+
+
 def test_large_numel_int64_offset():
     """Rows address as ``row * stride`` in int64; in int32 that wraps negative past 2**31 elements (ep8 past the DeepEP
     token ceiling, where skewed routing piles >745k tokens onto a rank) and the kernel illegal-accesses."""
@@ -344,6 +435,12 @@ def run(ctx) -> dict:
         test_up_plus_one_is_all_that_separates_the_two_pre_activation_variants,
     )
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
+    record_check(checks, "glu_bwd_weighted_matches_fp64_reference", test_glu_bwd_weighted_matches_fp64_reference)
+    record_check(
+        checks,
+        "glu_bwd_weighted_one_compile_serves_all_flags_and_row_counts",
+        test_glu_bwd_weighted_one_compile_serves_all_flags_and_row_counts,
+    )
     record_check(
         checks, "the_switch_runs_every_combine_eagerly_on_cuda", test_the_switch_runs_every_combine_eagerly_on_cuda
     )
