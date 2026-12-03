@@ -293,6 +293,7 @@ def test_flex_sliding_dispatch_for_wide_and_sliding_backends():
     real_sha = sdpa_flex_sliding.split_head_attention
     with (
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton"}),
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding, "split_head_attention", lambda *a, **kw: calls.append(1) or real_sha(*a, **kw)
         ),

@@ -616,12 +616,19 @@ def flex_sliding_attention(
     causal = module.is_causal if is_causal is None else is_causal
     same_shape_self = query.shape[-1] == value.shape[-1] and query.shape[-2] == key.shape[-2]
 
+    # Keep cuBLAS matmul attention within its 2 GiB score budget (faster than split-head at small B*S^2 and avoids
+    # CTA under-utilization on Blackwell); route wider-budget calls to Triton split-head FlashAttention instead of
+    # falling back to mem-efficient SDPA.
+    matmul_within_budget = (
+        query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+    )
     if (
         eligible
         and sliding_window is None
         and same_shape_self
         and query.shape[-1] > FLASH_MAX_HEAD_DIM
         and query.device.type == "cuda"
+        and not matmul_within_budget
         and _wide_head_attn_backend() == "triton"
     ):
         q_in, k_in, v_in = to_autocast_dtype(query, key, value)
@@ -643,6 +650,7 @@ def flex_sliding_attention(
     if (
         eligible
         and sliding_window is not None
+        and query.shape[-2] > sliding_window
         and same_shape_self
         and query.shape[-1] <= FLASH_MAX_HEAD_DIM
         and query.device.type == "cuda"
@@ -697,10 +705,7 @@ def flex_sliding_attention(
         # SDPA would run this head on its mem-efficient kernel alone.
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
-    if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
-    ):
+    if mem_efficient_only and matmul_within_budget:
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
