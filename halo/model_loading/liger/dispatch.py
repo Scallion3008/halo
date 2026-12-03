@@ -276,10 +276,9 @@ def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user
         and apply_fn.spec.composite_flce_default
         and "fused_linear_cross_entropy" not in user_overrides
         and "cross_entropy" not in user_overrides
-        and (resolved_type != model_type or model_type in apply_fn.spec.model_types)
+        and (resolved_type != model_type or (model_type in apply_fn.spec.model_types and not apply_fn.spec.causal_lm))
     ):
-        if resolved_type != model_type or not apply_fn.spec.causal_lm:
-            return True
+        return True
     return bool(config["fused_linear_cross_entropy"])
 
 

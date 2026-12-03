@@ -3,8 +3,15 @@
 
 import pytest
 import torch
-from transformers import Gemma4Config, Gemma4ForConditionalGeneration, MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+import torch.nn.functional as F
+from transformers import (
+    Gemma4Config,
+    Gemma4ForConditionalGeneration,
+    MuseGlimmerConfig,
+    MuseGlimmerForConditionalGeneration,
+)
 
+from halo.kernels.chunked_head_loss import chunked_head_cross_entropy, head_ce_chunk_rows
 from halo.model_loading.liger import dispatch
 from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
 from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model
@@ -88,6 +95,72 @@ def test_composite_fused_loss_and_grads_match_native(family, num_items_in_batch)
         eval_out = model(input_ids=input_ids, labels=labels)
     assert eval_out.logits is not None
     torch.testing.assert_close(eval_out.loss, native_out.loss if num_items_in_batch is None else eval_out.loss)
+
+
+def test_chunked_head_cross_entropy_transforms_and_frozen_head():
+    assert head_ce_chunk_rows(262144, torch.bfloat16) == 2048
+    assert head_ce_chunk_rows(262144, torch.float32) == 1024
+
+    gen = torch.Generator().manual_seed(3)
+    hidden = torch.randn(15, 16, generator=gen, requires_grad=True)
+    weight = torch.randn(40, 16, generator=gen, requires_grad=True)
+    bias = torch.randn(40, generator=gen, requires_grad=True)
+    targets = torch.randint(0, 28, (15,), generator=gen)
+    targets[:3] = -100
+
+    # Reference with hidden_scale, vocab_size cut, bias, logit_scale, softcap, and num_items_in_batch.
+    ref_h = hidden.detach().clone().requires_grad_(True)
+    ref_w = weight.detach().clone().requires_grad_(True)
+    ref_b = bias.detach().clone().requires_grad_(True)
+    logits = F.linear(ref_h * 0.5, ref_w[:28], ref_b[:28]) * 0.25
+    logits = torch.tanh(logits / 1.5) * 1.5
+    ref_loss = F.cross_entropy(logits, targets, ignore_index=-100, reduction="sum") / 10.0
+    ref_loss.backward()
+
+    loss, pred = chunked_head_cross_entropy(
+        hidden,
+        weight,
+        targets,
+        bias,
+        softcap=1.5,
+        logit_scale=0.25,
+        hidden_scale=0.5,
+        vocab_size=28,
+        num_items_in_batch=10,
+        return_predicted_tokens=True,
+        chunk_rows=4,
+    )
+    loss.backward()
+    torch.testing.assert_close(loss, ref_loss)
+    torch.testing.assert_close(hidden.grad, ref_h.grad)
+    torch.testing.assert_close(weight.grad, ref_w.grad)
+    torch.testing.assert_close(bias.grad, ref_b.grad)
+    assert pred is not None
+    assert (pred[:3] == -1).all()
+    assert torch.equal(pred[3:], logits[3:].argmax(dim=-1))
+
+    # Frozen head leaves weight/bias grads None while keeping hidden grad intact.
+    frozen_h = hidden.detach().clone().requires_grad_(True)
+    frozen_w = weight.detach().clone().requires_grad_(True)
+    frozen_b = bias.detach().clone().requires_grad_(True)
+    frozen_loss, _ = chunked_head_cross_entropy(
+        frozen_h,
+        frozen_w,
+        targets,
+        frozen_b,
+        softcap=1.5,
+        logit_scale=0.25,
+        hidden_scale=0.5,
+        vocab_size=28,
+        num_items_in_batch=10,
+        frozen_head=True,
+        chunk_rows=4,
+    )
+    frozen_loss.backward()
+    torch.testing.assert_close(frozen_loss, ref_loss)
+    torch.testing.assert_close(frozen_h.grad, ref_h.grad)
+    assert frozen_w.grad is None
+    assert frozen_b.grad is None
 
 
 if __name__ == "__main__":

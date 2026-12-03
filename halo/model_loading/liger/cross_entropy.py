@@ -15,6 +15,7 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.chunked_head_loss import chunked_head_cross_entropy
 from halo.kernels.logprobs import (
     LABEL_IGNORE_INDEX,
     chunked_token_sum,
@@ -139,25 +140,6 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
-def _chunked_head_ce_and_argmax(
-    head: nn.Linear, transform: HeadTransform, flat_hidden: torch.Tensor, flat_targets: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked fp32 cross-entropy sum and per-row argmax for CPU or empty-plane calls."""
-    if flat_targets.numel() == 0:
-        return flat_hidden.sum(dtype=torch.float32) * 0.0, flat_targets.new_empty(0)
-    chunk_rows = logit_chunk_rows(transform.vocab_size or head.out_features)
-    predicted_chunks: list[torch.Tensor] = []
-
-    def _chunk_ce(hidden_chunk: torch.Tensor, target_chunk: torch.Tensor) -> torch.Tensor:
-        logits = transform.project(head, hidden_chunk)
-        with torch.no_grad():
-            predicted_chunks.append(logits.argmax(dim=-1))
-        return cross_entropy_sum(logits, target_chunk)
-
-    loss_sum = chunked_token_sum(_chunk_ce, flat_hidden, flat_targets, chunk_rows)
-    return loss_sum, torch.cat(predicted_chunks)
-
-
 def _fused_transformed_causal_lm_loss(
     head: nn.Linear, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -173,21 +155,21 @@ def _fused_transformed_causal_lm_loss(
 
     flat_hidden = rows.reshape(-1, rows.shape[-1])
     flat_targets = targets.reshape(-1)
-    if ignore_index != LABEL_IGNORE_INDEX:
-        flat_targets = torch.where(flat_targets == ignore_index, LABEL_IGNORE_INDEX, flat_targets)
-
-    if flat_hidden.is_cuda and flat_targets.numel() > 0:
-        loss_sum, predicted_tokens = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
-    else:
-        loss_sum, predicted_tokens = _chunked_head_ce_and_argmax(head, transform, flat_hidden, flat_targets)
-
-    valid = flat_targets != LABEL_IGNORE_INDEX
+    loss, predicted_tokens = chunked_head_cross_entropy(
+        flat_hidden,
+        head.weight,
+        flat_targets,
+        head.bias,
+        ignore_index=ignore_index,
+        softcap=transform.softcap,
+        logit_scale=transform.logit_scale,
+        hidden_scale=transform.hidden_scale,
+        vocab_size=transform.vocab_size,
+        num_items_in_batch=kwargs.get("num_items_in_batch"),
+        return_predicted_tokens=True,
+    )
+    valid = flat_targets != ignore_index
     num_valid = valid.sum()
-    num_items_in_batch = kwargs.get("num_items_in_batch")
-    if num_items_in_batch is not None:
-        loss = loss_sum / num_items_in_batch
-    else:
-        loss = torch.where(num_valid > 0, loss_sum / num_valid.clamp_min(1), loss_sum * 0.0)
     correct = ((predicted_tokens == flat_targets) & valid).sum(dtype=torch.float32)
     token_accuracy = correct / num_valid.to(torch.float32).clamp_min(1.0)
     return loss, token_accuracy

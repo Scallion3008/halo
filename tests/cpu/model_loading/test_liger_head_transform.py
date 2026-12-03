@@ -86,9 +86,11 @@ def test_fused_loss_trains_a_softcapped_head(monkeypatch):
 
 def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
-    truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
+    kept_vocab = model.config.vocab_size // 2
+    truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=kept_vocab))
     monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
     input_ids, labels = _batch(model)
+    labels = torch.where(labels >= 0, labels % kept_vocab, labels)
     with torch.no_grad():
         unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
         fused = model(input_ids=input_ids, labels=labels)
