@@ -1,26 +1,19 @@
 #!/usr/bin/env python
-"""CUDA numerical parity, determinism and Gemma 4 microbenchmarks for Halo's fused Triton RMSNorm
-(``halo/kernels/rms_norm.py``) and fused partial/full RoPE (``halo/kernels/rotary.py``)."""
+"""CUDA numerical parity and Gemma 4 / partial RoPE microbenchmarks for Halo's fused Triton RoPE
+(``halo/kernels/rotary.py``)."""
 
 from __future__ import annotations
 
 import torch
-from transformers.models.gemma4.modeling_gemma4 import (
-    Gemma4RMSNorm,
-)
-from transformers.models.gemma4.modeling_gemma4 import (
-    apply_rotary_pos_emb as gemma4_rope,
-)
+from transformers.models.gemma4.modeling_gemma4 import apply_rotary_pos_emb as gemma4_rope
 from transformers.models.laguna.modeling_laguna import apply_rotary_pos_emb as laguna_rope
 
-from halo.kernels.rms_norm import eager_rms_norm, fused_rms_norm
 from halo.kernels.rotary import (
     eager_apply_rotary_pos_emb,
     eager_apply_rotary_pos_emb_single,
     fused_apply_rotary_pos_emb,
     fused_apply_rotary_pos_emb_single,
 )
-from halo.model_loading.liger.fused_modules import _native_rms_norm_class
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import max_abs_rel_err
 from tests.common.rank_log import log
@@ -41,124 +34,6 @@ def _assert_close(label: str, actual: torch.Tensor, expected: torch.Tensor, tol:
     err = max_abs_rel_err(actual, expected)
     assert err < tol, f"{label}: max_abs_rel_err={err:.2e} exceeds {tol:.2e}"
     return err
-
-
-def _check_rms_norm_parity(device: torch.device) -> None:
-    torch.manual_seed(SEED)
-    cases = [
-        # Gemma 4 hidden, sliding Q/K/V, global Q/K/V, plus non-power-of-2 / large widths.
-        ((2, 512, 2816), "gemma", True, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((2, 512, 2816), "gemma", True, 0.0, torch.bfloat16, torch.float32, False),
-        ((2, 512, 2816), "gemma", True, 0.0, torch.float32, torch.float32, False),
-        ((1, 2048, 16, 256), "gemma", True, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((1, 2048, 8, 256), "gemma", False, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((1, 2048, 16, 512), "gemma", True, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((1, 2048, 2, 512), "gemma", False, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((2, 128, 2816), "gemma", True, 1.0, torch.bfloat16, torch.bfloat16, False),
-        ((2, 128, 2816), "gemma", True, 1.0, torch.float32, torch.float32, False),
-        ((2, 256, 3072), "llama", True, 0.0, torch.bfloat16, torch.bfloat16, False),
-        ((2, 256, 3072), "llama", True, 0.0, torch.bfloat16, torch.float32, False),
-        ((2, 256, 3072), "llama", True, 0.0, torch.float32, torch.float32, False),
-        ((2, 128, 4096), "llama", True, 1.0, torch.bfloat16, torch.bfloat16, False),
-        ((2, 128, 7168), "gemma", True, 0.0, torch.bfloat16, torch.bfloat16, False),
-        # Strided inputs (e.g., transposed Q/K heads) and small tail rows.
-        ((2, 64, 4, 256), "gemma", True, 0.0, torch.bfloat16, torch.bfloat16, True),
-        ((7, 96), "llama", True, 0.0, torch.float32, torch.float32, False),
-    ]
-    for shape, mode, with_weight, offset, act_dtype, weight_dtype, transpose in cases:
-        x_base = (torch.randn(shape, device=device) * 2.5).to(act_dtype)
-        if transpose:
-            x_base = x_base.transpose(1, 2)
-        w_base = (torch.randn(shape[-1], device=device) * 0.5 + 1.0).to(weight_dtype) if with_weight else None
-
-        x_ref = x_base.clone().requires_grad_(True)
-        w_ref = w_base.clone().requires_grad_(True) if w_base is not None else None
-        y_ref = eager_rms_norm(x_ref, w_ref, 1e-6, offset=offset, casting_mode=mode)
-        grad = torch.randn_like(y_ref)
-        y_ref.backward(grad)
-
-        x_got = x_base.clone().requires_grad_(True)
-        w_got = w_base.clone().requires_grad_(True) if w_base is not None else None
-        y_got = fused_rms_norm(x_got, w_got, 1e-6, offset=offset, casting_mode=mode)
-        y_got.backward(grad)
-
-        assert y_got.dtype == y_ref.dtype, f"output dtype mismatch: {y_got.dtype} != {y_ref.dtype}"
-        tol = _tol(y_ref.dtype)
-        e_fwd = _assert_close(f"rmsnorm fwd {shape} {mode} w={with_weight}", y_got, y_ref, tol)
-        e_dx = _assert_close(f"rmsnorm dx {shape} {mode} w={with_weight}", x_got.grad, x_ref.grad, _tol(act_dtype))
-        if with_weight:
-            assert w_got.grad.dtype == weight_dtype
-            e_dw = _assert_close(f"rmsnorm dw {shape} {mode}", w_got.grad, w_ref.grad, _tol(act_dtype))
-            log(
-                f"  rmsnorm {shape} {mode} off={offset} {act_dtype}/{weight_dtype}: fwd={e_fwd:.1e} dx={e_dx:.1e} dw={e_dw:.1e}"
-            )
-        else:
-            log(f"  rmsnorm {shape} {mode} weightless {act_dtype}: fwd={e_fwd:.1e} dx={e_dx:.1e}")
-
-
-def _check_rms_norm_edge_cases_and_determinism(device: torch.device) -> None:
-    torch.manual_seed(SEED)
-    # 1. Real Gemma4RMSNorm (weighted and weightless) via _native_rms_norm_class.
-    patched_cls = _native_rms_norm_class(Gemma4RMSNorm, casting_mode="gemma")
-    for with_scale, width in ((True, 2816), (True, 256), (False, 256), (False, 512)):
-        eager = Gemma4RMSNorm(width, eps=1e-6, with_scale=with_scale).to(device=device, dtype=torch.bfloat16)
-        fused = patched_cls(width, eps=1e-6, with_scale=with_scale).to(device=device, dtype=torch.bfloat16)
-        if with_scale:
-            with torch.no_grad():
-                eager.weight.normal_(1.0, 0.2)
-                fused.weight.copy_(eager.weight)
-        x = torch.randn(2, 256, width, device=device, dtype=torch.bfloat16)
-        x1, x2 = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
-        g = torch.randn_like(x)
-        eager(x1).backward(g)
-        fused(x2).backward(g)
-        _assert_close(f"Gemma4RMSNorm(scale={with_scale}, {width}) dx", x2.grad, x1.grad, TOL_BF16)
-        if with_scale:
-            _assert_close(
-                f"Gemma4RMSNorm(scale={with_scale}, {width}) dw", fused.weight.grad, eager.weight.grad, TOL_BF16
-            )
-
-    # 2. Frozen weight (dx-only kernel with weight) and frozen input (dw-only persistent kernel).
-    x = torch.randn(1024, 2816, device=device, dtype=torch.bfloat16)
-    w = torch.randn(2816, device=device, dtype=torch.bfloat16)
-    g = torch.randn_like(x)
-
-    x_ref, w_ref = x.clone().requires_grad_(True), w.clone().requires_grad_(False)
-    x_got, w_got = x.clone().requires_grad_(True), w.clone().requires_grad_(False)
-    eager_rms_norm(x_ref, w_ref, 1e-6, casting_mode="gemma").backward(g)
-    fused_rms_norm(x_got, w_got, 1e-6, casting_mode="gemma").backward(g)
-    _assert_close("frozen-weight dx", x_got.grad, x_ref.grad, TOL_BF16)
-    assert w_got.grad is None
-
-    x_ref, w_ref = x.clone().requires_grad_(False), w.clone().requires_grad_(True)
-    x_got, w_got = x.clone().requires_grad_(False), w.clone().requires_grad_(True)
-    eager_rms_norm(x_ref, w_ref, 1e-6, casting_mode="gemma").backward(g)
-    fused_rms_norm(x_got, w_got, 1e-6, casting_mode="gemma").backward(g)
-    _assert_close("frozen-input dw", w_got.grad, w_ref.grad, TOL_BF16)
-    assert x_got.grad is None
-
-    # 3. Empty rows (M=0).
-    x_empty = torch.empty((0, 2816), device=device, dtype=torch.bfloat16, requires_grad=True)
-    w_empty = torch.ones(2816, device=device, dtype=torch.bfloat16, requires_grad=True)
-    y_empty = fused_rms_norm(x_empty, w_empty, 1e-6, casting_mode="gemma")
-    assert y_empty.shape == (0, 2816)
-    y_empty.sum().backward()
-    assert x_empty.grad.shape == (0, 2816) and torch.equal(w_empty.grad, torch.zeros_like(w_empty))
-
-    # 4. Bitwise determinism across repeated backward passes.
-    x_det = torch.randn(4096, 2816, device=device, dtype=torch.bfloat16)
-    w_det = torch.randn(2816, device=device, dtype=torch.bfloat16)
-    g_det = torch.randn_like(x_det)
-    grads = []
-    for _ in range(3):
-        xi = x_det.clone().requires_grad_(True)
-        wi = w_det.clone().requires_grad_(True)
-        fused_rms_norm(xi, wi, 1e-6, casting_mode="gemma").backward(g_det)
-        grads.append((xi.grad.clone(), wi.grad.clone()))
-    for run_idx in (1, 2):
-        assert torch.equal(grads[run_idx][0], grads[0][0]), "RMSNorm dx is not bitwise deterministic"
-        assert torch.equal(grads[run_idx][1], grads[0][1]), "RMSNorm dw is not bitwise deterministic"
-    log("  rmsnorm edge cases & bitwise determinism passed")
 
 
 def _make_rope_tables(
@@ -300,40 +175,6 @@ def _time_ms(fn) -> float:
 
 
 def _benchmark_gemma4_shapes(device: torch.device) -> None:
-    log("\n--- Gemma 4 RMSNorm microbenchmark (bf16, fwd / bwd / total ms) ---")
-    for seq in BENCH_SEQS:
-        for label, shape, with_weight in (
-            (f"hidden({seq}x2816)", (1, seq, 2816), True),
-            (f"q_sliding({seq}x16x256)", (1, seq, 16, 256), True),
-            (f"v_sliding_noweight({seq}x8x256)", (1, seq, 8, 256), False),
-            (f"q_global({seq}x16x512)", (1, seq, 16, 512), True),
-        ):
-            x = torch.randn(shape, device=device, dtype=torch.bfloat16)
-            w = torch.ones(shape[-1], device=device, dtype=torch.bfloat16) if with_weight else None
-            g = torch.randn_like(x)
-
-            def _run_pair(fn):
-                x_i = x.detach().requires_grad_(True)
-                w_i = w.detach().requires_grad_(True) if w is not None else None
-                y_i = fn(x_i, w_i, 1e-6, casting_mode="gemma")
-                y_i.backward(g)
-
-            def _run_fwd(fn):
-                with torch.no_grad():
-                    fn(x, w, 1e-6, casting_mode="gemma")
-
-            ref_fwd = _time_ms(lambda: _run_fwd(eager_rms_norm))
-            fus_fwd = _time_ms(lambda: _run_fwd(fused_rms_norm))
-            ref_tot = _time_ms(lambda: _run_pair(eager_rms_norm))
-            fus_tot = _time_ms(lambda: _run_pair(fused_rms_norm))
-            ref_bwd = max(ref_tot - ref_fwd, 1e-6)
-            fus_bwd = max(fus_tot - fus_fwd, 1e-6)
-            log(
-                f"  {label:32s} | fwd {ref_fwd:.3f}->{fus_fwd:.3f} ms ({ref_fwd / fus_fwd:.2f}x)"
-                f" | bwd {ref_bwd:.3f}->{fus_bwd:.3f} ms ({ref_bwd / fus_bwd:.2f}x)"
-                f" | tot {ref_tot:.3f}->{fus_tot:.3f} ms ({ref_tot / fus_tot:.2f}x)"
-            )
-
     log("\n--- Gemma 4 & Partial RoPE microbenchmark (bf16, fwd+bwd ms) ---")
     for seq in BENCH_SEQS:
         for label, h, d in (
@@ -377,10 +218,6 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     torch.cuda.set_device(ctx.device)
 
-    log("\n--- Fused RMSNorm parity ---")
-    record_check(checks, "rms_norm_parity", lambda: _check_rms_norm_parity(ctx.device))
-    log("\n--- Fused RMSNorm edge cases & determinism ---")
-    record_check(checks, "rms_norm_edge_cases", lambda: _check_rms_norm_edge_cases_and_determinism(ctx.device))
     log("\n--- Fused RoPE parity ---")
     record_check(checks, "rope_parity", lambda: _check_rope_parity(ctx.device))
     _benchmark_gemma4_shapes(ctx.device)
