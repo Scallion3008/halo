@@ -16,8 +16,8 @@ class DeviceStepSkipMixin:
     """The subclass's step calls :meth:`_take_step_skip` once, before any state, and hands the flag to every write."""
 
     _armed_skip: Tensor | None = None
-    # Shallow copies, None where a parameter had no entry.
-    _state_before_step: list[tuple[Tensor, dict | None]] | None = None
+    # Pre-step snapshot per param: None if absent, the step count once state tensors exist, else a shallow dict copy.
+    _state_before_step: list[tuple[Tensor, int | dict | None]] | None = None
 
     def skip_next_step_if(self, flag: Tensor) -> None:
         """``flag`` is a 0-dim bool on the parameters' device."""
@@ -37,19 +37,29 @@ class DeviceStepSkipMixin:
         for p, before in before_step:
             if before is None:
                 self.state.pop(p, None)
-            else:
+            elif isinstance(before, dict):
                 self.state[p] = before
+            else:
+                self.state[p]["step"] = before
 
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
-        self._state_before_step = (
-            None
-            if flag is None
-            else [
-                (p, dict(self.state[p]) if p in self.state else None)
-                for group in param_groups
-                for p in group["params"]
-            ]
-        )
+        if flag is None:
+            self._state_before_step = None
+            return None
+        state_map = self.state
+        before: list[tuple[Tensor, int | dict | None]] = []
+        for group in param_groups:
+            for p in group["params"]:
+                if p not in state_map:
+                    before.append((p, None))
+                else:
+                    entry = state_map[p]
+                    # Once state tensors exist beside "step", a step only mutates "step" on the host.
+                    if len(entry) > 1 and "step" in entry:
+                        before.append((p, entry["step"]))
+                    else:
+                        before.append((p, dict(entry)))
+        self._state_before_step = before
         return flag
