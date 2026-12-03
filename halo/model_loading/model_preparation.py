@@ -40,6 +40,7 @@ from halo.models.attention.selection import (
     is_flash_attn_implementation,
     verify_live_sinks_carried,
 )
+from halo.models.families.gemma4 import apply_gemma4_patches
 from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.muse_spark import apply_muse_spark_patches
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
@@ -191,6 +192,9 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):
         apply_zaya_patches()
+    # Else per_expert_scale[top_k_index] backward runs cub::DeviceRadixSort via aten::_index_put_impl_ per layer.
+    if model_type_matches(model_config, "gemma4"):
+        apply_gemma4_patches()
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
