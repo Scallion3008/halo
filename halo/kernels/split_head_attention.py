@@ -61,9 +61,9 @@ LAUNCH_CONFIGS: dict[tuple[int, int], AttentionTiles] = {
         bwd_dv=KernelTile(block_m=64, block_n=128, warps=8, stages=1),
     ),
     (10, 256): AttentionTiles(
-        fwd=KernelTile(block_m=64, block_n=64, warps=8, stages=2),
-        bwd_dkdv=KernelTile(block_m=64, block_n=32, warps=8, stages=2),
-        bwd_dq=KernelTile(block_m=64, block_n=64, warps=8, stages=2),
+        fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=2),
+        bwd_dkdv=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
+        bwd_dq=KernelTile(block_m=128, block_n=64, warps=8, stages=1),
     ),
     (10, 128): AttentionTiles(
         fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=3),

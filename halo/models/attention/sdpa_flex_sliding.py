@@ -139,7 +139,7 @@ def _effective_sliding_backend(head_dim: int) -> str:
     if backend != "auto":
         return backend
     if head_dim == _TUNED_HEAD_DIM and is_blackwell_gpu():
-        return "fa2" if _fa2_available() else "flex"
+        return "triton"
     return "flex"
 
 

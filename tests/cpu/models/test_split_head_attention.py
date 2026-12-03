@@ -152,21 +152,17 @@ def test_backend_env_knobs_and_warmup_calls(caplog):
         patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": "auto"}),
         patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
     ):
-        with patch.object(sdpa_flex_sliding, "_fa2_available", lambda: True):
-            assert sdpa_flex_sliding._effective_sliding_backend(256) == "fa2"
-            assert sdpa_flex_sliding._effective_sliding_backend(128) == "flex"
-        with patch.object(sdpa_flex_sliding, "_fa2_available", lambda: False):
-            assert sdpa_flex_sliding._effective_sliding_backend(256) == "flex"
+        assert sdpa_flex_sliding._effective_sliding_backend(256) == "triton"
+        assert sdpa_flex_sliding._effective_sliding_backend(128) == "flex"
 
     cfg = Gemma4TextConfig(**TINY_GEMMA4_WIDE_HEAD_CONFIG, layer_types=["sliding_attention", "full_attention"])
     model = Gemma4ForCausalLM(cfg)
     with (
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton", "HALO_SLIDING_ATTN_BACKEND": "auto"}),
         patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
-        patch.object(sdpa_flex_sliding, "_fa2_available", lambda: True),
     ):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
-        assert {c.head_dim for c in triton_calls} == {512}
+        assert {c.head_dim for c in triton_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"], 512}
     with patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy", "HALO_SLIDING_ATTN_BACKEND": "triton"}):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
         assert {c.head_dim for c in triton_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"]}
