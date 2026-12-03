@@ -17,6 +17,7 @@ from transformers.models.gemma4.modeling_gemma4 import (
 )
 from transformers.models.laguna.modeling_laguna import apply_rotary_pos_emb as laguna_rope
 
+import halo.kernels.rms_norm as rms_norm_mod
 from halo.kernels.rms_norm import (
     _bwd_launch_config,
     _fwd_launch_config,
@@ -103,6 +104,104 @@ def test_rms_norm_rejects_unknown_casting_mode():
         fused_rms_norm(torch.randn(2, 16), None, 1e-6, casting_mode="unknown")
 
 
+@pytest.mark.parametrize(
+    ("x_grad", "w_grad", "with_weight"),
+    [
+        (True, True, True),
+        (True, False, True),
+        (False, True, True),
+        (True, False, False),
+        (False, False, True),
+        (False, False, False),
+    ],
+)
+def test_rms_norm_autograd_requires_grad_combinations(monkeypatch, x_grad, w_grad, with_weight):
+    """Exercise ``_FusedRMSNorm`` save/unpack and ``needs_grad`` gating across all ``requires_grad`` modes."""
+    calls: dict[str, list] = {"save_rstd": [], "bwd": []}
+
+    def stub_fwd(x, weight, eps, offset, mode_id, *, save_rstd):
+        del mode_id
+        calls["save_rstd"].append(save_rstd)
+        x2d = x.reshape(-1, x.shape[-1])
+        w_contig = weight.contiguous() if weight is not None else None
+        out = eager_rms_norm(x.detach(), None if w_contig is None else w_contig.detach(), eps, offset=offset)
+        rstd = torch.rsqrt(x2d.detach().float().pow(2).mean(dim=-1) + eps) if save_rstd else out
+        return out, x2d, w_contig, rstd
+
+    def stub_bwd(x2d, dy2d, weight, rstd, *, offset, mode_id, needs_dx, needs_dw):
+        del rstd, mode_id
+        calls["bwd"].append((needs_dx, needs_dw, weight is not None))
+        x_ref = x2d.detach().requires_grad_(needs_dx)
+        w_ref = None if weight is None else weight.detach().requires_grad_(needs_dw)
+        with torch.enable_grad():
+            y_ref = eager_rms_norm(x_ref, w_ref, 1e-6, offset=offset)
+            inputs = [t for t in (x_ref, w_ref) if t is not None and t.requires_grad]
+            grads = torch.autograd.grad(y_ref, inputs, dy2d)
+        it = iter(grads)
+        return (next(it) if needs_dx else None), (next(it) if needs_dw else None)
+
+    monkeypatch.setattr(rms_norm_mod, "_can_use_fused_rms_norm", lambda x, weight: True)
+    monkeypatch.setattr(rms_norm_mod, "_rms_norm_forward", stub_fwd)
+    monkeypatch.setattr(rms_norm_mod, "_rms_norm_backward", stub_bwd)
+
+    torch.manual_seed(0)
+    x_base = torch.randn(2, 5, 32)
+    w_base = torch.randn(32) if with_weight else None
+
+    x = x_base.clone().requires_grad_(x_grad)
+    w = w_base.clone().requires_grad_(w_grad) if w_base is not None else None
+    out = fused_rms_norm(x, w, 1e-6)
+
+    x_ref = x_base.clone().requires_grad_(x_grad)
+    w_ref = w_base.clone().requires_grad_(w_grad) if w_base is not None else None
+    out_ref = eager_rms_norm(x_ref, w_ref, 1e-6)
+
+    assert torch.equal(out, out_ref)
+    expects_grad = x_grad or (with_weight and w_grad)
+    assert out.requires_grad is expects_grad
+    assert calls["save_rstd"] == [expects_grad]
+
+    if expects_grad:
+        grad = torch.randn_like(out)
+        out.backward(grad)
+        out_ref.backward(grad)
+        assert calls["bwd"] == [(x_grad, with_weight and w_grad, with_weight)]
+        if x_grad:
+            assert x.grad is not None
+            torch.testing.assert_close(x.grad, x_ref.grad, rtol=1e-6, atol=1e-6)
+        else:
+            assert x.grad is None
+        if with_weight:
+            if w_grad:
+                assert w.grad is not None
+                torch.testing.assert_close(w.grad, w_ref.grad, rtol=1e-6, atol=1e-6)
+            else:
+                assert w.grad is None
+    else:
+        assert calls["bwd"] == []
+
+
+def test_rms_norm_no_grad_skips_rstd_and_autograd(monkeypatch):
+    save_rstd_flags: list[bool] = []
+
+    def stub_fwd(x, weight, eps, offset, mode_id, *, save_rstd):
+        del mode_id
+        save_rstd_flags.append(save_rstd)
+        x2d = x.reshape(-1, x.shape[-1])
+        out = eager_rms_norm(x.detach(), None if weight is None else weight.detach(), eps, offset=offset)
+        return out, x2d, weight, out
+
+    monkeypatch.setattr(rms_norm_mod, "_can_use_fused_rms_norm", lambda x, weight: True)
+    monkeypatch.setattr(rms_norm_mod, "_rms_norm_forward", stub_fwd)
+
+    x = torch.randn(2, 4, 32, requires_grad=True)
+    w = torch.randn(32, requires_grad=True)
+    with torch.no_grad():
+        out = fused_rms_norm(x, w, 1e-6)
+    assert not out.requires_grad
+    assert save_rstd_flags == [False]
+
+
 @pytest.mark.parametrize("unsqueeze_dim", [1, 2])
 @pytest.mark.parametrize(("head_dim", "rot_dim"), [(16, 16), (16, 8), (24, 8)])
 def test_rotary_cpu_single_and_pair_match_reference(unsqueeze_dim, head_dim, rot_dim):
@@ -181,13 +280,19 @@ def test_resolve_fused_rope_preserves_rng_and_works_under_meta_device():
 def test_apply_fused_modules_installs_toolkit_rope_idempotently():
     spec = _spec("gemma4_text")
 
+    class _StagedRMSNorm(Gemma4RMSNorm):
+        pass
+
+    _StagedRMSNorm.__name__ = "Gemma4RMSNorm"
+    _StagedRMSNorm.__module__ = "staged_gemma4_module"
+
     def stock_rope(x, cos, sin, unsqueeze_dim=1):
         return gemma4_rope(x, cos, sin, unsqueeze_dim=unsqueeze_dim)
 
     stock_rope.__module__ = "staged_gemma4_module"
     staged = SimpleNamespace(
         __name__="staged_gemma4_module",
-        Gemma4RMSNorm=Gemma4RMSNorm,
+        Gemma4RMSNorm=_StagedRMSNorm,
         apply_rotary_pos_emb=stock_rope,
     )
     patched = apply_fused_modules(staged, spec, {"rms_norm": True}, toolkit_rope=True)

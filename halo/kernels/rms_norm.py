@@ -365,6 +365,135 @@ def _rms_norm_dw_reduce_kernel(
     tl.store(dw_ptr + cols, acc.to(dw_ptr.dtype.element_ty), mask=col_mask)
 
 
+def _rms_norm_forward(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    eps: float,
+    offset: float,
+    mode_id: int,
+    *,
+    save_rstd: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]:
+    orig_shape = x.shape
+    x2d = _as_2d_rows(x)
+    n_rows, n_cols = x2d.shape
+    out_dtype = _output_dtype(x2d, weight, mode_id)
+    out = torch.empty((n_rows, n_cols), device=x2d.device, dtype=out_dtype)
+
+    has_weight = weight is not None
+    weight_contig = weight.contiguous() if has_weight else None
+    rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if save_rstd else out
+
+    if n_rows > 0:
+        block_n, rows_per_cta, num_warps = _fwd_launch_config(n_cols)
+        grid = (triton.cdiv(n_rows, rows_per_cta),)
+        _rms_norm_fwd_kernel[grid](
+            x2d,
+            weight_contig if has_weight else x2d,
+            out,
+            rstd,
+            n_rows,
+            n_cols,
+            x2d.stride(0),
+            out.stride(0),
+            eps,
+            offset,
+            HAS_WEIGHT=has_weight,
+            HAS_OFFSET=offset != 0.0,
+            SAVE_RSTD=save_rstd,
+            CASTING_MODE=mode_id,
+            BLOCK_N=block_n,
+            ROWS_PER_CTA=rows_per_cta,
+            num_warps=num_warps,
+        )
+
+    return out.view(orig_shape), x2d, weight_contig, rstd
+
+
+def _rms_norm_backward(
+    x2d: torch.Tensor,
+    dy2d: torch.Tensor,
+    weight: torch.Tensor | None,
+    rstd: torch.Tensor,
+    *,
+    offset: float,
+    mode_id: int,
+    needs_dx: bool,
+    needs_dw: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    has_weight = weight is not None
+    n_rows, n_cols = x2d.shape
+    dx2d = torch.empty((n_rows, n_cols), device=x2d.device, dtype=x2d.dtype) if needs_dx else None
+    dw = torch.zeros((n_cols,), device=x2d.device, dtype=weight.dtype) if (needs_dw and weight is not None) else None
+
+    if n_rows > 0 and (needs_dx or (needs_dw and has_weight)):
+        if needs_dw and weight is not None:
+            num_sms = _device_sm_count(x2d.device)
+            block_n, rows_per_step, num_warps, num_programs, rows_per_prog = _bwd_launch_config(
+                n_rows, n_cols, num_sms
+            )
+            partial_dw = torch.empty((num_programs, n_cols), device=x2d.device, dtype=torch.float32)
+            dx_ptr = dx2d if needs_dx else x2d
+            dx_stride = dx2d.stride(0) if needs_dx else x2d.stride(0)
+            _rms_norm_bwd_persistent_kernel[(num_programs,)](
+                x2d,
+                dy2d,
+                weight,
+                rstd,
+                dx_ptr,
+                partial_dw,
+                n_rows,
+                n_cols,
+                x2d.stride(0),
+                dy2d.stride(0),
+                dx_stride,
+                partial_dw.stride(0),
+                rows_per_prog,
+                offset,
+                HAS_OFFSET=offset != 0.0,
+                CASTING_MODE=mode_id,
+                COMPUTE_DX=needs_dx,
+                BLOCK_N=block_n,
+                ROWS_PER_STEP=rows_per_step,
+                num_warps=num_warps,
+            )
+            reduce_grid = (triton.cdiv(n_cols, _DW_REDUCE_BLOCK_C),)
+            _rms_norm_dw_reduce_kernel[reduce_grid](
+                partial_dw,
+                dw,
+                num_programs,
+                n_cols,
+                partial_dw.stride(0),
+                BLOCK_P=_DW_REDUCE_BLOCK_P,
+                BLOCK_C=_DW_REDUCE_BLOCK_C,
+                num_warps=4,
+            )
+        else:
+            block_n, rows_per_cta, num_warps = _fwd_launch_config(n_cols)
+            grid = (triton.cdiv(n_rows, rows_per_cta),)
+            _rms_norm_bwd_dx_only_kernel[grid](
+                x2d,
+                dy2d,
+                weight if has_weight else x2d,
+                rstd,
+                dx2d,
+                n_rows,
+                n_cols,
+                x2d.stride(0),
+                dy2d.stride(0),
+                dx2d.stride(0),
+                offset,
+                HAS_WEIGHT=has_weight,
+                HAS_OFFSET=offset != 0.0,
+                CASTING_MODE=mode_id,
+                BLOCK_N=block_n,
+                ROWS_PER_CTA=rows_per_cta,
+                num_warps=num_warps,
+            )
+
+    return dx2d, dw
+
+
 class _FusedRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -375,54 +504,23 @@ class _FusedRMSNorm(torch.autograd.Function):
         offset: float,
         mode_id: int,
     ) -> torch.Tensor:
-        orig_shape = x.shape
-        x2d = _as_2d_rows(x)
-        n_rows, n_cols = x2d.shape
-        out_dtype = _output_dtype(x2d, weight, mode_id)
-        out = torch.empty((n_rows, n_cols), device=x2d.device, dtype=out_dtype)
-
-        has_weight = weight is not None
-        weight_contig = weight.contiguous() if has_weight else x2d
-        needs_rstd = torch.is_grad_enabled() and (x.requires_grad or (has_weight and weight.requires_grad))
-        rstd = torch.empty((n_rows,), device=x2d.device, dtype=torch.float32) if needs_rstd else out
-
-        if n_rows > 0:
-            block_n, rows_per_cta, num_warps = _fwd_launch_config(n_cols)
-            grid = (triton.cdiv(n_rows, rows_per_cta),)
-            _rms_norm_fwd_kernel[grid](
-                x2d,
-                weight_contig,
-                out,
-                rstd,
-                n_rows,
-                n_cols,
-                x2d.stride(0),
-                out.stride(0),
-                eps,
-                offset,
-                HAS_WEIGHT=has_weight,
-                HAS_OFFSET=offset != 0.0,
-                SAVE_RSTD=needs_rstd,
-                CASTING_MODE=mode_id,
-                BLOCK_N=block_n,
-                ROWS_PER_CTA=rows_per_cta,
-                num_warps=num_warps,
-            )
-
-        if needs_rstd:
-            if has_weight:
-                ctx.save_for_backward(x2d, weight_contig, rstd)
-            else:
-                ctx.save_for_backward(x2d, rstd)
+        out, x2d, weight_contig, rstd = _rms_norm_forward(x, weight, eps, offset, mode_id, save_rstd=True)
+        has_weight = weight_contig is not None
+        if has_weight:
+            ctx.save_for_backward(x2d, weight_contig, rstd)
+        else:
+            ctx.save_for_backward(x2d, rstd)
         ctx.has_weight = has_weight
         ctx.offset = offset
         ctx.mode_id = mode_id
-        ctx.orig_shape = orig_shape
-        return out.view(orig_shape)
+        ctx.orig_shape = x.shape
+        return out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
+        if grad_out is None:
+            return None, None, None, None, None
         has_weight = ctx.has_weight
         if has_weight:
             x2d, weight, rstd = ctx.saved_tensors
@@ -432,77 +530,17 @@ class _FusedRMSNorm(torch.autograd.Function):
 
         needs_dx = ctx.needs_input_grad[0]
         needs_dw = has_weight and ctx.needs_input_grad[1]
-        n_rows, n_cols = x2d.shape
         dy2d = _as_2d_rows(grad_out)
-
-        dx2d = torch.empty((n_rows, n_cols), device=x2d.device, dtype=x2d.dtype) if needs_dx else None
-        dw = torch.zeros((n_cols,), device=x2d.device, dtype=weight.dtype) if needs_dw else None
-
-        if n_rows > 0 and (needs_dx or needs_dw):
-            if needs_dw:
-                num_sms = _device_sm_count(x2d.device)
-                block_n, rows_per_step, num_warps, num_programs, rows_per_prog = _bwd_launch_config(
-                    n_rows, n_cols, num_sms
-                )
-                partial_dw = torch.empty((num_programs, n_cols), device=x2d.device, dtype=torch.float32)
-                dx_ptr = dx2d if needs_dx else x2d
-                dx_stride = dx2d.stride(0) if needs_dx else x2d.stride(0)
-                _rms_norm_bwd_persistent_kernel[(num_programs,)](
-                    x2d,
-                    dy2d,
-                    weight,
-                    rstd,
-                    dx_ptr,
-                    partial_dw,
-                    n_rows,
-                    n_cols,
-                    x2d.stride(0),
-                    dy2d.stride(0),
-                    dx_stride,
-                    partial_dw.stride(0),
-                    rows_per_prog,
-                    ctx.offset,
-                    HAS_OFFSET=ctx.offset != 0.0,
-                    CASTING_MODE=ctx.mode_id,
-                    COMPUTE_DX=needs_dx,
-                    BLOCK_N=block_n,
-                    ROWS_PER_STEP=rows_per_step,
-                    num_warps=num_warps,
-                )
-                reduce_grid = (triton.cdiv(n_cols, _DW_REDUCE_BLOCK_C),)
-                _rms_norm_dw_reduce_kernel[reduce_grid](
-                    partial_dw,
-                    dw,
-                    num_programs,
-                    n_cols,
-                    partial_dw.stride(0),
-                    BLOCK_P=_DW_REDUCE_BLOCK_P,
-                    BLOCK_C=_DW_REDUCE_BLOCK_C,
-                    num_warps=4,
-                )
-            else:
-                block_n, rows_per_cta, num_warps = _fwd_launch_config(n_cols)
-                grid = (triton.cdiv(n_rows, rows_per_cta),)
-                _rms_norm_bwd_dx_only_kernel[grid](
-                    x2d,
-                    dy2d,
-                    weight if has_weight else x2d,
-                    rstd,
-                    dx2d,
-                    n_rows,
-                    n_cols,
-                    x2d.stride(0),
-                    dy2d.stride(0),
-                    dx2d.stride(0),
-                    ctx.offset,
-                    HAS_WEIGHT=has_weight,
-                    HAS_OFFSET=ctx.offset != 0.0,
-                    CASTING_MODE=ctx.mode_id,
-                    BLOCK_N=block_n,
-                    ROWS_PER_CTA=rows_per_cta,
-                    num_warps=num_warps,
-                )
-
+        dx2d, dw = _rms_norm_backward(
+            x2d,
+            dy2d,
+            weight,
+            rstd,
+            offset=ctx.offset,
+            mode_id=ctx.mode_id,
+            needs_dx=needs_dx,
+            needs_dw=needs_dw,
+        )
         dx = dx2d.view(ctx.orig_shape) if dx2d is not None else None
         return dx, dw, None, None, None
 
@@ -544,5 +582,9 @@ def fused_rms_norm(
     dtype/width)."""
     mode_id = _resolve_casting_mode(casting_mode)
     if _can_use_fused_rms_norm(x, weight):
-        return _FusedRMSNorm.apply(x, weight, float(eps), float(offset), mode_id)
+        needs_grad = torch.is_grad_enabled() and (x.requires_grad or (weight is not None and weight.requires_grad))
+        if needs_grad:
+            return _FusedRMSNorm.apply(x, weight, float(eps), float(offset), mode_id)
+        out, _, _, _ = _rms_norm_forward(x, weight, float(eps), float(offset), mode_id, save_rstd=False)
+        return out
     return eager_rms_norm(x, weight, eps, offset=offset, casting_mode=casting_mode)
