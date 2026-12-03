@@ -189,17 +189,26 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
-        wait_sum = self._sum_input_tokens(self._data_wait_seconds)
+        wait_seconds = self._data_wait_seconds
         self._data_wait_seconds = 0.0
-        data_wait = (
-            wait_sum / get_global_world_size() if self.args.include_num_input_tokens_seen == "all" else wait_sum
-        )
         accum = getattr(self, "_local_attention_work_accum", None)
-        if accum is None:
-            return 0.0, 0, data_wait
         self._local_attention_work_accum = None
+        if self.args.include_num_input_tokens_seen == "all":
+            if accum is None:
+                tokens, wait_sum = world_sums([self._unsummed_input_tokens, wait_seconds])
+                flops, documents = 0.0, 0
+            else:
+                # Rank-local [flops, documents] ride the same host readback without entering the all-reduce.
+                tokens, wait_sum, flops, documents = world_sums(
+                    [self._unsummed_input_tokens, wait_seconds], local_values=(accum[0], accum[1])
+                )
+            self.state.num_input_tokens_seen += int(tokens)
+            self._unsummed_input_tokens = 0
+            return flops, int(documents), wait_sum / get_global_world_size()
+        if accum is None:
+            return 0.0, 0, wait_seconds
         flops, documents = accum.tolist()
-        return flops, int(documents), data_wait
+        return flops, int(documents), wait_seconds
 
     def _extract_output_token_count(self, inputs):
         """Per-rank count of loss tokens; ``None`` for sequence-level and preference trainers, whose batches carry no
@@ -222,13 +231,11 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
-    def _drain_token_counts(self):
-        """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
-        rank contributes, so sequence-level trainers log nothing."""
+    def _pending_token_counts(self) -> list:
         accum = getattr(self, "_local_unmasked_token_accum", None)
-        input_tokens, output_tokens, flos = world_sums(
-            [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
-        )
+        return [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
+
+    def _apply_drained_token_counts(self, input_tokens: float, output_tokens: float, flos: float) -> None:
         self.state.num_input_tokens_seen += int(input_tokens)
         self.state.total_flos += flos
         self._unsummed_input_tokens = 0
@@ -238,6 +245,11 @@ class TokenMetricsMixin:
         previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
         if previous is not None or output_tokens > 0:
             self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+
+    def _drain_token_counts(self):
+        """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
+        rank contributes, so sequence-level trainers log nothing."""
+        self._apply_drained_token_counts(*world_sums(self._pending_token_counts()))
 
     def _warn_once_on_empty_labels(self, inputs: dict) -> None:
         """Warn once if a batch has no training signal (every label -100, pad or eos). First optimizer step only: the

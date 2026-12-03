@@ -613,11 +613,17 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            if not self._drain_log_metrics_and_token_counts():
+                self._drain_token_counts()
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
+
+    def _drain_log_metrics_and_token_counts(self) -> bool:
+        """Hook for subclasses that flush their own ``WorldMetrics`` on ``log`` to carry token counts in the same
+        all-reduce; returns ``True`` when token counts were already drained."""
+        return False
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a

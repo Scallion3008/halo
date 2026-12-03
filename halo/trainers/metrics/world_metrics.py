@@ -217,15 +217,22 @@ def _pooled_states(records: Records) -> dict[str, tuple[str, State]]:
 
 
 def _all_reduce_columns(
-    rank_fold: _RankFold, header: list[float], layout: Schema, group: dist.ProcessGroup | None
-) -> tuple[list[float], list[float], list[float]]:
-    """COLLECTIVE over ``group``: ``header`` and the summed columns in one float64 SUM all-reduce, the max-folded ones
-    in one MAX all-reduce, read back in one host sync."""
+    rank_fold: _RankFold,
+    header: list[float],
+    layout: Schema,
+    group: dist.ProcessGroup | None,
+    extra_sums: Sequence[Count] = (),
+) -> tuple[list[float], list[float], list[float], list[float]]:
+    """COLLECTIVE over ``group``: ``header``, the summed columns and ``extra_sums`` in one float64 SUM all-reduce, the
+    max-folded ones in one MAX all-reduce, read back in one host sync."""
     sums, maxes = rank_fold.columns(layout)
-    if not (header or sums or maxes):
-        return [], [], []
-    columns = _column(header + sums + maxes, rank_fold.device or collective_device(group))
-    summed = len(header) + len(sums)
+    if not (header or sums or extra_sums or maxes):
+        return [], [], [], []
+    columns = _column(
+        [*header, *sums, *extra_sums, *maxes],
+        rank_fold.device or _home_device(extra_sums) or collective_device(group),
+    )
+    summed = len(header) + len(sums) + len(extra_sums)
     if is_multi_rank_run():
         columns = columns.to(collective_device(group))
         if summed:
@@ -233,7 +240,9 @@ def _all_reduce_columns(
         if maxes:
             dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
     reduced = columns.tolist()
-    return reduced[: len(header)], reduced[len(header) : summed], reduced[summed:]
+    header_end = len(header)
+    sums_end = header_end + len(sums)
+    return reduced[:header_end], reduced[header_end:sums_end], reduced[sums_end:summed], reduced[summed:]
 
 
 def _decoded(
@@ -257,15 +266,18 @@ def _reduce_over_layout(
     layout: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
-) -> dict[str, tuple[str, State]] | None:
-    """COLLECTIVE over ``group``. The world states over ``layout``, or None on every rank when a rank's keys do not fit
-    it or, with ``key_mismatch_error``, the ranks hold different keys."""
+    extra_sums: Sequence[Count] = (),
+) -> tuple[dict[str, tuple[str, State]], list[float]] | None:
+    """COLLECTIVE over ``group``. The world states over ``layout`` and reduced ``extra_sums``, or None on every rank
+    when a rank's keys do not fit it or, with ``key_mismatch_error``, the ranks hold different keys."""
     held = {key for key, _ in schema}
     header = [float(not set(schema) <= set(layout)), float(bool(schema)), *(float(key in held) for key, _ in layout)]
-    (misfits, recording, *holders), sums, maxes = _all_reduce_columns(rank_fold, header, layout, group)
+    (misfits, recording, *holders), sums, extras, maxes = _all_reduce_columns(
+        rank_fold, header, layout, group, extra_sums=extra_sums
+    )
     if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
         return None
-    return _decoded(layout, sums, maxes, holders)
+    return _decoded(layout, sums, maxes, holders), extras
 
 
 def _reduce_over_gathered_schemas(
@@ -274,17 +286,38 @@ def _reduce_over_gathered_schemas(
     schema: Schema,
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
-) -> tuple[dict[str, tuple[str, State]], Schema]:
-    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, and that union;
-    :func:`_union_schema` raises on every rank alike."""
+    extra_sums: Sequence[Count] = (),
+) -> tuple[dict[str, tuple[str, State]], Schema, list[float]]:
+    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, that union, and reduced
+    ``extra_sums``; :func:`_union_schema` raises on every rank alike."""
     gathered = _gathered((schema, _pooled_states(records)), group)
     union = _union_schema([rank_schema for rank_schema, _ in gathered], key_mismatch_error)
-    _, sums, maxes = _all_reduce_columns(rank_fold, [], union, group)
+    _, sums, extras, maxes = _all_reduce_columns(rank_fold, [], union, group, extra_sums=extra_sums)
     world = _decoded(union, sums, maxes)
     for key, kind in union:
         if _pooled(kind):
             world[key] = (kind, _fold(kind, [pooled[key][1] for _, pooled in gathered if key in pooled]))
-    return world, union
+    return world, union, extras
+
+
+def _world_states_with_sums(
+    records: Records,
+    layout: Schema,
+    group: dist.ProcessGroup | None,
+    key_mismatch_error: MismatchErrorFactory | None,
+    extra_sums: Sequence[Count],
+) -> tuple[dict[str, tuple[str, State]], Schema, list[float]]:
+    """COLLECTIVE over ``group``. As :func:`_world_states`, carrying ``extra_sums`` in the same SUM all-reduce."""
+    rank_fold, schema = _RankFold(records), _schema(records)
+    if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
+        reduced = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error, extra_sums=extra_sums)
+        if reduced is not None:
+            world, extras = reduced
+            return world, layout, extras
+    world, union, extras = _reduce_over_gathered_schemas(
+        rank_fold, records, schema, group, key_mismatch_error, extra_sums=extra_sums
+    )
+    return world, tuple(sorted({**dict(layout), **dict(union)}.items())), extras
 
 
 def _world_states(
@@ -296,22 +329,21 @@ def _world_states(
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
-    rank_fold, schema = _RankFold(records), _schema(records)
-    if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
-        world = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error)
-        if world is not None:
-            return world, layout
-    world, union = _reduce_over_gathered_schemas(rank_fold, records, schema, group, key_mismatch_error)
-    return world, tuple(sorted({**dict(layout), **dict(union)}.items()))
+    world, updated_layout, _ = _world_states_with_sums(records, layout, group, key_mismatch_error, ())
+    return world, updated_layout
 
 
-def world_sums(values: Sequence[Count]) -> list[float]:
-    """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report. For a
-    counter kept across steps, read where TRL's ``log`` would report one rank's."""
-    local = _column(values, _home_device(values) or collective_device())
-    if is_multi_rank_run():
+def world_sums(values: Sequence[Count], *, local_values: Sequence[Count] = ()) -> list[float]:
+    """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report.
+    ``local_values`` ride the same host readback without entering the all-reduce. For a counter kept across steps,
+    read where TRL's ``log`` would report one rank's."""
+    all_values = [*values, *local_values]
+    if not all_values:
+        return []
+    local = _column(all_values, _home_device(all_values) or collective_device())
+    if is_multi_rank_run() and values:
         local = local.to(collective_device())
-        dist.all_reduce(local)
+        dist.all_reduce(local[: len(values)])
     return local.tolist()
 
 
@@ -387,6 +419,28 @@ class WorldMetrics:
         ``key_mismatch_error`` every rank holding records must name the same keys, else every rank raises it."""
         records, self._records = self._records, {}
         states, self._layouts[group] = _world_states(records, self._layouts.get(group, ()), group, key_mismatch_error)
+        return self._emit_world(states, target)
+
+    def flush_with_sums(
+        self,
+        extra_sums: Sequence[Count],
+        target: MutableMapping[str, list[float]] | None = None,
+        *,
+        group: dist.ProcessGroup | None = None,
+        key_mismatch_error: MismatchErrorFactory | None = None,
+    ) -> tuple[dict[str, float], list[float]]:
+        """COLLECTIVE over ``group`` (the world when None): as :meth:`flush`, carrying ``extra_sums`` in the same
+        SUM all-reduce and host readback."""
+        records, self._records = self._records, {}
+        states, self._layouts[group], extras = _world_states_with_sums(
+            records, self._layouts.get(group, ()), group, key_mismatch_error, extra_sums
+        )
+        return self._emit_world(states, target), extras
+
+    @staticmethod
+    def _emit_world(
+        states: dict[str, tuple[str, State]], target: MutableMapping[str, list[float]] | None
+    ) -> dict[str, float]:
         world: dict[str, float] = {}
         for key, (kind, state) in states.items():
             world.update(_KINDS[kind][1](key, *state))

@@ -34,8 +34,9 @@ class NonFiniteStepGuardMixin:
     _device_skip: tuple[int, torch.Tensor] | None = None
     # (step, optimizer) of the step an optimizer took under a device flag the host has not read yet.
     _unread_verdict: tuple[int, DeviceStepSkipMixin] | None = None
-    # That step's norm in host memory (pinned on CUDA), and the event its copy completes at.
+    # That step's norm in host memory (pinned on CUDA), its source tensor id, and the event its copy completes at.
     _verdict_norm: torch.Tensor | None = None
+    _verdict_source_id: int | None = None
     _verdict_copied: torch.cuda.Event | None = None
     _nonfinite_streak = 0
     _nonfinite_steps_skipped = 0
@@ -125,22 +126,25 @@ class NonFiniteStepGuardMixin:
         if self._verdict_norm is None:
             self._verdict_norm = torch.empty((), dtype=torch.float32, pin_memory=norm.is_cuda)
             self._verdict_copied = torch.cuda.Event() if norm.is_cuda else None
+        self._verdict_source_id = id(grad_norm)
         self._verdict_norm.copy_(norm, non_blocking=True)
         if self._verdict_copied is not None:
             self._verdict_copied.record(torch.cuda.current_stream(norm.device))
         return torch.isfinite(norm).logical_not_()
 
-    def _settle_device_verdict(self) -> None:
+    def _settle_device_verdict(self) -> float | None:
         """COLLECTIVE on a non-finite norm. The optimizer rolls back its bookkeeping where the flag skipped the step,
-        then the guard counts, warns or raises."""
+        then the guard counts, warns or raises. Returns the settled host norm when one was pending, else ``None``."""
         if self._unread_verdict is None:
-            return
+            return None
         (step, optimizer), self._unread_verdict = self._unread_verdict, None
+        self._verdict_source_id = None
         if self._verdict_copied is not None:
             self._verdict_copied.synchronize()
         norm = float(self._verdict_norm)
         optimizer.settle_step(skipped=not math.isfinite(norm))
         self._record_verdict(step, norm)
+        return norm
 
     def _record_verdict(self, step: int, norm: float) -> bool:
         """COLLECTIVE on a non-finite ``norm``. Whether ``step`` may be applied; counts, warns or raises on one that
@@ -206,8 +210,16 @@ class NonFiniteStepGuardMixin:
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
         only. A window's loss is over its applied steps, NaN at none."""
         control = self.control
+        settled_norm = None
+        source_id = self._verdict_source_id
         if control.should_log or control.should_evaluate or control.should_save:
-            self._settle_device_verdict()
+            settled_norm = self._settle_device_verdict()
+        # Hand HF the already-settled Python float so its log branch skips a redundant grad_norm.item() host sync.
+        if settled_norm is not None and source_id is not None:
+            if args and isinstance(args[0], torch.Tensor) and id(args[0]) == source_id:
+                args = (settled_norm, *args[1:])
+            elif isinstance(kwargs.get("grad_norm"), torch.Tensor) and id(kwargs["grad_norm"]) == source_id:
+                kwargs = {**kwargs, "grad_norm": settled_norm}
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
