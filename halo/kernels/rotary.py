@@ -118,6 +118,13 @@ def _rope_tile_config(half_dim: int, pass_dim: int) -> tuple[int, int, int]:
     return block_half, block_pass, num_warps
 
 
+@triton.jit
+def _cast_rtne(x, dtype: tl.constexpr):
+    if dtype == tl.float32:
+        return x.to(tl.float32)
+    return x.to(dtype, fp_downcast_rounding="rtne")
+
+
 @triton.jit(
     do_not_specialize=[
         "seq_len",
@@ -184,6 +191,7 @@ def _rope_single_kernel(
     x_bs = b * x_stride_b + s * x_stride_s
     y_bs = b * y_stride_b + s * y_stride_s
 
+    term_ty = x_ptr.dtype.element_ty if IS_BACKWARD else y_ptr.dtype.element_ty
     for h_off in tl.static_range(BLOCK_H):
         h = h0 + h_off
         if h < n_heads:
@@ -192,13 +200,13 @@ def _rope_single_kernel(
             x1 = tl.load(x_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
             x2 = tl.load(x_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
             if IS_BACKWARD:
-                y1 = x1 * c1 + x2 * s2
-                y2 = x2 * c2 - x1 * s1
+                y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
+                y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
             else:
-                y1 = x1 * c1 - x2 * s1
-                y2 = x2 * c2 + x1 * s2
-            tl.store(y_ptr + y_base + half_offs, y1.to(y_ptr.dtype.element_ty), mask=half_mask)
-            tl.store(y_ptr + y_base + half_dim + half_offs, y2.to(y_ptr.dtype.element_ty), mask=half_mask)
+                y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
+                y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+            tl.store(y_ptr + y_base + half_offs, _cast_rtne(y1, y_ptr.dtype.element_ty), mask=half_mask)
+            tl.store(y_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, y_ptr.dtype.element_ty), mask=half_mask)
             if HAS_PASS:
                 p = tl.load(x_ptr + x_base + rot_dim + pass_offs, mask=pass_mask, other=0.0)
                 tl.store(y_ptr + y_base + rot_dim + pass_offs, p.to(y_ptr.dtype.element_ty), mask=pass_mask)
@@ -286,6 +294,7 @@ def _rope_qk_kernel(
         rot_dim = 2 * half_dim
 
     if pid_h < q_head_blocks:
+        term_ty = q_ptr.dtype.element_ty if IS_BACKWARD else oq_ptr.dtype.element_ty
         h0 = pid_h.to(tl.int64) * BLOCK_H
         x_bs = b * q_stride_b + s * q_stride_s
         y_bs = b * oq_stride_b + s * oq_stride_s
@@ -297,17 +306,20 @@ def _rope_qk_kernel(
                 x1 = tl.load(q_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 x2 = tl.load(q_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 if IS_BACKWARD:
-                    y1 = x1 * c1 + x2 * s2
-                    y2 = x2 * c2 - x1 * s1
+                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
+                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
                 else:
-                    y1 = x1 * c1 - x2 * s1
-                    y2 = x2 * c2 + x1 * s2
-                tl.store(oq_ptr + y_base + half_offs, y1.to(oq_ptr.dtype.element_ty), mask=half_mask)
-                tl.store(oq_ptr + y_base + half_dim + half_offs, y2.to(oq_ptr.dtype.element_ty), mask=half_mask)
+                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
+                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                tl.store(oq_ptr + y_base + half_offs, _cast_rtne(y1, oq_ptr.dtype.element_ty), mask=half_mask)
+                tl.store(
+                    oq_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, oq_ptr.dtype.element_ty), mask=half_mask
+                )
                 if HAS_PASS:
                     p = tl.load(q_ptr + x_base + rot_dim + pass_offs, mask=pass_mask, other=0.0)
                     tl.store(oq_ptr + y_base + rot_dim + pass_offs, p.to(oq_ptr.dtype.element_ty), mask=pass_mask)
     else:
+        term_ty = k_ptr.dtype.element_ty if IS_BACKWARD else ok_ptr.dtype.element_ty
         h0 = (pid_h - q_head_blocks).to(tl.int64) * BLOCK_H
         x_bs = b * k_stride_b + s * k_stride_s
         y_bs = b * ok_stride_b + s * ok_stride_s
@@ -319,13 +331,15 @@ def _rope_qk_kernel(
                 x1 = tl.load(k_ptr + x_base + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 x2 = tl.load(k_ptr + x_base + half_dim + half_offs, mask=half_mask, other=0.0).to(tl.float32)
                 if IS_BACKWARD:
-                    y1 = x1 * c1 + x2 * s2
-                    y2 = x2 * c2 - x1 * s1
+                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) + _cast_rtne(x2 * s2, term_ty).to(tl.float32)
+                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) - _cast_rtne(x1 * s1, term_ty).to(tl.float32)
                 else:
-                    y1 = x1 * c1 - x2 * s1
-                    y2 = x2 * c2 + x1 * s2
-                tl.store(ok_ptr + y_base + half_offs, y1.to(ok_ptr.dtype.element_ty), mask=half_mask)
-                tl.store(ok_ptr + y_base + half_dim + half_offs, y2.to(ok_ptr.dtype.element_ty), mask=half_mask)
+                    y1 = _cast_rtne(x1 * c1, term_ty).to(tl.float32) - _cast_rtne(x2 * s1, term_ty).to(tl.float32)
+                    y2 = _cast_rtne(x2 * c2, term_ty).to(tl.float32) + _cast_rtne(x1 * s2, term_ty).to(tl.float32)
+                tl.store(ok_ptr + y_base + half_offs, _cast_rtne(y1, ok_ptr.dtype.element_ty), mask=half_mask)
+                tl.store(
+                    ok_ptr + y_base + half_dim + half_offs, _cast_rtne(y2, ok_ptr.dtype.element_ty), mask=half_mask
+                )
                 if HAS_PASS:
                     p = tl.load(k_ptr + x_base + rot_dim + pass_offs, mask=pass_mask, other=0.0)
                     tl.store(ok_ptr + y_base + rot_dim + pass_offs, p.to(ok_ptr.dtype.element_ty), mask=pass_mask)
