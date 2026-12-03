@@ -537,6 +537,10 @@ class DistributedTrainerMixin(
         self._param_id_caches.clear()
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
+        gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
+        if getattr(self.args, "activation_offloading", False) or gc_kwargs.get("offload", False):
+            for layer in self._ep_layers():
+                layer.disable_shared_overlap()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
         # so they see a frozen base.
         peft_model = find_peft_model(self.model)

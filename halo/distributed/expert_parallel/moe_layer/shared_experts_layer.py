@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import torch
 import torch.nn as nn
 
@@ -22,9 +20,15 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
         flat = hidden_states.view(-1, orig_shape[-1])
         topk_indices, topk_weights = self._route_hidden_states(flat, **kwargs)
         shared = getattr(self, self._shared_expert_attr, None) is not None
-        shared_fn = partial(self._shared_expert_output, hidden_states) if shared else None
+        shared_fn = self._shared_expert_output if shared else None
         return self._dispatch_compute_combine_shared(
-            flat, topk_indices.long(), topk_weights.float(), hidden_states.dtype, orig_shape, shared_fn
+            flat,
+            topk_indices.long(),
+            topk_weights.float(),
+            hidden_states.dtype,
+            orig_shape,
+            shared_fn,
+            side_inputs=(hidden_states,) if shared else (),
         )
 
     def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
