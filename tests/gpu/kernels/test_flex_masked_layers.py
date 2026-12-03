@@ -4,6 +4,7 @@ head_dim-512 global layers past the matmul budget on the per-document kernel. Ou
 fp64, documents stay bitwise isolated, and nothing compiles after the warm-up.
 """
 
+import os
 from unittest.mock import patch
 
 import torch
@@ -281,6 +282,7 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
     warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
     calls = []
     with (
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy"}),
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
@@ -350,6 +352,7 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
 
     calls = []
     with (
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy"}),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding._VarlenCausalAttention,

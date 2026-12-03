@@ -252,7 +252,10 @@ def test_global_logits_stay_fp32_at_gemma4_scale():
 
     calls = []
     matmul_path = _counting(sdpa_flex_sliding._matmul_global_attention, calls)
-    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path):
+    with (
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy"}),
+        patch.object(sdpa_flex_sliding, "_matmul_global_attention", matmul_path),
+    ):
         matmul = errors(
             sdpa_flex_sliding.flex_sliding_attention(
                 causal_attention(heads, kv_heads, dim), q, k, v, None, scaling=1.0
@@ -342,7 +345,10 @@ def test_global_score_gemm_follows_autocast():
         seen.append({t.dtype for t in inputs})
         return real(*inputs)
 
-    with patch.object(sdpa_flex_sliding._Fp32ScoreMatmul, "apply", spy):
+    with (
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy"}),
+        patch.object(sdpa_flex_sliding._Fp32ScoreMatmul, "apply", spy),
+    ):
         with torch.autocast("cuda", dtype=torch.bfloat16):
             sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
         sdpa_flex_sliding.flex_sliding_attention(causal_attention(4, 2, 512), q, k, k, None, scaling=1.0)
