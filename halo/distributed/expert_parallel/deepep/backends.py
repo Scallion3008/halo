@@ -339,7 +339,7 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        if torch.cuda.is_available():
+        if torch.cuda.is_available() and dist.is_initialized() and isinstance(d.dispatch_group, dist.ProcessGroup):
             host_cap, dev_cap = _capacity_buffer_pair(torch.cuda.current_device())
             host_cap[0] = num_tokens
             dev_cap.copy_(host_cap, non_blocking=True)

@@ -52,6 +52,25 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
     return total
 
 
+def pending_token_counts(trainer) -> list:
+    """This rank's un-reduced ``[input_tokens, output_tokens, flos]`` for a log-step collective."""
+    accum = getattr(trainer, "_local_unmasked_token_accum", None)
+    return [trainer._unsummed_input_tokens, 0 if accum is None else accum, trainer.current_flos]
+
+
+def apply_drained_token_counts(trainer, input_tokens: float, output_tokens: float, flos: float) -> None:
+    """Fold world-summed ``(input_tokens, output_tokens, flos)`` into ``trainer`` and reset the accumulators."""
+    trainer.state.num_input_tokens_seen += int(input_tokens)
+    trainer.state.total_flos += flos
+    trainer._unsummed_input_tokens = 0
+    trainer.current_flos = 0
+    trainer._local_unmasked_token_accum = None
+    output_tokens = int(output_tokens) // trainer.parallelism_config.non_dp_replication_factor
+    previous = getattr(trainer, "_cumulative_unmasked_output_tokens", None)
+    if previous is not None or output_tokens > 0:
+        trainer._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+
+
 class _TimedIterator:
     """Reports the host seconds each ``next`` blocks, the end of an epoch included."""
 
@@ -231,25 +250,10 @@ class TokenMetricsMixin:
         prev = getattr(self, "_local_unmasked_token_accum", None)
         self._local_unmasked_token_accum = local if prev is None else prev + local
 
-    def _pending_token_counts(self) -> list:
-        accum = getattr(self, "_local_unmasked_token_accum", None)
-        return [self._unsummed_input_tokens, 0 if accum is None else accum, self.current_flos]
-
-    def _apply_drained_token_counts(self, input_tokens: float, output_tokens: float, flos: float) -> None:
-        self.state.num_input_tokens_seen += int(input_tokens)
-        self.state.total_flos += flos
-        self._unsummed_input_tokens = 0
-        self.current_flos = 0
-        self._local_unmasked_token_accum = None
-        output_tokens = int(output_tokens) // self.parallelism_config.non_dp_replication_factor
-        previous = getattr(self, "_cumulative_unmasked_output_tokens", None)
-        if previous is not None or output_tokens > 0:
-            self._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
-
     def _drain_token_counts(self):
         """COLLECTIVE. One all-reduce read back once, and all three reset. The loss-token total stays unset until some
         rank contributes, so sequence-level trainers log nothing."""
-        self._apply_drained_token_counts(*world_sums(self._pending_token_counts()))
+        apply_drained_token_counts(self, *world_sums(pending_token_counts(self)))
 
     def _warn_once_on_empty_labels(self, inputs: dict) -> None:
         """Warn once if a batch has no training signal (every label -100, pad or eos). First optimizer step only: the

@@ -245,5 +245,20 @@ def test_sft_log_coalesces_loss_metrics_and_token_counts_into_one_collective(mon
     assert logged[0]["num_unmasked_output_tokens_seen"] == 32
 
 
+def test_unbound_drain_token_counts_accepts_simple_namespace(monkeypatch):
+    monkeypatch.setattr(token_metrics, "world_sums", lambda values: [float(v) * 2 for v in values])
+    host = SimpleNamespace(
+        state=SimpleNamespace(num_input_tokens_seen=0, total_flos=0.0),
+        _unsummed_input_tokens=10,
+        _local_unmasked_token_accum=torch.tensor(5),
+        current_flos=100.0,
+        parallelism_config=SimpleNamespace(non_dp_replication_factor=1),
+    )
+    DistributedTrainerMixin._drain_token_counts(host)
+    assert host.state.num_input_tokens_seen == 20
+    assert host.state.total_flos == pytest.approx(200.0)
+    assert host._cumulative_unmasked_output_tokens == 10
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

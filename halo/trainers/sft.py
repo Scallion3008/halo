@@ -24,6 +24,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.metrics.token_metrics import apply_drained_token_counts, pending_token_counts
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -254,8 +255,8 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             return False
         mode = "train" if self.model.training else "eval"
         if include_token_counts:
-            world, counts = self._loss_metrics[mode].flush_with_sums(self._pending_token_counts())
-            self._apply_drained_token_counts(*counts)
+            world, counts = self._loss_metrics[mode].flush_with_sums(pending_token_counts(self))
+            apply_drained_token_counts(self, *counts)
         else:
             world = self._loss_metrics[mode].flush()
         if world:
