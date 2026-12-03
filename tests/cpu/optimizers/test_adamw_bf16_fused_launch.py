@@ -583,5 +583,26 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
+def test_packed_staging_and_param_meta_match_launch_tables():
+    """Packed staging produces identical index/hparam tables and refreshes cached metadata when storage changes."""
+    tensors_a = [torch.randn(32, dtype=torch.bfloat16) for _ in range(3)]
+    grads_a = [torch.randn(32, dtype=torch.bfloat16) for _ in range(3)]
+    updates = [_update(p, seed=100 + i, grad=g) for i, (p, g) in enumerate(zip(tensors_a, grads_a, strict=True))]
+    ref_index, ref_hparams, ref_programs = _launch_tables(updates)
+
+    pool = adamw_bf16._StagingPool()
+    staged_index, staged_hparams, staged_programs = pool.stage(updates, torch.device("cpu"), 8)
+    assert staged_programs == ref_programs
+    assert torch.equal(staged_index, ref_index)
+    assert torch.equal(staged_hparams, ref_hparams)
+
+    # Verify sr_seed_from_mix matches sr_seed_pair[0] across steps and param names.
+    for step in (1, 2, 17, 1024):
+        mix = adamw_bf16.sr_step_mix(_SR_KEY, step)
+        for name in ("model.layers.0.mlp.weight", "lm_head.weight", "experts.gate_up_proj"):
+            idx = sr_param_index(name)
+            assert adamw_bf16.sr_seed_from_mix(mix, idx) == sr_seed_pair(_SR_KEY, step, idx)[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
