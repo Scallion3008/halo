@@ -124,7 +124,7 @@ class _GatherDualGroupedMMFunction(Function):
     @staticmethod
     def backward(ctx, grad_gate, grad_up):
         tokens, gate_weight, up_weight, sorted_token_idx, inv_map, offs = ctx.saved_tensors
-        needs_tokens, needs_gate_w, needs_up_w = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        needs_tokens, needs_gate_w, needs_up_w = ctx.needs_input_grad[:3]
         if grad_gate is not None:
             grad_gate = materialize_grouped_mm_grad(grad_gate)
         if grad_up is not None:

@@ -23,16 +23,19 @@ def test_indexed_scale_matches_torch_indexing_forward_and_backward(dtype, shape)
     grad_out = torch.randn(shape, generator=gen, dtype=dtype)
 
     s_got = base_scale.clone().requires_grad_(True)
-    s_ref = base_scale.clone().requires_grad_(True)
     out_got = indexed_scale(s_got, idx)
-    out_ref = s_ref[idx]
-    assert out_got.dtype == out_ref.dtype and torch.equal(out_got, out_ref)
-
+    assert out_got.dtype == dtype and torch.equal(out_got, base_scale[idx])
     out_got.backward(grad_out)
-    out_ref.backward(grad_out)
+
+    # Compare against fp64: indexed_scale accumulates in fp32 (single rounding to bf16), avoiding the
+    # sequential bf16 rounding drift of PyTorch's bf16 index_put_ backward.
+    s_ref = base_scale.double().requires_grad_(True)
+    s_ref[idx].backward(grad_out.double())
     assert s_got.grad.dtype == dtype
-    atol = 2e-2 if dtype == torch.bfloat16 else 1e-6
-    torch.testing.assert_close(s_got.grad, s_ref.grad, rtol=1e-3 if dtype == torch.bfloat16 else 1e-5, atol=atol)
+    if dtype == torch.bfloat16:
+        torch.testing.assert_close(s_got.grad.double(), s_ref.grad, rtol=1e-2, atol=2e-2)
+    else:
+        torch.testing.assert_close(s_got.grad.double(), s_ref.grad, rtol=1e-5, atol=1e-6)
 
 
 def test_indexed_scale_passes_fp64_gradcheck_and_handles_frozen_scale():

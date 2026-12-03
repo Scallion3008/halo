@@ -43,10 +43,7 @@ def _make_routing(n_tokens: int, num_experts: int, top_k: int, seed: int):
 
 
 def _unfused_forward(gate_or_gu, up_or_none, down_w, weights, sorted_token_idx, inv_map, offs, combine):
-    if up_or_none is None:
-        h = combine.packed(gate_or_gu)
-    else:
-        h = combine(gate_or_gu, up_or_none)
+    h = combine.packed(gate_or_gu) if up_or_none is None else combine(gate_or_gu, up_or_none)
     expert_out = grouped_mm(h, down_w, offs=offs)
     return MoEWeightedUnpermute.apply(expert_out.contiguous(), weights, sorted_token_idx, inv_map)
 
@@ -92,7 +89,8 @@ def test_fused_glu_down_unpermute_matches_unfused_packed_and_separate():
 
 
 def test_saved_activation_pruning_drops_expert_out_and_glu_out():
-    n_tokens, num_experts, top_k, hidden, mid = 128, 4, 4, 256, 128
+    # Pairwise-distinct widths (hidden=384, mid=128, 2*mid=256) so expert_out, glu_out, and gate_up never collide.
+    n_tokens, num_experts, top_k, hidden, mid = 128, 4, 4, 384, 128
     _, sorted_token_idx, offs, inv_map = _make_routing(n_tokens, num_experts, top_k, seed=3)
     n_sorted = sorted_token_idx.numel()
     gu = torch.randn(n_sorted, 2 * mid, device=DEV, dtype=torch.bfloat16, requires_grad=True)
@@ -112,6 +110,11 @@ def test_saved_activation_pruning_drops_expert_out_and_glu_out():
     assert (n_sorted, hidden) in unfused_shapes and (n_sorted, mid) in unfused_shapes
     assert (n_sorted, hidden) not in fused_shapes, "expert_out must not be saved"
     assert (n_sorted, mid) not in fused_shapes, "glu_out must not be saved"
+
+    unfused_bytes = sum(t.numel() * t.element_size() for t in {id(t): t for t in saved_unfused}.values())
+    fused_bytes = sum(t.numel() * t.element_size() for t in {id(t): t for t in saved_fused}.values())
+    expected_saving = n_sorted * (hidden + mid) * gu.element_size()
+    assert unfused_bytes - fused_bytes == expected_saving, (unfused_bytes - fused_bytes, expected_saving)
 
 
 def test_frozen_branches_and_strided_grad_out():
@@ -208,7 +211,9 @@ def test_gather_grouped_mm_cuda_parity():
     assert torch.equal(gwd.grad, gwr.grad) and torch.equal(uwd.grad, uwr.grad)
 
 
-def _build_gemma4_layer(num_experts: int, hidden: int, mid: int, top_k: int, *, fp32_experts: bool) -> EPGemma4MoELayer:
+def _build_gemma4_layer(
+    num_experts: int, hidden: int, mid: int, top_k: int, *, fp32_experts: bool
+) -> EPGemma4MoELayer:
     torch.manual_seed(0)
     cfg = Gemma4TextConfig(
         vocab_size=64,
@@ -247,7 +252,9 @@ def _build_qwen3_layer(num_experts: int, hidden: int, mid: int, top_k: int) -> E
     block = Qwen3MoeSparseMoeBlock(cfg)
     for p in block.parameters():
         nn.init.normal_(p, std=0.05)
-    ep_cfg = single_process_ep_config(num_experts, use_grouped_gemm=True, experts_fsdp_managed=False, fp32_experts=False)
+    ep_cfg = single_process_ep_config(
+        num_experts, use_grouped_gemm=True, experts_fsdp_managed=False, fp32_experts=False
+    )
     return EPQwen3MoELayer(block.to(DEV, torch.bfloat16), ep_cfg).to(DEV)
 
 
@@ -291,14 +298,29 @@ def test_ep_layers_end_to_end_recompute_fp32_experts_and_warmup():
                 out_f = fused_layer._compute_experts_grouped(x_f, experts, w_f, torch.bfloat16, recv_counts=None)
             out_f.backward(grad_out)
 
-            with patch.object(fused_glu, "_FUSED_GLU_ENABLED", False):
+            saved_ref: list[torch.Tensor] = []
+            with (
+                patch.object(fused_glu, "_FUSED_GLU_ENABLED", False),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: saved_ref.append(t) or t, lambda t: t),
+            ):
                 out_r = ref_layer._compute_experts_grouped(x_r, experts, w_r, torch.bfloat16, recv_counts=None)
             out_r.backward(grad_out)
 
             n_sorted = n_tokens * top_k
-            saved_shapes = {tuple(t.shape) for t in saved_fused}
-            assert (n_sorted, hidden) not in saved_shapes, f"{label}: sorted_tokens or expert_out was saved"
-            assert (n_sorted, mid) not in saved_shapes, f"{label}: glu_out was saved"
+            unique_fused = list({id(t): t for t in saved_fused}.values())
+            unique_ref = list({id(t): t for t in saved_ref}.values())
+            assert not any(t.shape == (n_sorted, hidden) for t in unique_fused), (
+                f"{label}: sorted_tokens or expert_out was saved"
+            )
+            mid_count = sum(1 for t in unique_fused if t.shape == (n_sorted, mid))
+            # Packed GLU saves gate_up [n_sorted, 2*mid] (0 mid-width tensors); separate GLU saves gate & up (2) only.
+            expected_mid_count = 0 if fused_layer._stores_fused_glu else 2
+            assert mid_count == expected_mid_count, (
+                f"{label}: expected {expected_mid_count} tensors of shape {(n_sorted, mid)}, got {mid_count}"
+            )
+            fused_bytes = sum(t.numel() * t.element_size() for t in unique_fused)
+            ref_bytes = sum(t.numel() * t.element_size() for t in unique_ref)
+            assert fused_bytes < ref_bytes - n_sorted * (hidden + mid) * 2, (label, fused_bytes, ref_bytes)
 
             assert fro_rel_err(out_f, out_r) < 2e-2, f"{label} n={n_tokens} output"
             assert fro_rel_err(x_f.grad, x_r.grad) < 3e-2, f"{label} n={n_tokens} x.grad"

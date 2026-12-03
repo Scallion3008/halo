@@ -460,8 +460,9 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Grouped-GEMM path with conditional ``sorted_tokens`` recompute and fused linear-adjoint
         ``GLU + down_proj + weighted unpermute``."""
-        sorted_token_idx, sorted_weights, _, offs, inv_map = self._sort_routing_for_grouped_mm(
-            experts, weights, recv_counts=recv_counts
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
         )
         n_sorted = sorted_token_idx.shape[0]
         x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
@@ -530,16 +531,6 @@ class EPExpertComputeMixin:
             )
         return recv_counts
 
-    def _sort_routing_for_grouped_mm(
-        self,
-        experts: torch.Tensor,
-        weights: torch.Tensor,
-        *,
-        recv_counts: tuple[int, ...] | None,
-    ):
-        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
-        return sort_routing_by_expert(experts, weights, self.experts_per_rank, counts)
-
     def _sort_tokens_for_grouped_mm(
         self,
         tokens: torch.Tensor,
@@ -551,8 +542,9 @@ class EPExpertComputeMixin:
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
-        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = self._sort_routing_for_grouped_mm(
-            experts, weights, recv_counts=recv_counts
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.

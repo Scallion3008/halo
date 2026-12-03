@@ -144,41 +144,45 @@ def test_gemma4_router_cuda_parity_and_30_layer_benchmark():
     finally:
         patch_layer_forward(modeling_gemma4.Gemma4TextRouter, prev)
 
-    # 30-layer standalone backward timing at Gemma 4 4k (4096 x 8, E = 128, bf16).
-    n_layers, n_tokens, top_k, num_experts = 30, 4096, 8, 128
-    scales = [torch.randn(num_experts, device=DEV, dtype=torch.bfloat16, requires_grad=True) for _ in range(n_layers)]
-    indices = [torch.randint(0, num_experts, (n_tokens, top_k), device=DEV, dtype=torch.long) for _ in range(n_layers)]
-    grads = [torch.randn(n_tokens, top_k, device=DEV, dtype=torch.bfloat16) for _ in range(n_layers)]
+    # 30-layer standalone backward timing at Gemma 4 4k and 16k (E = 128, K = 8, bf16).
+    n_layers, top_k, num_experts = 30, 8, 128
+    for n_tokens in (4096, 16384):
+        scales = [
+            torch.randn(num_experts, device=DEV, dtype=torch.bfloat16, requires_grad=True) for _ in range(n_layers)
+        ]
+        indices = [
+            torch.randint(0, num_experts, (n_tokens, top_k), device=DEV, dtype=torch.long) for _ in range(n_layers)
+        ]
+        grads = [torch.randn(n_tokens, top_k, device=DEV, dtype=torch.bfloat16) for _ in range(n_layers)]
 
-    def time_backward(use_triton: bool) -> float:
-        fn = indexed_scale if use_triton else (lambda s, i: s[i])
-        # Warm-up.
-        for _ in range(3):
-            for s, i, g in zip(scales, indices, grads, strict=True):
-                s.grad = None
-                fn(s, i).backward(g)
-        torch.cuda.synchronize()
-        start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        iters = 10
-        start.record()
-        for _ in range(iters):
-            for s, i, g in zip(scales, indices, grads, strict=True):
-                s.grad = None
-                fn(s, i).backward(g)
-        end.record()
-        torch.cuda.synchronize()
-        return start.elapsed_time(end) / iters
+        def time_backward(use_triton: bool) -> float:
+            fn = indexed_scale if use_triton else (lambda s, i: s[i])
+            for _ in range(3):
+                for s, i, g in zip(scales, indices, grads, strict=True):
+                    s.grad = None
+                    fn(s, i).backward(g)
+            torch.cuda.synchronize()
+            start, end = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+            iters = 10
+            start.record()
+            for _ in range(iters):
+                for s, i, g in zip(scales, indices, grads, strict=True):
+                    s.grad = None
+                    fn(s, i).backward(g)
+            end.record()
+            torch.cuda.synchronize()
+            return start.elapsed_time(end) / iters
 
-    eager_ms = time_backward(use_triton=False)
-    triton_ms = time_backward(use_triton=True)
-    log(
-        f"30-layer per_expert_scale[4096x8] bwd: eager={eager_ms:.3f} ms ({eager_ms * 1000 / n_layers:.1f} us/layer) "
-        f"vs triton={triton_ms:.3f} ms ({triton_ms * 1000 / n_layers:.1f} us/layer), "
-        f"speedup={eager_ms / triton_ms:.1f}x"
-    )
-    assert triton_ms < eager_ms, (
-        f"Triton gather-reduce ({triton_ms:.3f} ms) was not faster than eager ({eager_ms:.3f} ms)"
-    )
+        eager_ms = time_backward(use_triton=False)
+        triton_ms = time_backward(use_triton=True)
+        log(
+            f"30-layer per_expert_scale[{n_tokens}x{top_k}] bwd: eager={eager_ms:.3f} ms "
+            f"({eager_ms * 1000 / n_layers:.1f} us/layer) vs triton={triton_ms:.3f} ms "
+            f"({triton_ms * 1000 / n_layers:.1f} us/layer), speedup={eager_ms / triton_ms:.1f}x"
+        )
+        assert triton_ms < eager_ms, (
+            f"n={n_tokens}: Triton gather-reduce ({triton_ms:.3f} ms) was not faster than eager ({eager_ms:.3f} ms)"
+        )
 
 
 @gpu_test_main(exact_world_size=1, prefix="indexed_scale", partial_state=False)
