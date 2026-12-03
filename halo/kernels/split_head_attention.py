@@ -5,6 +5,7 @@ and fits shared memory and registers. The backward runs atomic-free dK/dV (split
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import NamedTuple
 
@@ -27,8 +28,8 @@ _NO_SOFTMAX = tl.constexpr(-1.0e20)
 _DELTA_BLOCK_M = 64
 
 # Threshold below which GQA dK/dV launches one CTA per query head and reduces over the group in fp32, avoiding causal
-# tail under-utilization at short/medium lengths while capping transient buffer memory at long lengths.
-_GQA_SPLIT_CTA_FLOOR = 1024
+# tail under-utilization across Blackwell's 148 SMs while capping transient buffer memory at long lengths.
+_GQA_SPLIT_CTA_FLOOR = 2048
 _GQA_SPLIT_MAX_BYTES = 1 << 30
 
 
@@ -47,13 +48,17 @@ class AttentionTiles(NamedTuple):
 
 
 # Per (SM major, head_dim); tuned for Blackwell's 228 KiB opt-in SMEM, 256 KiB register file and 512-column TMEM.
-# For D=512 each CTA owns one 256-wide output half (pid_d in {0, 1}), capping TMEM at <= 320 columns across fwd/bwd.
+# For D=512 each CTA owns one 256-wide output half (pid_d in {0, 1}), capping TMEM at <= 320 columns across fwd/bwd:
+#   fwd    (128x64, 1 stage): 256 (acc) + 64 (qk) = 320 TMEM cols, 176 KiB live SMEM, full 128-lane tcgen05.
+#   bwd_dv (64x128, 1 stage): 256 (dv)  + 64 (qk_t) = 320 TMEM cols, 176 KiB live SMEM, full 128-lane tcgen05.
+#   bwd_dk (64x64,  1 stage): 256 (dk)  + 64 (qk_t/dp_t) = 320 TMEM cols, 192 KiB live SMEM, full 64x64 tcgen05.
+#   bwd_dq (64x64,  1 stage): 256 (dq)  + 64 (qk/dp) = 320 TMEM cols, 192 KiB live SMEM, full 64x64 tcgen05.
 LAUNCH_CONFIGS: dict[tuple[int, int], AttentionTiles] = {
     (10, 512): AttentionTiles(
-        fwd=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
-        bwd_dkdv=KernelTile(block_m=32, block_n=64, warps=8, stages=1),
-        bwd_dq=KernelTile(block_m=64, block_n=32, warps=8, stages=1),
-        bwd_dv=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
+        fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=1),
+        bwd_dkdv=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
+        bwd_dq=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
+        bwd_dv=KernelTile(block_m=64, block_n=128, warps=8, stages=1),
     ),
     (10, 256): AttentionTiles(
         fwd=KernelTile(block_m=64, block_n=64, warps=8, stages=2),
@@ -104,9 +109,14 @@ def compiled_variants() -> frozenset[tuple]:
     return frozenset(_compiled_variants)
 
 
+@functools.lru_cache(maxsize=16)
+def _sm_major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
 def launch_configs(device: torch.device, head_dim: int) -> AttentionTiles:
-    major = torch.cuda.get_device_capability(device)[0]
-    return LAUNCH_CONFIGS.get((major, head_dim), DEFAULT_LAUNCH_CONFIGS[head_dim])
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return LAUNCH_CONFIGS.get((_sm_major(index), head_dim), DEFAULT_LAUNCH_CONFIGS[head_dim])
 
 
 def split_head_unsupported(
@@ -296,7 +306,8 @@ def _split_head_fwd_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = tl.program_id(0).to(tl.int64)
+    # Longest-job-first: causal tails (high pid_m) have the most KV tiles, so launching them first avoids tail waves.
+    pid_m = (tl.num_programs(0) - 1 - tl.program_id(0)).to(tl.int64)
     pid_hd = tl.program_id(1).to(tl.int64)
     pid_bd = tl.program_id(2).to(tl.int64)
     if SPLIT_D:
@@ -607,24 +618,24 @@ def _bwd_dv_tile(
     if MASKED:
         q_in_bounds = q_idx < doc_len
         q0 = tl.load(q_ptrs, mask=q_in_bounds[:, None], other=0.0)
-        qk = tl.dot(q0, tl.trans(k0))
+        qk_t = tl.dot(k0, tl.trans(q0))
         q1 = tl.load(q_ptrs + D_CHUNK, mask=q_in_bounds[:, None], other=0.0)
-        qk = tl.dot(q1, tl.trans(k1), acc=qk)
+        qk_t = tl.dot(k1, tl.trans(q1), acc=qk_t)
         lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in_bounds, other=0.0)
-        valid = q_in_bounds[:, None] & (offs_n[None, :] < doc_len) & (offs_n[None, :] <= q_idx[:, None])
+        valid = q_in_bounds[None, :] & (offs_n[:, None] < doc_len) & (offs_n[:, None] <= q_idx[None, :])
         if HAS_WINDOW:
-            valid &= (q_idx[:, None] - offs_n[None, :]) < window_size
-        probs = tl.exp2(tl.where(valid, qk * qk_scale - lse[:, None], _NO_SOFTMAX))
+            valid &= (q_idx[None, :] - offs_n[:, None]) < window_size
+        probs_t = tl.exp2(tl.where(valid, qk_t * qk_scale - lse[None, :], _NO_SOFTMAX))
         do_own = tl.load(do_ptrs, mask=q_in_bounds[:, None], other=0.0)
     else:
         q0 = tl.load(q_ptrs)
-        qk = tl.dot(q0, tl.trans(k0))
+        qk_t = tl.dot(k0, tl.trans(q0))
         q1 = tl.load(q_ptrs + D_CHUNK)
-        qk = tl.dot(q1, tl.trans(k1), acc=qk)
+        qk_t = tl.dot(k1, tl.trans(q1), acc=qk_t)
         lse = tl.load(lse_base + q_idx.to(tl.int64))
-        probs = tl.exp2(qk * qk_scale - lse[:, None])
+        probs_t = tl.exp2(qk_t * qk_scale - lse[None, :])
         do_own = tl.load(do_ptrs)
-    dv = tl.dot(tl.trans(probs.to(q0.dtype)), do_own, acc=dv)
+    dv = tl.dot(probs_t.to(k0.dtype), do_own, acc=dv)
     return dv
 
 
@@ -772,33 +783,33 @@ def _bwd_dk_tile(
     if MASKED:
         q_in_bounds = q_idx < doc_len
         q_other = tl.load(q_other_base + q_offset, mask=q_in_bounds[:, None], other=0.0)
-        qk = tl.dot(q_other, tl.trans(k_other))
+        qk_t = tl.dot(k_other, tl.trans(q_other))
         q_own = tl.load(q_own_base + q_offset, mask=q_in_bounds[:, None], other=0.0)
-        qk = tl.dot(q_own, tl.trans(k_own), acc=qk)
+        qk_t = tl.dot(k_own, tl.trans(q_own), acc=qk_t)
         lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in_bounds, other=0.0)
-        valid = q_in_bounds[:, None] & (offs_n[None, :] < doc_len) & (offs_n[None, :] <= q_idx[:, None])
+        valid = q_in_bounds[None, :] & (offs_n[:, None] < doc_len) & (offs_n[:, None] <= q_idx[None, :])
         if HAS_WINDOW:
-            valid &= (q_idx[:, None] - offs_n[None, :]) < window_size
-        probs = tl.exp2(tl.where(valid, qk * qk_scale - lse[:, None], _NO_SOFTMAX))
+            valid &= (q_idx[None, :] - offs_n[:, None]) < window_size
+        probs_t = tl.exp2(tl.where(valid, qk_t * qk_scale - lse[None, :], _NO_SOFTMAX))
         do0 = tl.load(do_ptrs, mask=q_in_bounds[:, None], other=0.0)
-        dp = tl.dot(do0, tl.trans(v0))
+        dp_t = tl.dot(v0, tl.trans(do0))
         do1 = tl.load(do_ptrs + D_CHUNK, mask=q_in_bounds[:, None], other=0.0)
-        dp = tl.dot(do1, tl.trans(v1), acc=dp)
+        dp_t = tl.dot(v1, tl.trans(do1), acc=dp_t)
         delta = tl.load(delta_base + q_idx.to(tl.int64), mask=q_in_bounds, other=0.0)
     else:
         q_other = tl.load(q_other_base + q_offset)
-        qk = tl.dot(q_other, tl.trans(k_other))
+        qk_t = tl.dot(k_other, tl.trans(q_other))
         q_own = tl.load(q_own_base + q_offset)
-        qk = tl.dot(q_own, tl.trans(k_own), acc=qk)
+        qk_t = tl.dot(k_own, tl.trans(q_own), acc=qk_t)
         lse = tl.load(lse_base + q_idx.to(tl.int64))
-        probs = tl.exp2(qk * qk_scale - lse[:, None])
+        probs_t = tl.exp2(qk_t * qk_scale - lse[None, :])
         do0 = tl.load(do_ptrs)
-        dp = tl.dot(do0, tl.trans(v0))
+        dp_t = tl.dot(v0, tl.trans(do0))
         do1 = tl.load(do_ptrs + D_CHUNK)
-        dp = tl.dot(do1, tl.trans(v1), acc=dp)
+        dp_t = tl.dot(v1, tl.trans(do1), acc=dp_t)
         delta = tl.load(delta_base + q_idx.to(tl.int64))
-    ds = (probs * (dp - delta[:, None])).to(q_own.dtype)
-    dk = tl.dot(tl.trans(ds), q_own, acc=dk)
+    ds_t = (probs_t * (dp_t - delta[None, :])).to(q_own.dtype)
+    dk = tl.dot(ds_t, q_own, acc=dk)
     return dk
 
 
@@ -1035,7 +1046,8 @@ def _split_head_bwd_dq_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    pid_m = tl.program_id(0).to(tl.int64)
+    # Longest-job-first: causal tails (high pid_m) have the most KV tiles, so launching them first avoids tail waves.
+    pid_m = (tl.num_programs(0) - 1 - tl.program_id(0)).to(tl.int64)
     pid_hd = tl.program_id(1).to(tl.int64)
     pid_bd = tl.program_id(2).to(tl.int64)
     if SPLIT_D:
@@ -1278,7 +1290,7 @@ class _SplitHeadAttention(torch.autograd.Function):
                 output_bhsd, do_bhsd, delta, seq, lse_s,
                 *_aligned_strides(output_bhsd), *_aligned_strides(do_bhsd),
                 D_CHUNK=d_chunk, SPLIT_D=split_d, BLOCK_M=_DELTA_BLOCK_M,
-                num_warps=4,
+                num_warps=8 if split_d else 4,
             )  # fmt: skip
 
         tiles = launch_configs(query.device, dim)
