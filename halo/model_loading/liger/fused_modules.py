@@ -13,6 +13,8 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm import fused_rms_norm
+from halo.kernels.rotary import resolve_fused_rope
 from halo.model_loading.liger.cross_entropy import build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -76,16 +78,11 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through Halo's fused Triton RMSNorm on CUDA (or torch's ``F.rms_norm`` on
+    CPU/fallback). Gemma mode multiplies the weight in fp32; llama mode casts the normalized activations back first
+    and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
-    shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
-    if self.native_rms_casting_mode == "llama":
-        normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
-        return normed if weight is None else weight * normed
-    if weight is not None and weight.dtype != hidden_states.dtype:
-        return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
-    return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
+    return fused_rms_norm(hidden_states, weight, _norm_epsilon(self), casting_mode=self.native_rms_casting_mode)
 
 
 def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
@@ -186,7 +183,9 @@ def _fused_glu_mlp_class(original: type) -> type:
     return _rebrand(_FusedGluMLP, original, "glu_mlp")
 
 
-def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) -> list[str]:
+def apply_fused_modules(
+    module: ModuleType, spec: LigerFamilySpec, flags: dict, *, toolkit_rope: bool = False
+) -> list[str]:
     """Swap every role the spec fills and the flags enable; idempotent, returns the roles patched."""
     patched: list[str] = []
 
@@ -212,6 +211,13 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     if flags.get("rope") and spec.rope:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb
         patched.append("RoPE")
+    elif toolkit_rope and not spec.rope:
+        original_rope = getattr(module, "apply_rotary_pos_emb", None)
+        if original_rope is not None and getattr(original_rope, "__module__", None) == module.__name__:
+            fused_rope = resolve_fused_rope(original_rope)
+            if fused_rope is not None:
+                module.apply_rotary_pos_emb = fused_rope
+                patched.append("HaloRoPE")
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)

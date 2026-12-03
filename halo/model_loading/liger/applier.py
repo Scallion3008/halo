@@ -13,6 +13,7 @@ from types import ModuleType
 
 from liger_kernel.transformers.auto_model import MODEL_TYPE_TO_APPLY_LIGER_FN
 
+from halo.kernels.rotary import fused_rope_enabled
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.model_loading.liger.fused_modules import GLU_FLAGS, apply_fused_modules, apply_fused_modules_to_model
@@ -118,11 +119,21 @@ class LigerApplier:
             on = sorted(name for name, enabled in upstream_flags.items() if enabled)
             patched.append(f"{self.upstream.__name__}({', '.join(on)})")
 
+        has_spec_roles = bool(
+            spec.rms_norm or spec.gated_rms_norm or spec.glu_mlp or spec.causal_lm or spec.delegates_to_upstream
+        )
+        use_toolkit_rope = has_spec_roles and not spec.rope and not upstream_serves_rope and fused_rope_enabled()
+
         if spec.modeling_module:
-            patched += apply_fused_modules(importlib.import_module(spec.modeling_module), spec, flags)
+            patched += apply_fused_modules(
+                importlib.import_module(spec.modeling_module), spec, flags, toolkit_rope=use_toolkit_rope
+            )
         if spec.remote_classes:
             # The modeling module does not exist until transformers loads the remote file.
-            patch_remote_modules(spec.remote_classes, lambda module: apply_fused_modules(module, spec, flags))
+            patch_remote_modules(
+                spec.remote_classes,
+                lambda module: apply_fused_modules(module, spec, flags, toolkit_rope=use_toolkit_rope),
+            )
             patched.append(f"armed for the remote module defining {spec.remote_classes[0]}")
 
         if flags.get("cross_entropy"):
