@@ -13,7 +13,7 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
-from halo.model_loading.liger.cross_entropy import build_lce_forward
+from halo.model_loading.liger.cross_entropy import build_composite_lce_forward, build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
 
@@ -219,6 +219,15 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
             patch_layer_forward(_named_class(module, name, spec), lce_forward)
         patched.append(f"FusedLinearCrossEntropy({', '.join(spec.causal_lm)})")
 
+    if flags.get("fused_linear_cross_entropy") and spec.composite_causal_lm:
+        for name in spec.composite_causal_lm:
+            cls = _named_class(module, name, spec)
+            patch_layer_forward(
+                cls,
+                build_composite_lce_forward(cls.forward, router_aux_loss_in_head=spec.router_aux_loss_in_head),
+            )
+        patched.append(f"CompositeFusedLinearCrossEntropy({', '.join(spec.composite_causal_lm)})")
+
     return patched
 
 
@@ -262,3 +271,8 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         # A bound method, not `_bind_forward`: the closure cannot be pickled by reference anyway, and
         # `_liger_fused_head_installed` detects the head by the function's module, which a partial hides.
         model.forward = MethodType(build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits), model)
+    elif flags.get("fused_linear_cross_entropy") and type(model).__name__ in spec.composite_causal_lm:
+        model.forward = MethodType(
+            build_composite_lce_forward(type(model).forward, router_aux_loss_in_head=spec.router_aux_loss_in_head),
+            model,
+        )

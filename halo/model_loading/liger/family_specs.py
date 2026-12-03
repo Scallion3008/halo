@@ -42,6 +42,8 @@ class LigerFamilySpec:
     glu_mlp: tuple[str, ...] = ()
     # `*ForCausalLM` classes whose forward the generic fused loss reproduces exactly.
     causal_lm: tuple[str, ...] = ()
+    # Multimodal `*ForConditionalGeneration` wrappers whose forward the fused transformed head reproduces.
+    composite_causal_lm: tuple[str, ...] = ()
     # The head casts its logits to fp32, which a forward with no labels keeps: a log-softmax over them runs in that dtype.
     fp32_logits: bool = False
     # The head adds the router aux loss after the projection the fused loss replaces, so the fused forward refuses
@@ -52,6 +54,8 @@ class LigerFamilySpec:
     rope: bool = False
     # True mirrors Liger's own loss default (FLCE on, CE off), for a vocab whose logits plane binds memory.
     flce_default: bool = False
+    # True turns FLCE on by default for the multimodal composite wrapper listed in `composite_causal_lm`.
+    composite_flce_default: bool = False
     # The class names that identify a `trust_remote_code` modeling module once transformers loads it,
     # every class a role names included. Empty for a family that only loads from transformers.
     remote_classes: tuple[str, ...] = ()
@@ -70,15 +74,20 @@ class LigerFamilySpec:
         # The remote patch runs only on a module defining every identifying class, which is what lets
         # a revision that renamed one be reported rather than fail its model load.
         unidentified = sorted(
-            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm) - set(self.remote_classes)
+            set(self.rms_norm + self.gated_rms_norm + self.glu_mlp + self.causal_lm + self.composite_causal_lm)
+            - set(self.remote_classes)
         )
         if self.remote_classes and unidentified:
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} patches {unidentified} on the remote module "
                 f"without listing them in remote_classes."
             )
-        if self.router_aux_loss_in_head and not self.causal_lm:
+        if self.router_aux_loss_in_head and not (self.causal_lm or self.composite_causal_lm):
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares an in-head aux loss but no causal_lm")
+        if self.composite_flce_default and not self.composite_causal_lm:
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} sets composite_flce_default without composite_causal_lm"
+            )
         if self.fp32_logits and not self.causal_lm:
             raise ValueError(f"LigerFamilySpec for {self.model_types} declares fp32 logits but no causal_lm")
         if self.rms_norm_casting_mode not in _RMS_NORM_CASTING_MODES:
@@ -107,7 +116,8 @@ class LigerFamilySpec:
                 )
         # A role upstream also claims is caught at patch time, on the class upstream replaced.
         if self.delegates_to_upstream and not (
-            self.modeling_module and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.causal_lm)
+            self.modeling_module
+            and (self.rms_norm or self.gated_rms_norm or self.glu_mlp or self.causal_lm or self.composite_causal_lm)
         ):
             raise ValueError(
                 f"LigerFamilySpec for {self.model_types} delegates to upstream Liger but adds no role "
@@ -258,7 +268,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         upstream_off=("rms_norm",),
     ),
     # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
-    # Upstream owns the rotary (off) and the head. `geglu` is taken over for `Gemma4TextMLP`, the dense
+    # Upstream owns the rotary (off) and the text-only head; Halo's composite head fuses the 262k softcapped
+    # `Gemma4ForConditionalGeneration` loss by default. `geglu` is taken over for `Gemma4TextMLP`, the dense
     # MLP beside every layer's experts: upstream's swap never checks the activation.
     LigerFamilySpec(
         model_types=("gemma4_text",),
@@ -267,15 +278,19 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
         glu_mlp=("Gemma4TextMLP",),
+        composite_causal_lm=("Gemma4ForConditionalGeneration",),
+        composite_flce_default=True,
         delegates_to_upstream=True,
         upstream_off=("geglu", "rms_norm"),
     ),
     # Muse Glimmer. Upstream's applier swaps the `1 + w` sandwich norms, the rotary, the SwiGLU and the tower's
-    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so this spec, which replaces it,
-    # declares no role: the run keeps the scoped cross-entropy. The composite's own head scales and softcaps.
+    # LayerNorm, and no GPU row has compared those swaps with the eager forward, so those roles stay off; Halo's
+    # composite head fuses the 202k scaled and softcapped `MuseGlimmerForConditionalGeneration` loss by default.
     LigerFamilySpec(
         model_types=("muse_glimmer", "muse_glimmer_text"),
         modeling_module="transformers.models.muse_glimmer.modeling_muse_glimmer",
+        composite_causal_lm=("MuseGlimmerForConditionalGeneration",),
+        composite_flce_default=True,
     ),
     # Inkling. `InklingMLP` scales its output by a trained `global_scale`, so the fused GLU would
     # drop a parameter; positions enter as a learned relative-logit bias, so there is no rotary.
@@ -283,6 +298,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("inkling_text", "inkling_mm_model"),
         modeling_module="transformers.models.inkling.modeling_inkling",
         rms_norm=("InklingRMSNorm",),
+        causal_lm=("InklingForCausalLM",),
+        composite_causal_lm=("InklingForConditionalGeneration",),
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
     # carries no weight and multiplies in the input dtype. `Inkling2SoftcappedSwiGLU` softcaps the gate factor and up
@@ -293,6 +310,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2ForCausalLM",),
+        composite_causal_lm=("Inkling2ForConditionalGeneration",),
     ),
     # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
     LigerFamilySpec(
@@ -301,6 +320,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        causal_lm=("Inkling2LoopForCausalLM",),
+        composite_causal_lm=("Inkling2LoopForConditionalGeneration",),
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
     # `rotate_half` over concatenated halves). Their MLPs project through `w1`/`w3`/`w2` with a
@@ -355,6 +376,8 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("MuseSparkRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
+        composite_causal_lm=("MuseSparkForConditionalGeneration",),
+        composite_flce_default=True,
     ),
     # Ling / Ring 2.0 (remote code). One spec, as the linear-attention variant reuses the V2 class names. No
     # `BailingMoeV2GroupRMSNorm`: it normalizes over `hidden_size // group_norm_size`, so LigerRMSNorm would reduce the

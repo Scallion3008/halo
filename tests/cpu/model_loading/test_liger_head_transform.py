@@ -74,20 +74,26 @@ def test_fused_loss_trains_the_configured_logit_scale(family, monkeypatch):
     torch.testing.assert_close(unfused.loss, native.loss)
 
 
-def test_fused_loss_refuses_a_softcapped_head(monkeypatch):
-    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=30.0)
+def test_fused_loss_trains_a_softcapped_head(monkeypatch):
+    model = _tiny_fused_model("glm4_moe_lite", monkeypatch, final_logit_softcapping=0.5)
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    with torch.no_grad():
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+        fused = model(input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "softcapped forward did not take the fused path"
+    torch.testing.assert_close(fused.loss, unfused.loss)
 
 
-def test_fused_loss_refuses_a_vocabulary_cut(monkeypatch):
+def test_fused_loss_trains_a_vocabulary_cut(monkeypatch):
     model = _tiny_fused_model("glm4_moe_lite", monkeypatch)
     truncating = types.SimpleNamespace(transform=lambda config: HeadTransform(vocab_size=config.vocab_size // 2))
     monkeypatch.setattr(cross_entropy, "resolve_head_transform_spec", lambda model_class: truncating)
     input_ids, labels = _batch(model)
-    with pytest.raises(ValueError, match="fused_linear_cross_entropy: false"):
-        model(input_ids=input_ids, labels=labels)
+    with torch.no_grad():
+        unfused = model(input_ids=input_ids, labels=labels, skip_logits=False)
+        fused = model(input_ids=input_ids, labels=labels)
+    assert fused.logits is None, "truncated-vocab forward did not take the fused path"
+    torch.testing.assert_close(fused.loss, unfused.loss)
 
 
 @pytest.mark.parametrize("packed", [False, True], ids=["plain", "packed"])

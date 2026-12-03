@@ -15,14 +15,23 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
+from halo.kernels.logprobs import (
+    LABEL_IGNORE_INDEX,
+    chunked_token_sum,
+    cross_entropy_sum,
+    logit_chunk_rows,
+    shift_labels_left,
+)
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
+from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+_COMPOSITE_LCE_MARKER = "_halo_composite_lce_forward"
+_LOSS_ONLY_KWARGS = frozenset({"num_items_in_batch", "ignore_index"})
 
 
 @functools.lru_cache(maxsize=1)
@@ -100,13 +109,16 @@ def _resolve_fused_scoring(model: nn.Module, skip_logits: bool | None, has_label
     if skip_logits is None:
         skip_logits = model.training and has_labels
     transform = resolve_head_transform_spec(type(model)).transform(model.config)
-    if skip_logits and (transform.softcap is not None or transform.vocab_size is not None):
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
-            f"({transform}): the fused loss contracts the hidden states with lm_head.weight directly, "
-            f"so a softcap or a vocabulary cut would be dropped. Set fused_linear_cross_entropy: false "
-            f"in liger_kernel_config."
-        )
+    if skip_logits:
+        head = model.get_output_embeddings()
+        if not isinstance(head, nn.Linear) or type(head).forward is not nn.Linear.forward:
+            skip_logits = False
+        elif head.bias is not None and transform.logit_scale is not None:
+            raise ValueError(
+                f"Liger fused_linear_cross_entropy cannot reproduce the head of {type(model).__name__} "
+                f"({transform}): its logit_scale multiplies a biased lm_head, so it cannot fold onto the hidden "
+                f"states. Set fused_linear_cross_entropy: false in liger_kernel_config."
+            )
     return skip_logits, transform
 
 
@@ -127,17 +139,67 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _chunked_head_ce_and_argmax(
+    head: nn.Linear, transform: HeadTransform, flat_hidden: torch.Tensor, flat_targets: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked fp32 cross-entropy sum and per-row argmax for CPU or empty-plane calls."""
+    if flat_targets.numel() == 0:
+        return flat_hidden.sum(dtype=torch.float32) * 0.0, flat_targets.new_empty(0)
+    chunk_rows = logit_chunk_rows(transform.vocab_size or head.out_features)
+    predicted_chunks: list[torch.Tensor] = []
+
+    def _chunk_ce(hidden_chunk: torch.Tensor, target_chunk: torch.Tensor) -> torch.Tensor:
+        logits = transform.project(head, hidden_chunk)
+        with torch.no_grad():
+            predicted_chunks.append(logits.argmax(dim=-1))
+        return cross_entropy_sum(logits, target_chunk)
+
+    loss_sum = chunked_token_sum(_chunk_ce, flat_hidden, flat_targets, chunk_rows)
+    return loss_sum, torch.cat(predicted_chunks)
+
+
+def _fused_transformed_causal_lm_loss(
+    head: nn.Linear, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Shifted causal-LM loss and token accuracy under ``HeadTransform`` (including softcap and vocab truncation),
+    matching ``ForCausalLMLoss`` normalization without materializing the ``[N, V]`` logits plane or syncing the host."""
+    ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
+    if shift_labels is not None:
+        rows, targets = hidden_states, shift_labels
+    elif hidden_states.size(1) > 1:
+        rows, targets = hidden_states[:, :-1, :], labels[:, 1:]
+    else:
+        rows, targets = hidden_states, shift_labels_left(labels)
+
+    flat_hidden = rows.reshape(-1, rows.shape[-1])
+    flat_targets = targets.reshape(-1)
+    if ignore_index != LABEL_IGNORE_INDEX:
+        flat_targets = torch.where(flat_targets == ignore_index, LABEL_IGNORE_INDEX, flat_targets)
+
+    if flat_hidden.is_cuda and flat_targets.numel() > 0:
+        loss_sum, predicted_tokens = fused_head_ce_sum(head, transform, flat_hidden, flat_targets)
+    else:
+        loss_sum, predicted_tokens = _chunked_head_ce_and_argmax(head, transform, flat_hidden, flat_targets)
+
+    valid = flat_targets != LABEL_IGNORE_INDEX
+    num_valid = valid.sum()
+    num_items_in_batch = kwargs.get("num_items_in_batch")
+    if num_items_in_batch is not None:
+        loss = loss_sum / num_items_in_batch
+    else:
+        loss = torch.where(num_valid > 0, loss_sum / num_valid.clamp_min(1), loss_sum * 0.0)
+    correct = ((predicted_tokens == flat_targets) & valid).sum(dtype=torch.float32)
+    token_accuracy = correct / num_valid.to(torch.float32).clamp_min(1.0)
+    return loss, token_accuracy
+
+
 def _fused_causal_lm_loss(
-    model: nn.Module, transform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
+    model: nn.Module, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
-    """The fused loss and token accuracy over the kept hidden states, the logit scale folded onto them."""
-    if getattr(model.lm_head, "bias", None) is not None:
-        raise ValueError(
-            f"Liger fused_linear_cross_entropy computes logits from lm_head.weight alone, but "
-            f"{type(model).__name__} carries an lm_head bias — the fused loss would silently "
-            f"differ from the unfused one. Set fused_linear_cross_entropy: false for this "
-            f"checkpoint."
-        )
+    """The fused loss and token accuracy over the kept hidden states, applying the family's head transform."""
+    head = model.get_output_embeddings()
+    if transform.softcap is not None or transform.vocab_size is not None or head.bias is not None:
+        return _fused_transformed_causal_lm_loss(head, transform, hidden_states, labels, shift_labels, kwargs)
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
@@ -146,15 +208,98 @@ def _fused_causal_lm_loss(
         fused_hidden_states = fused_hidden_states * transform.logit_scale
     result = LigerForCausalLMLoss(
         hidden_states=fused_hidden_states,
-        lm_head_weight=model.lm_head.weight,
+        lm_head_weight=head.weight,
         labels=labels,
         shift_labels=shift_labels,
         # Off the head, as a composite wrapper's `config.hidden_size` is the wrapper's.
-        hidden_size=model.lm_head.weight.shape[-1],
+        hidden_size=head.weight.shape[-1],
         **kwargs,
     )
     loss, _, token_accuracy, _ = unpack_cross_entropy_result(result)
     return loss, token_accuracy
+
+
+def build_composite_lce_forward(
+    original_forward: Callable,
+    *,
+    router_aux_loss_in_head: bool = False,
+) -> Callable:
+    """Fused-loss wrapper for a multimodal ``*ForConditionalGeneration`` forward. Keeps the original forward intact
+    when logits are requested (eval, inference, ``skip_logits=False``) and runs the backbone + fused transformed head
+    loss during labelled training so the ``[B*S, V]`` logits plane never materializes."""
+    if getattr(original_forward, _COMPOSITE_LCE_MARKER, False):
+        return original_forward
+
+    @takes_legacy_cache_names
+    def composite_lce_forward(
+        self,
+        input_ids: torch.LongTensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        inputs_embeds: torch.FloatTensor | None = None,
+        labels: torch.LongTensor | None = None,
+        use_cache: bool | None = None,
+        logits_to_keep: int | torch.Tensor = 0,
+        skip_logits: bool | None = None,
+        **kwargs,
+    ):
+        shift_labels = kwargs.get("shift_labels")
+        explicit_router_logits = kwargs.get("output_router_logits")
+        skip, transform = _resolve_fused_scoring(self, skip_logits, labels is not None or shift_labels is not None)
+        if not skip:
+            orig_cache_name = resolve_cache_name(original_forward)
+            return original_forward(
+                self,
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                labels=labels,
+                use_cache=use_cache,
+                logits_to_keep=logits_to_keep,
+                **({orig_cache_name: cache} if cache is not None else {}),
+                **kwargs,
+            )
+
+        router_logits_flag = _resolve_router_logits_flag(self, explicit_router_logits, router_aux_loss_in_head)
+        backbone_kwargs = {k: v for k, v in kwargs.items() if k not in _LOSS_ONLY_KWARGS and k != "shift_labels"}
+        loss_kwargs = {k: v for k, v in kwargs.items() if k in _LOSS_ONLY_KWARGS}
+        if router_logits_flag is not None:
+            backbone_kwargs["output_router_logits"] = router_logits_flag
+
+        backbone = hidden_state_backbone(self)
+        if backbone is None:
+            raise ValueError(f"{type(self).__name__} exposes no backbone distinct from its head.")
+        cache_name = resolve_cache_name(backbone.forward)
+        outputs = backbone(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **{cache_name: cache},
+            **backbone_kwargs,
+        )
+
+        slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+        kept_hidden_states = outputs.last_hidden_state[:, slice_indices, :]
+        loss, token_accuracy = _fused_causal_lm_loss(
+            self, transform, kept_hidden_states, labels, shift_labels, loss_kwargs
+        )
+        return LigerMoeCausalLMOutputWithPast(
+            loss=loss,
+            aux_loss=None,
+            token_accuracy=token_accuracy,
+            logits=None,
+            cache=getattr(outputs, cache_name, None),
+            hidden_states=outputs.hidden_states,
+            attentions=outputs.attentions,
+            router_logits=getattr(outputs, "router_logits", None),
+        )
+
+    setattr(composite_lce_forward, _COMPOSITE_LCE_MARKER, True)
+    return composite_lce_forward
 
 
 def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool = False) -> Callable:

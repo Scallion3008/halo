@@ -83,7 +83,7 @@ class LigerApplier:
         else:
             yield "rope", spec.rope
             yield "cross_entropy", loss_defaults["cross_entropy"]
-            if spec.causal_lm:
+            if spec.causal_lm or spec.composite_causal_lm:
                 yield "fused_linear_cross_entropy", loss_defaults["fused_linear_cross_entropy"]
             if spec.rms_norm or spec.gated_rms_norm:
                 yield "rms_norm", True

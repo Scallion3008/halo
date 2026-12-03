@@ -235,12 +235,16 @@ def trl_reapplication_config(model_config, applied: dict) -> dict:
     """The config HF Trainer re-applies Liger with at ``train()``: ``applied`` with toolkit-owned roles off. HF runs
     the upstream applier for ``model_type``, its defaults filling omitted flags, whose instance patch would bind over
     the family's."""
-    toolkit = _toolkit_applier(*_resolve_applier(*_liger_model_types(model_config)))
+    model_type, fallback_type = _liger_model_types(model_config)
+    resolved_type, applier = _resolve_applier(model_type, fallback_type)
+    toolkit = _toolkit_applier(resolved_type, applier)
     if toolkit is None:
         return applied
-    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(getattr(model_config, "model_type", None))
+    reapplier = MODEL_TYPE_TO_APPLY_LIGER_FN.get(model_type)
     reapplied_flags = set(inspect.signature(reapplier).parameters) - {"model"} if reapplier is not None else set()
     owned = {flag for flag in reapplied_flags if not toolkit.hands_upstream(flag)} | set(toolkit.spec.upstream_off)
+    if resolved_type != model_type and toolkit.spec.composite_causal_lm and "fused_linear_cross_entropy" in reapplied_flags:
+        owned.add("fused_linear_cross_entropy")
     return {**applied, **dict.fromkeys(sorted(owned), False)}
 
 
@@ -266,7 +270,17 @@ def _resolves_fused_loss(model_type: str | None, fallback_type: str | None, user
     resolved_type, apply_fn = _resolve_applier(model_type, fallback_type)
     if apply_fn is None or "fused_linear_cross_entropy" not in inspect.signature(apply_fn).parameters:
         return False
-    return bool(_layered_liger_config(resolved_type, user_overrides)["fused_linear_cross_entropy"])
+    config = _layered_liger_config(resolved_type, user_overrides)
+    if (
+        isinstance(apply_fn, LigerApplier)
+        and apply_fn.spec.composite_flce_default
+        and "fused_linear_cross_entropy" not in user_overrides
+        and "cross_entropy" not in user_overrides
+        and (resolved_type != model_type or model_type in apply_fn.spec.model_types)
+    ):
+        if resolved_type != model_type or not apply_fn.spec.causal_lm:
+            return True
+    return bool(config["fused_linear_cross_entropy"])
 
 
 def _build_liger_config(
@@ -277,14 +291,21 @@ def _build_liger_config(
     wrapper_head: bool,
 ) -> dict:
     """The flags ``apply_fn`` is called with: defaults under the user's overrides, no fused loss under a wrapper's own
-    head, CE yielding to a requested FLCE, the applier's default-off flags kept off, unaccepted keys dropped."""
+    head unless the spec patches that composite class, CE yielding to a requested FLCE, the applier's default-off flags
+    kept off, unaccepted keys dropped."""
     signature_params = inspect.signature(apply_fn).parameters
     valid_params = set(signature_params.keys())
 
     config = _layered_liger_config(model_type, user_overrides)
+    handles_composite_flce = isinstance(apply_fn, LigerApplier) and bool(apply_fn.spec.composite_causal_lm)
+    composite_default_flce = (
+        handles_composite_flce
+        and apply_fn.spec.composite_flce_default
+        and (wrapper_head or not apply_fn.spec.causal_lm)
+    )
 
     flce_requested = bool(user_overrides.get("fused_linear_cross_entropy"))
-    if wrapper_head and "fused_linear_cross_entropy" in valid_params:
+    if wrapper_head and "fused_linear_cross_entropy" in valid_params and not handles_composite_flce:
         if flce_requested and is_global_main_process():
             logger.warning(
                 f"Liger fused_linear_cross_entropy requested for model_type={model_type}, but the "
@@ -295,6 +316,19 @@ def _build_liger_config(
         flce_requested = False
         # A family's FLCE default gave up CE for a head this model never runs, and CE does reach the wrapper's.
         config["cross_entropy"] = user_overrides.get("cross_entropy", True)
+    elif (
+        composite_default_flce
+        and "fused_linear_cross_entropy" not in user_overrides
+        and "cross_entropy" not in user_overrides
+    ):
+        config["fused_linear_cross_entropy"] = True
+        config["cross_entropy"] = False
+    elif (
+        composite_default_flce
+        and user_overrides.get("fused_linear_cross_entropy") is False
+        and "cross_entropy" not in user_overrides
+    ):
+        config["cross_entropy"] = True
 
     # CE and FLCE are mutually exclusive (FLCE fuses the lm_head projection into the loss) and every
     # applier asserts on the pair. Only CE is a toolkit default, so the default yields to explicit FLCE.
