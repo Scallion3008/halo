@@ -32,6 +32,9 @@ _GELU_TANH_COEFF = tl.constexpr(0.044715)
 # Both saturating tails, both signs, zero and near-zero; it separates every registered ``ACT2FN`` activation.
 _ACTIVATION_PROBE_INPUT = (-64.0, -8.0, -1.0, -0.5, -1e-3, 0.0, 1e-3, 0.5, 1.0, 8.0, 64.0)
 
+_BWD_WEIGHTED_MIN_BLOCK_M = 256
+_BWD_WEIGHTED_MAX_BLOCK_M = 4096
+
 
 def _computes_exactly(act_fn: object, reference_fn: Callable[[torch.Tensor], torch.Tensor], name: str) -> bool:
     """Bit for bit over the probe vector; behavioural, as ``ACT2FN["silu"]`` is neither ``nn.SiLU`` nor ``F.silu``.
@@ -205,6 +208,124 @@ def _glu_bwd_kernel(
         tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
 
 
+@triton.jit
+def _glu_bwd_weighted_step(
+    gate,
+    up,
+    u,
+    weight,
+    alpha,
+    limit,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+):
+    dout = weight * u
+    if ACTIVATION == 0:
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        h = activated * up
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+    elif ACTIVATION == 1:
+        activated, tanh_inner = _gelu_tanh_terms(gate)
+        h = activated * up
+        inner_grad = _GELU_SQRT_2_OVER_PI * (1.0 + 3.0 * _GELU_TANH_COEFF * (gate * gate))
+        activation_grad = 0.5 * (1.0 + tanh_inner) + 0.5 * gate * (1.0 - tanh_inner * tanh_inner) * inner_grad
+        dgate = dout * up * activation_grad
+        dup = dout * activated
+    else:
+        activated, up_g, gate_a, s, glu = _clamped_glu_terms(gate, up, alpha, limit, CLAMP_ACTIVATED, UP_PLUS_ONE)
+        h = activated * up_g
+        dglu = s + gate_a * alpha * s * (1.0 - s)
+        # As in torch, the bound itself is inside the clamp's pass-through interval.
+        up_in = tl.where((up >= -limit) & (up <= limit), 1.0, 0.0)
+        gate_in = tl.where(glu <= limit, 1.0, 0.0) if CLAMP_ACTIVATED else tl.where(gate <= limit, 1.0, 0.0)
+        dgate = dout * up_g * dglu * gate_in
+        dup = dout * activated * up_in
+    return dgate, dup, h
+
+
+# Runtime flags stay unspecialized so the one binary warmed before dispatch serves every grad combination and row count.
+@triton.jit(do_not_specialize=["write_glu_grad", "weight_grad", "write_h_weighted"])
+def _glu_bwd_weighted_kernel(
+    gate_ptr,
+    up_ptr,
+    u_ptr,
+    weight_ptr,
+    dgate_ptr,
+    dup_ptr,
+    h_weighted_ptr,
+    grad_weight_ptr,
+    width,
+    stride_gate,
+    stride_up,
+    stride_u,
+    stride_dgate,
+    stride_dup,
+    alpha,
+    limit,
+    write_glu_grad,
+    weight_grad,
+    write_h_weighted,
+    ACTIVATION: tl.constexpr,
+    CLAMP_ACTIVATED: tl.constexpr,
+    UP_PLUS_ONE: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    SINGLE_TILE: tl.constexpr,
+):
+    # One program per sorted row j: u[j] = g_raw[j] @ down_w.T; recomputes h[j] in registers for grad_w[j] = <u[j], h[j]>,
+    # dgate/dup under dout = w[j] * u[j], and optionally h_weighted[j] = w[j] * h[j] for down_proj wgrad.
+    row = tl.program_id(0).to(tl.int64)
+    weight = tl.load(weight_ptr + row).to(tl.float32)
+    if SINGLE_TILE:
+        cols = tl.arange(0, BLOCK_M)
+        mask = cols < width
+        gate = tl.load(gate_ptr + row * stride_gate + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+            tl.float32
+        )
+        u = tl.load(u_ptr + row * stride_u + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+        dgate, dup, h = _glu_bwd_weighted_step(
+            gate, up, u, weight, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE
+        )
+        if write_glu_grad:
+            tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
+            tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+        if write_h_weighted:
+            tl.store(h_weighted_ptr + row * width + cols, weight * h, mask=mask)
+        if weight_grad:
+            tl.store(grad_weight_ptr + row, tl.sum(tl.where(mask, u * h, 0.0), axis=0))
+    else:
+        dot = tl.zeros((BLOCK_M,), dtype=tl.float32)
+        for start in range(0, width, BLOCK_M):
+            cols = start + tl.arange(0, BLOCK_M)
+            mask = cols < width
+            gate = tl.load(
+                gate_ptr + row * stride_gate + cols, mask=mask, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            up = tl.load(up_ptr + row * stride_up + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            u = tl.load(u_ptr + row * stride_u + cols, mask=mask, other=0.0, eviction_policy="evict_first").to(
+                tl.float32
+            )
+            dgate, dup, h = _glu_bwd_weighted_step(
+                gate, up, u, weight, alpha, limit, ACTIVATION, CLAMP_ACTIVATED, UP_PLUS_ONE
+            )
+            if write_glu_grad:
+                tl.store(dgate_ptr + row * stride_dgate + cols, dgate, mask=mask)
+                tl.store(dup_ptr + row * stride_dup + cols, dup, mask=mask)
+            if write_h_weighted:
+                tl.store(h_weighted_ptr + row * width + cols, weight * h, mask=mask)
+            if weight_grad:
+                dot += tl.where(mask, u * h, 0.0)
+        if weight_grad:
+            tl.store(grad_weight_ptr + row, tl.sum(dot, axis=0))
+
+
 def _as_rows(t: torch.Tensor) -> torch.Tensor:
     if t.stride(-1) != 1:
         t = t.contiguous()
@@ -224,9 +345,112 @@ def _kernel_args(combine: GluCombine) -> dict:
 def _glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
     n_rows, width = gate.shape
     out = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype)
+    if n_rows == 0:
+        return out
     grid, tile = _glu_launch(n_rows, width)
     _glu_fwd_kernel[grid](gate, up, out, n_rows, width, gate.stride(0), up.stride(0), **_kernel_args(combine), **tile)
     return out
+
+
+def glu_forward(gate: torch.Tensor, up: torch.Tensor, combine: GluCombine) -> torch.Tensor:
+    """Raw GLU forward without an autograd node, for callers that own the fused backward."""
+    if gate.is_cuda and fused_glu_enabled():
+        return _glu_forward(gate, up, combine)
+    return combine._eager(gate, up)
+
+
+def glu_bwd_weighted(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+    u: torch.Tensor,
+    weights: torch.Tensor,
+    dgate: torch.Tensor | None,
+    dup: torch.Tensor | None,
+    combine: GluCombine,
+    *,
+    write_glu_grad: bool = True,
+    weight_grad: bool = True,
+    needs_h_weighted: bool = True,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Fused linear-adjoint GLU backward from ``u = g_raw @ down_w.T`` and routing ``weights``.
+    Writes ``dgate``/``dup`` in place when ``write_glu_grad`` is True and returns ``(grad_weights, h_weighted)``."""
+    n_rows, width = gate.shape
+    if n_rows == 0:
+        grad_w = torch.empty(0, device=gate.device, dtype=weights.dtype) if weight_grad else None
+        h_w = torch.empty((0, width), device=gate.device, dtype=gate.dtype) if needs_h_weighted else None
+        return grad_w, h_w
+    if not gate.is_cuda:
+        with torch.enable_grad():
+            g = gate.detach().requires_grad_(write_glu_grad)
+            p = up.detach().requires_grad_(write_glu_grad)
+            h = combine._eager(g, p)
+            if write_glu_grad:
+                grad_g, grad_p = torch.autograd.grad(h, (g, p), u * weights.unsqueeze(-1).to(u.dtype))
+                assert dgate is not None and dup is not None
+                dgate.copy_(grad_g)
+                dup.copy_(grad_p)
+        accumulate = torch.promote_types(u.dtype, torch.float32)
+        grad_w = (u.to(accumulate) * h.detach().to(accumulate)).sum(-1).to(weights.dtype) if weight_grad else None
+        h_w = (h.detach() * weights.unsqueeze(-1).to(h.dtype)).to(gate.dtype) if needs_h_weighted else None
+        return grad_w, h_w
+
+    u = u.contiguous()
+    weights = weights.contiguous()
+    h_weighted = torch.empty((n_rows, width), device=gate.device, dtype=gate.dtype) if needs_h_weighted else None
+    grad_weights = torch.empty(n_rows if weight_grad else 0, device=gate.device, dtype=torch.float32)
+    # Typed, aligned dummy pointers when a branch is off keep pointer dtype/alignment identical to the warmed binary.
+    dgate_buf = dgate if write_glu_grad and dgate is not None else gate
+    dup_buf = dup if write_glu_grad and dup is not None else up
+    block_m = min(_BWD_WEIGHTED_MAX_BLOCK_M, max(_BWD_WEIGHTED_MIN_BLOCK_M, triton.next_power_of_2(width)))
+    _glu_bwd_weighted_kernel[(n_rows,)](
+        gate,
+        up,
+        u,
+        weights,
+        dgate_buf,
+        dup_buf,
+        h_weighted if needs_h_weighted else u,
+        grad_weights,
+        width,
+        gate.stride(0),
+        up.stride(0),
+        u.stride(0),
+        dgate_buf.stride(0),
+        dup_buf.stride(0),
+        **_kernel_args(combine),
+        write_glu_grad=int(write_glu_grad),
+        weight_grad=int(weight_grad),
+        write_h_weighted=int(needs_h_weighted),
+        BLOCK_M=block_m,
+        SINGLE_TILE=width <= block_m,
+        num_warps=8 if block_m >= 2048 else 4,
+    )
+    return grad_weights.to(weights.dtype) if weight_grad else None, h_weighted
+
+
+def warm_glu_bwd_weighted(
+    num_rows: int,
+    width: int,
+    combine: GluCombine,
+    *,
+    packed: bool,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> None:
+    """Precompile :func:`_glu_bwd_weighted_kernel` on zero operands in the layer's exact stride layout."""
+    if packed:
+        gate_up = torch.zeros((num_rows, 2 * width), device=device, dtype=dtype)
+        dgate_up = torch.empty_like(gate_up)
+        gate, up = gate_up[:, :width], gate_up[:, width:]
+        dgate, dup = dgate_up[:, :width], dgate_up[:, width:]
+    else:
+        gate = torch.zeros((num_rows, width), device=device, dtype=dtype)
+        up = torch.zeros((num_rows, width), device=device, dtype=dtype)
+        dgate = torch.empty_like(gate)
+        dup = torch.empty_like(up)
+    u = torch.zeros((num_rows, width), device=device, dtype=dtype)
+    weights = torch.zeros((num_rows,), device=device, dtype=dtype)
+    glu_bwd_weighted(gate, up, u, weights, dgate, dup, combine)
 
 
 def _glu_backward(
