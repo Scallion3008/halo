@@ -46,6 +46,22 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
+# Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64) pair for capacity all-reduce without pageable H2D.
+_capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _capacity_buffer_pair(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor]:
+    idx = (
+        device
+        if isinstance(device, int)
+        else (device.index if device.index is not None else torch.cuda.current_device())
+    )
+    pair = _capacity_buffers.get(idx)
+    if pair is None:
+        host = torch.empty((1,), dtype=torch.int64, pin_memory=True)
+        dev = torch.empty((1,), dtype=torch.int64, device=f"cuda:{idx}")
+        pair = _capacity_buffers[idx] = (host, dev)
+    return pair
 
 
 @lru_cache(maxsize=1)
@@ -323,7 +339,13 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
+        if torch.cuda.is_available() and dist.is_initialized() and isinstance(d.dispatch_group, dist.ProcessGroup):
+            host_cap, dev_cap = _capacity_buffer_pair(torch.cuda.current_device())
+            host_cap[0] = num_tokens
+            dev_cap.copy_(host_cap, non_blocking=True)
+            cap = dev_cap
+        else:
+            cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
         dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
         needed = ep_dispatch_capacity(int(cap.item()))
         if EP_CAPACITY_DEDUP:

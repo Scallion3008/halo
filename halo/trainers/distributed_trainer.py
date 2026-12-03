@@ -272,6 +272,8 @@ class DistributedTrainerMixin(
         self._moe_balancing = kwargs.pop("moe_balancing", "auto")
         # Datasets pre-sharded per DP rank: re-sharding in the DataLoader drops ~(N-1)/N of each slice.
         self._dataset_presharded = kwargs.pop("dataset_presharded", False)
+        # Text-only runs on a multimodal checkpoint isolate unused media towers into their own FSDP2 groups.
+        self._separate_media_groups = bool(kwargs.pop("separate_media_groups", False))
         self._eval_dataloaders: dict[str, Any] = {}
 
         model, ctor_training_args = get_ctor_model_and_config(ctor_args, kwargs, ctor_positions)
@@ -537,6 +539,10 @@ class DistributedTrainerMixin(
         self._param_id_caches.clear()
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
+        gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
+        if getattr(self.args, "activation_offloading", False) or gc_kwargs.get("offload", False):
+            for layer in self._ep_layers():
+                layer.disable_shared_overlap()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
         # so they see a frozen base.
         peft_model = find_peft_model(self.model)
@@ -607,11 +613,17 @@ class DistributedTrainerMixin(
                     mode_metrics["num_attended_tokens_seen"] = mode_metrics.pop("num_tokens")
         if hasattr(self, "state") and self.state.global_step != 0:
             logs.update(_parallelism_log_fields(self.parallelism_config, self._ep_config, bool(self._ep_layers())))
-            self._drain_token_counts()
+            if not self._drain_log_metrics_and_token_counts():
+                self._drain_token_counts()
             total_output_tokens = getattr(self, "_cumulative_unmasked_output_tokens", None)
             if total_output_tokens is not None:
                 logs["num_unmasked_output_tokens_seen"] = total_output_tokens
         super().log(logs, start_time)
+
+    def _drain_log_metrics_and_token_counts(self) -> bool:
+        """Hook for subclasses that flush their own ``WorldMetrics`` on ``log`` to carry token counts in the same
+        all-reduce; returns ``True`` when token counts were already drained."""
+        return False
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a

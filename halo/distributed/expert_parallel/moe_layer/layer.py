@@ -7,6 +7,7 @@ import contextlib
 import logging
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from functools import partial
 from typing import ClassVar
 
 import torch
@@ -28,9 +29,119 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Per-device side stream for overlapping shared/dense MLPs with DeepEP dispatch/combine.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def shared_overlap_enabled() -> bool:
+    """Whether dual-stream overlap of shared/dense MLPs with DeepEP is enabled (default on; ``0`` disables)."""
+    return env_flag("HALO_EP_SHARED_OVERLAP", default=True)
+
+
+def _side_stream_for(device: torch.device | int) -> torch.cuda.Stream:
+    idx = (
+        device
+        if isinstance(device, int)
+        else (device.index if device.index is not None else torch.cuda.current_device())
+    )
+    stream = _shared_overlap_streams.get(idx)
+    if stream is None:
+        stream = _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
+    return stream
+
+
+class _SideStreamFork(torch.autograd.Function):
+    """Hand tensors from ``current_stream`` to ``side_stream`` in forward and join their gradients back onto
+    ``current_stream`` in backward, keeping every tensor alive across the stream boundary."""
+
+    @staticmethod
+    def forward(ctx, side_stream: torch.cuda.Stream, current_stream: torch.cuda.Stream, *tensors: torch.Tensor):
+        ctx.side_stream = side_stream
+        ctx.current_stream = current_stream
+        side_stream.wait_stream(current_stream)
+        for tensor in tensors:
+            tensor.record_stream(side_stream)
+        return tuple(tensor.view_as(tensor) for tensor in tensors)
+
+    @staticmethod
+    def backward(ctx, *grad_outputs: torch.Tensor | None):
+        current = ctx.current_stream
+        current.wait_stream(ctx.side_stream)
+        for grad in grad_outputs:
+            if grad is not None:
+                grad.record_stream(current)
+        return None, None, *grad_outputs
+
+
+class _SideStreamJoin(torch.autograd.Function):
+    """Hand a ``side_stream`` result back to ``current_stream`` in forward, and carry its backward gradient on
+    ``side_stream`` so the side branch overlaps the main branch in both passes."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, side_stream: torch.cuda.Stream, current_stream: torch.cuda.Stream):
+        ctx.side_stream = side_stream
+        ctx.current_stream = current_stream
+        current_stream.wait_stream(side_stream)
+        tensor.record_stream(current_stream)
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor | None):
+        if grad_output is not None:
+            grad_output.record_stream(ctx.side_stream)
+        # Ensure late AccumulateGrad kernels on the side stream finish before backward returns on current_stream.
+        torch.autograd.Variable._execution_engine.queue_callback(
+            partial(ctx.current_stream.wait_stream, ctx.side_stream)
+        )
+        return grad_output, None, None
+
+
+class _SideStreamBackwardWait(torch.autograd.Function):
+    """Identity in forward; in backward, make the current stream wait on ``side_stream`` before an enclosing FSDP2
+    post-backward hook reshards or launches ``reduce_scatter``."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, side_stream: torch.cuda.Stream):
+        ctx.side_stream = side_stream
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        torch.cuda.current_stream(ctx.side_stream.device).wait_stream(ctx.side_stream)
+        return grad_output, None
+
+
+def run_with_side_stream(
+    x: torch.Tensor,
+    side_fn: Callable[..., torch.Tensor],
+    main_fn: Callable[[], torch.Tensor],
+    device: torch.device | int,
+    *extra_side_inputs: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run ``side_fn(x_side, *extra_side)`` on a per-device side stream concurrently with ``main_fn()`` on the current
+    stream in both forward and backward, returning ``(main_out, side_out)``. Falls back sequentially off CUDA."""
+    if not x.is_cuda:
+        return main_fn(), side_fn(x, *extra_side_inputs)
+    side = _side_stream_for(device)
+    current = torch.cuda.current_stream(device)
+    # Applied on ``current`` so ``_SideStreamFork.backward`` runs on ``current`` and joins ``side`` back to it.
+    forked = _SideStreamFork.apply(side, current, x, *extra_side_inputs)
+    with torch.cuda.stream(side):
+        side_out = side_fn(*forked)
+    main_out = main_fn()
+    # Applied on ``side`` so ``_SideStreamJoin.backward`` is tagged with ``side``: autograd syncs ``current`` ->
+    # ``side`` right after the downstream add's backward, before ``main_fn``'s backward launches on ``current``.
+    with torch.cuda.stream(side):
+        side_out = _SideStreamJoin.apply(side_out, side, current)
+    return main_out, side_out
+
+
+def wait_side_stream_in_backward(tensor: torch.Tensor) -> torch.Tensor:
+    """No-op off CUDA or without grad; otherwise joins this device's side stream onto the current stream when backward
+    reaches ``tensor``."""
+    if not (torch.is_grad_enabled() and tensor.requires_grad and tensor.is_cuda):
+        return tensor
+    return _SideStreamBackwardWait.apply(tensor, _side_stream_for(tensor.device))
 
 
 class EPMoELayerBase(
@@ -104,6 +215,20 @@ class EPMoELayerBase(
         when its slot is ``None``. Qwen3.5/3.6 and Nemotron-H extend it for their other replicated modules."""
         return self._submodule_named_params(
             [(self._shared_expert_attr, getattr(self, self._shared_expert_attr, None))]
+        )
+
+    def disable_shared_overlap(self) -> None:
+        """Keep shared/dense MLP compute on the current stream (e.g. when activation offloading is active)."""
+        self._allow_shared_overlap = False
+
+    def can_overlap_shared(self, tensor: torch.Tensor) -> bool:
+        """Whether this layer may run its shared/dense MLP branch on the side stream for ``tensor``."""
+        return (
+            self._allow_shared_overlap
+            and self.ep_size > 1
+            and tensor.is_cuda
+            and shared_overlap_enabled()
+            and not torch.compiler.is_compiling()
         )
 
     @abstractmethod
@@ -185,6 +310,8 @@ class EPMoELayerBase(
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+        # Cleared when activation offloading is active, whose saved-tensor hooks assume the default stream.
+        self._allow_shared_overlap: bool = True
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -282,29 +409,31 @@ class EPMoELayerBase(
         weights: torch.Tensor,
         input_dtype: torch.dtype,
         orig_shape: torch.Size,
-        shared_fn: Callable[[], torch.Tensor] | None,
+        shared_fn: Callable[..., torch.Tensor] | None,
+        *,
+        side_inputs: tuple[torch.Tensor, ...] = (),
     ) -> torch.Tensor:
-        """The routed output reshaped to ``orig_shape`` plus ``shared_fn()``, which reads only the layer
-        input and so runs beside the dispatch on a side stream under ``HALO_EP_SHARED_OVERLAP``."""
+        """The routed output reshaped to ``orig_shape`` plus ``shared_fn(*side_inputs)``, which runs beside DeepEP
+        dispatch/combine on a side stream in forward and backward when overlap is enabled."""
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
-            idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
-            if idx not in _shared_overlap_streams:
-                _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)
-            side = _shared_overlap_streams[idx]
-            current = torch.cuda.current_stream()
-            side.wait_stream(current)
-            with torch.cuda.stream(side):
-                shared = shared_fn()
-            routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-            current.wait_stream(side)
-            shared.record_stream(current)  # keep the side-stream tensor alive for the add
+        if (
+            self.can_overlap_shared(flat)
+            and side_inputs
+            and (not torch.is_grad_enabled() or any(tensor.requires_grad for tensor in side_inputs))
+        ):
+            routed, shared = run_with_side_stream(
+                side_inputs[0],
+                shared_fn,
+                lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
+                flat.device,
+                *side_inputs[1:],
+            )
             return routed + shared
 
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return routed + shared_fn()
+        return routed + shared_fn(*side_inputs)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype

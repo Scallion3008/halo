@@ -69,6 +69,18 @@ def scale_shards_to_max_norm_(
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
 
 
+def _same_rank_group(a: dist.ProcessGroup | None, b: dist.ProcessGroup | None) -> bool:
+    """Whether ``a`` and ``b`` reduce over the exact same global rank list (identical object, or two real
+    ``ProcessGroup``s spanning the same ranks, such as FSDP's world mesh and single-group EP's split group)."""
+    if a is b:
+        return True
+    if a is None or b is None:
+        return False
+    if isinstance(a, dist.ProcessGroup) and isinstance(b, dist.ProcessGroup):
+        return dist.get_process_group_ranks(a) == dist.get_process_group_ranks(b)
+    return False
+
+
 def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     """For a stage whose every parameter is a DTensor, each sharded across exactly one stage's DP group, so the world
     sum of local squared norms is the global one."""
@@ -167,6 +179,13 @@ class GradientClippingMixin:
             for name, shards in self._bucket_grad_shards(params).items()
         }
         total_norm_sq = norm_sq["other"]
+        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
+        ep_cfg = self._ep_config
+        expert_norm_sq = norm_sq["expert"] if ep_cfg is not None else None
+        if ep_cfg is not None and ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
+            dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+
+        expert_reduced = False
         if self._device_mesh is not None:
             total_norm_sq = total_norm_sq + self._reduce_shard_norm_buckets(
                 norm_sq["tp1d"], norm_sq["tp2d"], norm_sq["dp"]
@@ -184,15 +203,20 @@ class GradientClippingMixin:
                 None,
             )
             group = self._pp_stage_group if sharded is None else self._fsdp_shard_group(sharded.device_mesh)
-            dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
-            total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
+            if (
+                ep_cfg is not None
+                and ep_cfg.dispatch_ep_group is not None
+                and _same_rank_group(group, ep_cfg.dispatch_ep_group)
+            ):
+                packed = torch.stack((norm_sq["fsdp_full"], expert_norm_sq))
+                dist.all_reduce(packed, op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + packed[0] + packed[1]
+                expert_reduced = True
+            else:
+                dist.all_reduce(norm_sq["fsdp_full"], op=dist.ReduceOp.SUM, group=group)
+                total_norm_sq = total_norm_sq + norm_sq["fsdp_full"]
 
-        # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
-        ep_cfg = self._ep_config
-        if ep_cfg is not None:
-            expert_norm_sq = norm_sq["expert"]
-            if ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
-                dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
+        if ep_cfg is not None and not expert_reduced:
             if ep_cfg.dispatch_ep_group is not None:
                 dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.dispatch_ep_group)
             total_norm_sq = total_norm_sq + expert_norm_sq

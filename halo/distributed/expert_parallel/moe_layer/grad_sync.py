@@ -26,7 +26,19 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
 
     def router_grad_hook(param):
         if param.grad is not None and should_sync_gradients():
-            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            grad = param.grad
+            if grad.is_cuda:
+                current = torch.cuda.current_stream(grad.device)
+                default = torch.cuda.default_stream(grad.device)
+                if current != default:
+                    # Serialize shared-expert reductions with gate reductions on the default stream so two streams
+                    # never issue concurrent collectives on dp_scope_group.
+                    default.wait_stream(current)
+                    grad.record_stream(default)
+                    with torch.cuda.stream(default):
+                        reduce_grad(grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+                    return
+            reduce_grad(grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
     return router_grad_hook
 

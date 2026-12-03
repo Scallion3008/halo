@@ -24,6 +24,7 @@ from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.metrics.token_metrics import apply_drained_token_counts, pending_token_counts
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -237,25 +238,35 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         return loss - forward_added * hf_loss_scale + target
 
     def log(self, logs: dict[str, float], start_time: float | None = None):
-        """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them."""
-        self._drain_loss_metrics()
+        """Fold the deferred loss-metric sums into ``_metrics`` before the base trainer averages them. On logged steps
+        (``global_step != 0``), token counts ride the same all-reduce in :meth:`_drain_log_metrics_and_token_counts`."""
+        if not (hasattr(self, "state") and self.state.global_step != 0):
+            self._drain_loss_metrics()
         super().log(logs, start_time)
 
-    def _drain_loss_metrics(self):
+    def _drain_log_metrics_and_token_counts(self) -> bool:
+        return self._drain_loss_metrics(include_token_counts=True)
+
+    def _drain_loss_metrics(self, *, include_token_counts: bool = False) -> bool:
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP
-        records nothing here, so it skips the flush, as does a subclass with :attr:`RECORDS_LOSS_METRICS` off."""
+        records nothing here, so it skips the flush, as does a subclass with :attr:`RECORDS_LOSS_METRICS` off. Returns
+        whether token counts were drained in the same reduce."""
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
-            return
+            return False
         mode = "train" if self.model.training else "eval"
-        world = self._loss_metrics[mode].flush()
-        if not world:
-            return
-        # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
-        attended = int(world.pop("attended_tokens")) // self.parallelism_config.non_dp_replication_factor
-        self._total_train_tokens += attended
-        self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
-        for key, value in world.items():
-            self._metrics[mode][key].append(value)
+        if include_token_counts:
+            world, counts = self._loss_metrics[mode].flush_with_sums(pending_token_counts(self))
+            apply_drained_token_counts(self, *counts)
+        else:
+            world = self._loss_metrics[mode].flush()
+        if world:
+            # Every rank records its whole batch, which the ranks of a TP/ETP/CP group share.
+            attended = int(world.pop("attended_tokens")) // self.parallelism_config.non_dp_replication_factor
+            self._total_train_tokens += attended
+            self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
+            for key, value in world.items():
+                self._metrics[mode][key].append(value)
+        return include_token_counts
 
     @cached_property
     def _forward_accepts_skip_logits(self) -> bool:

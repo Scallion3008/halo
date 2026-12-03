@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from functools import partial
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -60,6 +58,9 @@ class EPInklingMoELayer(EPMoELayerBase):
             weights[..., -self.n_shared_experts :].contiguous(),
         )
 
+    def _shared_expert_output(self, hidden_states: torch.Tensor, gammas: torch.Tensor) -> torch.Tensor:
+        return self.shared_experts(hidden_states, gammas=gammas)
+
     def forward(self, hidden_states: torch.Tensor, **kwargs) -> torch.Tensor:
         orig_shape = hidden_states.shape
         _B, _S, H = orig_shape
@@ -74,8 +75,12 @@ class EPInklingMoELayer(EPMoELayerBase):
 
         # Routing runs in fp32, but the shared FFN is a bf16 bmm: an fp32 gamma promotes its
         # activations and mismatches ``down_proj``. Stock HF's gammas carry the input dtype.
-        shared_fn = partial(self.shared_experts, residuals, gammas=shared_gammas.to(input_dtype))
-
         return self._dispatch_compute_combine_shared(
-            flat, topk_indices.long(), topk_weights.float(), input_dtype, orig_shape, shared_fn
+            flat,
+            topk_indices.long(),
+            topk_weights.float(),
+            input_dtype,
+            orig_shape,
+            self._shared_expert_output,
+            side_inputs=(residuals, shared_gammas.to(input_dtype)),
         )

@@ -1,12 +1,114 @@
-"""EP layer for Gemma-4 routed experts (the router is in the parent decoder layer)."""
+"""EP layer for Gemma-4 routed experts and dual-stream overlap with its sibling dense MLP."""
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import torch.nn as nn
+from transformers.models.gemma4.modeling_gemma4 import Gemma4TextDecoderLayer
 
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import (
+    EPMoELayerBase,
+    run_with_side_stream,
+    wait_side_stream_in_backward,
+)
+from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.moe.family_specs import GEMMA4
+
+_PATCHED_ATTR = "_halo_ep_overlap_patched"
+
+
+def _build_gemma4_decoder_layer_forward(original_forward):
+    @functools.wraps(original_forward)
+    def _gemma4_decoder_layer_forward(
+        self,
+        hidden_states: torch.Tensor,
+        per_layer_input: torch.Tensor | None = None,
+        shared_kv_states: dict[str, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        position_embeddings: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        past_key_values=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if not (
+            self.enable_moe_block
+            and isinstance(self.experts, EPGemma4MoELayer)
+            and self.experts.can_overlap_shared(hidden_states)
+            and (not torch.is_grad_enabled() or hidden_states.requires_grad)
+        ):
+            return original_forward(
+                self,
+                hidden_states,
+                per_layer_input=per_layer_input,
+                shared_kv_states=shared_kv_states,
+                position_embeddings=position_embeddings,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                past_key_values=past_key_values,
+                **kwargs,
+            )
+
+        # Join the side stream onto the current stream at layer-input backward, before FSDP2's post-backward
+        # hook reshards or launches reduce_scatter on the sibling dense MLP weights.
+        hidden_states = wait_side_stream_in_backward(hidden_states)
+        residual = hidden_states
+
+        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states, _ = self.self_attn(
+            hidden_states=hidden_states,
+            position_embeddings=position_embeddings,
+            attention_mask=attention_mask,
+            shared_kv_states=shared_kv_states,
+            position_ids=position_ids,
+            past_key_values=past_key_values,
+            **kwargs,
+        )
+        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+        residual = hidden_states
+
+        def dense_mlp(x_side: torch.Tensor) -> torch.Tensor:
+            return self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(x_side)))
+
+        def routed_moe() -> torch.Tensor:
+            hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+            _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+            hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
+            hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+            hidden_states_2 = hidden_states_2.reshape(residual.shape)
+            return self.post_feedforward_layernorm_2(hidden_states_2)
+
+        hidden_states_2, hidden_states_1 = run_with_side_stream(residual, dense_mlp, routed_moe, residual.device)
+        hidden_states = hidden_states_1 + hidden_states_2
+
+        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        hidden_states = residual + hidden_states
+
+        if self.hidden_size_per_layer_input:
+            residual = hidden_states
+            hidden_states = self.per_layer_input_gate(hidden_states)
+            hidden_states = self.act_fn(hidden_states)
+            hidden_states = hidden_states * per_layer_input
+            hidden_states = self.per_layer_projection(hidden_states)
+            hidden_states = self.post_per_layer_input_norm(hidden_states)
+            hidden_states = residual + hidden_states
+
+        hidden_states *= self.layer_scalar
+        return hidden_states
+
+    setattr(_gemma4_decoder_layer_forward, _PATCHED_ATTR, True)
+    return _gemma4_decoder_layer_forward
+
+
+def install_gemma4_decoder_overlap(layer_cls: type = Gemma4TextDecoderLayer) -> None:
+    """Idempotently replace ``layer_cls.forward`` through :func:`patch_layer_forward` so Gemma-4's sibling dense MLP
+    runs on the side stream beside DeepEP dispatch/combine."""
+    if getattr(layer_cls.forward, _PATCHED_ATTR, False):
+        return
+    patch_layer_forward(layer_cls, _build_gemma4_decoder_layer_forward(layer_cls.forward))
 
 
 class EPGemma4MoELayer(EPMoELayerBase):
@@ -25,7 +127,9 @@ class EPGemma4MoELayer(EPMoELayerBase):
         return layer
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
-        """No-op: the sibling ``Gemma4TextRouter`` passes the routing decision in already made."""
+        """No-op for routing (passed in by the sibling ``Gemma4TextRouter``); installs the decoder-layer overlap
+        patch once."""
+        install_gemma4_decoder_overlap()
 
     def forward(  # type: ignore[override]
         self,
