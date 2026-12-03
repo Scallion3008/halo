@@ -4,6 +4,7 @@ FlexAttention, and everything else on ``sdpa``."""
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import NamedTuple
 
@@ -17,6 +18,8 @@ from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.split_head_attention import (
     SUPPORTED_DTYPES as SPLIT_HEAD_DTYPES,
+)
+from halo.kernels.split_head_attention import (
     split_head_attention,
     split_head_unsupported,
     warm_split_head_kernels,
@@ -122,12 +125,21 @@ def _sliding_attn_backend() -> str:
     return "auto"
 
 
+@functools.lru_cache(maxsize=1)
+def _fa2_available() -> bool:
+    try:
+        from flash_attn import flash_attn_func, flash_attn_varlen_func  # noqa: PLC0415 - optional dependency
+    except ImportError:
+        return False
+    return flash_attn_func is not None and flash_attn_varlen_func is not None
+
+
 def _effective_sliding_backend(head_dim: int) -> str:
     backend = _sliding_attn_backend()
     if backend != "auto":
         return backend
     if head_dim == _TUNED_HEAD_DIM and is_blackwell_gpu():
-        return "triton"
+        return "fa2" if _fa2_available() else "flex"
     return "flex"
 
 
@@ -215,9 +227,7 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
     return masks or None
 
 
-def _causal_document_layout(
-    attention_mask: torch.Tensor, sliding_window: int | None = None
-) -> _DocumentLayout | None:
+def _causal_document_layout(attention_mask: torch.Tensor, sliding_window: int | None = None) -> _DocumentLayout | None:
     """Document boundaries when each query attends causally within its own document (optionally bounded by
     ``sliding_window``), or ``None`` for any other mask. Cached per ``sliding_window`` on the mask tensor."""
     cache = getattr(attention_mask, _DOCUMENTS_ATTR, None)
@@ -328,7 +338,10 @@ def _fa2_sliding_attention(
 
     window = (window_size - 1, 0) if window_size else (-1, -1)
     deterministic = torch.are_deterministic_algorithms_enabled()
-    q_bshd, k_bshd, v_bshd = query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2)
+    q_bshd, k_bshd, v_bshd = (
+        t if t.stride(-1) == 1 else t.contiguous()
+        for t in (query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
+    )
     with torch.autocast(query.device.type, enabled=False):
         if cu_seqlens is None:
             return flash_attn_func(
@@ -640,7 +653,13 @@ def flex_sliding_attention(
             can_run = (
                 split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1]) is None
                 if sliding_backend == "triton"
-                else (q_in.dtype in SPLIT_HEAD_DTYPES and q_in.shape[-1] % 8 == 0)
+                else (
+                    _fa2_available()
+                    and q_in.dtype in SPLIT_HEAD_DTYPES
+                    and q_in.shape[-1] % 8 == 0
+                    and k_in.shape[1] >= 1
+                    and q_in.shape[1] % k_in.shape[1] == 0
+                )
             )
             if can_run:
                 resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, sliding_window)
@@ -747,13 +766,13 @@ def split_head_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     for call in attention_calls(model):
         if call.softcap is not None or call.head_dim != call.v_head_dim:
             continue
-        if call.window is None and call.head_dim > FLASH_MAX_HEAD_DIM and wide_triton:
-            calls.add(call)
-        elif (
+        is_wide_triton = call.window is None and call.head_dim > FLASH_MAX_HEAD_DIM and wide_triton
+        is_sliding_triton = (
             call.window is not None
             and call.head_dim <= FLASH_MAX_HEAD_DIM
             and _effective_sliding_backend(call.head_dim) == "triton"
-        ):
+        )
+        if is_wide_triton or is_sliding_triton:
             calls.add(call)
     return calls
 

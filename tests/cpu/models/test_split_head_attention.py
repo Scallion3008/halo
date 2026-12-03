@@ -89,8 +89,12 @@ def test_causal_documents_extracts_sliding_window_documents(rows, window, expect
     cu, max_len = sdpa_flex_sliding.causal_documents(mask, sliding_window=window)
     assert cu is layout.cu_seqlens
     assert max_len == layout.max_len
-    if window < max(max(row) for row in rows):
+    if 1 < window < max(max(row) for row in rows):
         assert sdpa_flex_sliding.causal_documents(mask, sliding_window=None) is None
+    elif window == 1:
+        cu_no_win, max_no_win = sdpa_flex_sliding.causal_documents(mask, sliding_window=None)
+        assert cu_no_win.tolist() == expected_cu
+        assert max_no_win == 1
 
 
 def test_sliding_document_extraction_rejects_padded_and_bidirectional_masks():
@@ -144,17 +148,28 @@ def test_backend_env_knobs_and_warmup_calls(caplog):
     assert any("HALO_WIDE_HEAD_ATTN" in r.getMessage() for r in caplog.records)
     assert any("HALO_SLIDING_ATTN_BACKEND" in r.getMessage() for r in caplog.records)
 
+    with (
+        patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": "auto"}),
+        patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+    ):
+        with patch.object(sdpa_flex_sliding, "_fa2_available", lambda: True):
+            assert sdpa_flex_sliding._effective_sliding_backend(256) == "fa2"
+            assert sdpa_flex_sliding._effective_sliding_backend(128) == "flex"
+        with patch.object(sdpa_flex_sliding, "_fa2_available", lambda: False):
+            assert sdpa_flex_sliding._effective_sliding_backend(256) == "flex"
+
     cfg = Gemma4TextConfig(**TINY_GEMMA4_WIDE_HEAD_CONFIG, layer_types=["sliding_attention", "full_attention"])
     model = Gemma4ForCausalLM(cfg)
     with (
-        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton", "HALO_SLIDING_ATTN_BACKEND": "flex"}),
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton", "HALO_SLIDING_ATTN_BACKEND": "auto"}),
         patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+        patch.object(sdpa_flex_sliding, "_fa2_available", lambda: True),
     ):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
         assert {c.head_dim for c in triton_calls} == {512}
     with patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy", "HALO_SLIDING_ATTN_BACKEND": "triton"}):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
-        assert {c.head_dim for c in triton_calls} == {cfg.head_dim}
+        assert {c.head_dim for c in triton_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"]}
 
 
 if __name__ == "__main__":

@@ -293,12 +293,12 @@ def test_flex_sliding_dispatch_for_wide_and_sliding_backends():
     real_sha = sdpa_flex_sliding.split_head_attention
     with (
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton"}),
-        patch.object(sdpa_flex_sliding, "split_head_attention", lambda *a, **kw: calls.append(1) or real_sha(*a, **kw)),
+        patch.object(
+            sdpa_flex_sliding, "split_head_attention", lambda *a, **kw: calls.append(1) or real_sha(*a, **kw)
+        ),
     ):
         qt, kt, vt = (t.detach().clone().requires_grad_() for t in (qg, kg, vg))
-        out, _ = sdpa_flex_sliding.flex_sliding_attention(
-            causal_attention(16, 2, 512), qt, kt, vt, None, scaling=1.0
-        )
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(causal_attention(16, 2, 512), qt, kt, vt, None, scaling=1.0)
         out.backward(gg)
     assert calls == [1]
     assert fro_rel_err(out, ref_g) < 2e-2
@@ -344,7 +344,9 @@ def run(ctx) -> dict:
     record_check(checks, "bitwise_determinism_both_gqa_modes", test_bitwise_determinism_both_gqa_modes)
     record_check(checks, "one_warmup_serves_all_lengths_and_layouts", test_one_warmup_serves_all_lengths_and_layouts)
     record_check(
-        checks, "flex_sliding_dispatch_for_wide_and_sliding_backends", test_flex_sliding_dispatch_for_wide_and_sliding_backends
+        checks,
+        "flex_sliding_dispatch_for_wide_and_sliding_backends",
+        test_flex_sliding_dispatch_for_wide_and_sliding_backends,
     )
     return {"checks": checks}
 
