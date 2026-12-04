@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""The flex-sliding attention (sliding layers on FlexAttention, global layers on matmul attention within a memory
-budget) attends exactly as the SDPA model does on packed rows longer than the window.
+"""The flex-sliding attention (sliding layers on FlexAttention, or FA3 on Hopper, global layers on matmul attention
+within a memory budget) attends exactly as the SDPA model does on packed rows longer than the window.
 """
 
 import os
@@ -28,6 +28,8 @@ from tests.common.numerics import fro_rel_err
 
 WINDOW = 32
 PACKINGS = ([100, 7, 45], [150])
+# Keeps the sliding calls Hopper runs on FA3 on FlexAttention, for checks of the Flex path itself.
+FLEX_SLIDING_ONLY = {"HALO_SLIDING_FA3": "0"}
 
 
 def _config(attn: str, global_head_dim: int = 128) -> Gemma4TextConfig:
@@ -89,6 +91,20 @@ def _loss_and_grads(model, ids, position_ids):
 def _counting(function, calls: list):
     """Proof the path under test ran: a silent fallback to SDPA would reproduce the SDPA model exactly."""
     return lambda *args, **kwargs: calls.append(1) or function(*args, **kwargs)
+
+
+def _sliding_route_spies(calls: dict[str, list]):
+    """Patches counting the compiled FlexAttention calls into ``calls["flex"]`` and FA3's into ``calls["fa3"]``."""
+    kernel = sdpa_flex_sliding._hopper_fa3_varlen()
+    fa3 = None if kernel is None else _counting(kernel, calls["fa3"])
+    return (
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, calls["flex"])),
+        patch.object(sdpa_flex_sliding, "_hopper_fa3_varlen", lambda: fa3),
+    )
+
+
+def _sliding_env(sliding: str) -> dict[str, str]:
+    return FLEX_SLIDING_ONLY if sliding == "flex" else {}
 
 
 def _assert_model_matches(reference, candidate, lengths):
@@ -172,22 +188,26 @@ def test_tuned_tiles_match_sdpa_at_gemma4_shapes():
         assert fro_rel_err(got, want) < 2e-2
 
 
-def test_bf16_model_error_is_within_the_sdpa_noise_floor():
+def test_bf16_model_error_is_within_the_sdpa_noise_floor(sliding: str):
     """bf16 gradients of two correct implementations already differ, so against an fp32 SDPA reference the flex model's
-    bf16 error must stay within twice SDPA's own, parameter by parameter."""
+    bf16 error, its sliding layers on ``sliding`` (``flex``, or ``fa3`` on Hopper), must stay within twice SDPA's own,
+    parameter by parameter."""
     patch_sdpa_for_wide_heads()
     name = register_flex_sliding_attention()
     torch.manual_seed(0)
     reference = Gemma4ForCausalLM(_config("sdpa")).cuda().float()
     ids, position_ids = _packed_batch([100, 7, 45])
     ref_loss, ref_grads = _loss_and_grads(reference, ids, position_ids)
-    errors, calls = {}, []
+    errors = {}
     for attn in ("sdpa", name):
         model = Gemma4ForCausalLM(_config(attn)).cuda()
         model.load_state_dict(reference.state_dict())
-        with patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, calls)):
+        calls = {"flex": [], "fa3": []}
+        flex_spy, fa3_spy = _sliding_route_spies(calls)
+        with patch.dict(os.environ, _sliding_env(sliding)), flex_spy, fa3_spy:
             loss, grads = _loss_and_grads(model.to(torch.bfloat16), ids, position_ids)
-        assert len(calls) == (2 if attn == name else 0), f"{attn}: {len(calls)} FlexAttention calls"
+        counts = {route: len(made) for route, made in calls.items()}
+        assert counts == {route: 2 if attn == name and route == sliding else 0 for route in calls}, (attn, counts)
         errors[attn] = (
             abs(loss.item() - ref_loss.item()),
             {k: fro_rel_err(grads[k], ref_grads[k]) for k in ref_grads},
@@ -547,27 +567,26 @@ def test_one_warmup_serves_every_later_call():
     assert graphs == 2 * signatures, f"{graphs} compiled graphs; the warm-up compiles two per call"
 
 
-def test_a_warmed_gemma4_model_runs_without_compiling():
-    """The warm-up reads each call off the attention modules, so a Gemma 4 forward and backward compile nothing. One
-    built from the config alone guesses the scale (``head_dim ** -0.5`` over Gemma 4's 1.0), and its graphs would never
-    be used."""
+def test_a_warmed_gemma4_model_runs_without_compiling(sliding: str):
+    """The warm-up reads each call off the attention modules, so a Gemma 4 forward and backward compile nothing, with
+    the sliding layers on ``sliding``. One built from the config alone guesses the scale (``head_dim ** -0.5`` over
+    Gemma 4's 1.0), and its graphs would never be used."""
     patch_sdpa_for_wide_heads()
     name = register_flex_sliding_attention()
     torch.manual_seed(0)
     model = Gemma4ForCausalLM(_config(name)).cuda().to(torch.bfloat16)
-    torch._dynamo.reset()
-    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
     ids, position_ids = _packed_batch([300, 150, 40])
-    calls = []
-    compiled = _counting(sdpa_flex_sliding._compiled_flex, calls)
-    with (
-        patch.object(torch._dynamo.config, "error_on_recompile", True),
-        patch.object(sdpa_flex_sliding, "_compiled_flex", compiled),
-    ):
-        _loss_and_grads(model, ids, position_ids)
-        with torch.no_grad():
-            model(input_ids=ids, position_ids=position_ids, use_cache=False)
-    assert len(calls) == 4, f"{len(calls)} compiled flex calls; want 2 sliding layers x 2 forwards"
+    calls = {"flex": [], "fa3": []}
+    flex_spy, fa3_spy = _sliding_route_spies(calls)
+    with patch.dict(os.environ, _sliding_env(sliding)):
+        torch._dynamo.reset()
+        warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+        with patch.object(torch._dynamo.config, "error_on_recompile", True), flex_spy, fa3_spy:
+            _loss_and_grads(model, ids, position_ids)
+            with torch.no_grad():
+                model(input_ids=ids, position_ids=position_ids, use_cache=False)
+    counts = {route: len(made) for route, made in calls.items()}
+    assert counts == {route: 4 if route == sliding else 0 for route in calls}, f"{counts}; want 2 sliding layers x 2"
 
 
 def test_fp32_parameters_under_autocast_run_the_warmed_graphs():
@@ -593,6 +612,7 @@ def test_fp32_parameters_under_autocast_run_the_warmed_graphs():
         return compiled(query, key, value, **kwargs)
 
     with (
+        patch.dict(os.environ, FLEX_SLIDING_ONLY),
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(sdpa_flex_sliding, "_block_sparse_attention", sliding_spy),
         patch.object(sdpa_flex_sliding, "_compiled_flex", compiled_spy),
@@ -605,6 +625,40 @@ def test_fp32_parameters_under_autocast_run_the_warmed_graphs():
     assert compiled_dtypes == [{torch.bfloat16}] * 4, compiled_dtypes
 
 
+def test_fa3_sliding_takes_autocast_promoted_queries():
+    """The same fp32 queries and keys beside bf16 values reach FA3 on Hopper, which has no fp32 kernel: they must run
+    on it in bf16 rather than leave it for FlexAttention."""
+    patch_sdpa_for_wide_heads()
+    name = register_flex_sliding_attention()
+    torch.manual_seed(0)
+    model = Gemma4ForCausalLM(_config(name)).cuda().float()
+    ids, position_ids = _packed_batch([300, 150, 40])
+    arrived, kernel_dtypes, flex_calls = [], [], []
+    entry, kernel = sdpa_flex_sliding._fa3_sliding_attention, sdpa_flex_sliding._hopper_fa3_varlen()
+
+    def entry_spy(query, key, value, *args):
+        arrived.append({query.dtype, key.dtype, value.dtype})
+        return entry(query, key, value, *args)
+
+    def kernel_spy(query, key, value, *args, **kwargs):
+        kernel_dtypes.append({query.dtype, key.dtype, value.dtype})
+        return kernel(query, key, value, *args, **kwargs)
+
+    with (
+        patch.object(sdpa_flex_sliding, "_fa3_sliding_attention", entry_spy),
+        patch.object(sdpa_flex_sliding, "_hopper_fa3_varlen", lambda: kernel_spy),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, flex_calls)),
+        torch.autocast("cuda", dtype=torch.bfloat16),
+    ):
+        _loss_and_grads(model, ids, position_ids)
+        with torch.no_grad():
+            model(input_ids=ids, position_ids=position_ids, use_cache=False)
+    assert arrived and all(dtypes == {torch.float32, torch.bfloat16} for dtypes in arrived), arrived  # Premise.
+    assert kernel_dtypes == [{torch.bfloat16}] * 4, kernel_dtypes
+    assert not flex_calls, f"{len(flex_calls)} sliding calls left FA3"
+
+
+@patch.dict(os.environ, FLEX_SLIDING_ONLY)
 def test_full_determinism_after_the_warmup_is_refused():
     """Deterministic mode switched on after the warm-up (HF's ``Trainer.__init__`` under ``full_determinism``)
     recompiles the next sliding call, rank by rank mid-forward. The warm-up must record its mode so the trainer gate
@@ -696,9 +750,13 @@ def run(ctx) -> dict:
         checks, "compiled_flex_kernel_matches_fp64_reference", test_compiled_flex_kernel_matches_fp64_reference
     )
     record_check(checks, "tuned_tiles_match_sdpa_at_gemma4_shapes", test_tuned_tiles_match_sdpa_at_gemma4_shapes)
-    record_check(
-        checks, "bf16_model_error_is_within_the_sdpa_noise_floor", test_bf16_model_error_is_within_the_sdpa_noise_floor
-    )
+    slidings = ("flex", "fa3") if sdpa_flex_sliding._hopper_fa3_varlen() is not None else ("flex",)
+    for sliding in slidings:
+        record_check(
+            checks,
+            f"bf16_model_error_is_within_the_sdpa_noise_floor[{sliding}]",
+            lambda: test_bf16_model_error_is_within_the_sdpa_noise_floor(sliding),
+        )
     record_check(checks, "global_layers_leave_matmul_past_the_budget", test_global_layers_leave_matmul_past_the_budget)
     record_check(checks, "global_logits_stay_fp32_at_gemma4_scale", test_global_logits_stay_fp32_at_gemma4_scale)
     record_check(checks, "global_matmul_saves_the_budgeted_bytes", test_global_matmul_saves_the_budgeted_bytes)
@@ -725,14 +783,21 @@ def run(ctx) -> dict:
         checks, "the_resolver_picks_sliding_and_wide_head_models", test_the_resolver_picks_sliding_and_wide_head_models
     )
     record_check(checks, "one_warmup_serves_every_later_call", test_one_warmup_serves_every_later_call)
-    record_check(
-        checks, "a_warmed_gemma4_model_runs_without_compiling", test_a_warmed_gemma4_model_runs_without_compiling
-    )
+    for sliding in slidings:
+        record_check(
+            checks,
+            f"a_warmed_gemma4_model_runs_without_compiling[{sliding}]",
+            lambda: test_a_warmed_gemma4_model_runs_without_compiling(sliding),
+        )
     record_check(
         checks,
         "fp32_parameters_under_autocast_run_the_warmed_graphs",
         test_fp32_parameters_under_autocast_run_the_warmed_graphs,
     )
+    if "fa3" in slidings:
+        record_check(
+            checks, "fa3_sliding_takes_autocast_promoted_queries", test_fa3_sliding_takes_autocast_promoted_queries
+        )
     record_check(
         checks, "full_determinism_after_the_warmup_is_refused", test_full_determinism_after_the_warmup_is_refused
     )

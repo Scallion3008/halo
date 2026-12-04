@@ -524,7 +524,8 @@ def flex_sliding_attention(
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls within the budget on matmul attention, sliding-window calls on FA3 on
-    Hopper, other masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    Hopper, other masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per
+    document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
