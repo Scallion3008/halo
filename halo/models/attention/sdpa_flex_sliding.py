@@ -1,11 +1,12 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention (sliding-window ones on FA3
-varlen on Hopper), wide-head global layers on matmul attention or, on packed rows past its budget, mem-efficient
-attention per document; the rest on ``sdpa``."""
+varlen on Hopper), wide-head global layers on matmul attention or, past its budget, chunked matmul attention on
+Hopper and mem-efficient attention per document on packed rows; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
 import functools
 import logging
+from collections.abc import Iterator
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
@@ -14,7 +15,7 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
-from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -38,6 +39,8 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 _SAVED_BYTES_PER_SCORE = 6
 # 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
+# Query rows per step of the chunked causal path; 512 measured fastest on H200 at Gemma 4's global shape, 4k-32k.
+CHUNKED_CAUSAL_QUERY_ROWS = 512
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -379,6 +382,102 @@ def _matmul_global_attention(
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
+def _causal_chunks(seq: int, rows: int) -> Iterator[tuple[int, int]]:
+    for start in range(0, seq, rows):
+        yield start, min(start + rows, seq)
+
+
+def _causal_chunk_scores(
+    query_rows: torch.Tensor, key: torch.Tensor, start: int, stop: int, group: int, scale: float
+) -> torch.Tensor:
+    """fp32 ``[G, g, rows, stop]`` scores of query rows ``[start, stop)`` against their key prefix, the keys past each
+    query at ``-inf``."""
+    scores = bmm_fp32(query_rows, key[:, :stop].transpose(1, 2)).view(key.shape[0], group, stop - start, stop)
+    if scale != 1.0:
+        scores.mul_(scale)
+    future = torch.ones(stop - start, stop - start, dtype=torch.bool, device=key.device).triu(1)
+    scores[..., start:].masked_fill_(future, float("-inf"))
+    return scores
+
+
+class _ChunkedCausalAttention(torch.autograd.Function):
+    """Causal attention as cuBLAS matmuls over one chunk of query rows at a time against its key prefix, so a chunk's
+    fp32 scores live only within its step; the backward recomputes them from the saved log-sum-exp. ``query`` is
+    ``[G, g, S, D]`` (each KV head's ``g`` query heads), ``key`` and ``value`` ``[G, S, D]``."""
+
+    @staticmethod
+    def forward(ctx, query, key, value, scale: float) -> torch.Tensor:
+        groups, group, seq, dim = query.shape
+        out = torch.empty_like(query)
+        logsumexp = query.new_empty(query.shape[:-1], dtype=wide_dtype(query.dtype))
+        for start, stop in _causal_chunks(seq, CHUNKED_CAUSAL_QUERY_ROWS):
+            query_rows = query[:, :, start:stop].reshape(groups, -1, dim)
+            scores = _causal_chunk_scores(query_rows, key, start, stop, group, scale)
+            logsumexp[:, :, start:stop] = chunk_logsumexp = torch.logsumexp(scores, dim=-1)
+            probs = scores.sub_(chunk_logsumexp[..., None]).exp_().to(query.dtype).view(groups, -1, stop)
+            out[:, :, start:stop] = torch.bmm(probs, value[:, :stop]).view(groups, group, stop - start, dim)
+        ctx.save_for_backward(query, key, value, logsumexp)
+        ctx.scale = scale
+        return out
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        query, key, value, logsumexp = ctx.saved_tensors
+        groups, group, seq, dim = query.shape
+        grad = grad.contiguous()
+        grad_query = torch.empty_like(query)
+        grad_key = torch.zeros(key.shape, dtype=wide_dtype(key.dtype), device=key.device)
+        grad_value = torch.zeros(value.shape, dtype=wide_dtype(value.dtype), device=value.device)
+        for start, stop in _causal_chunks(seq, CHUNKED_CAUSAL_QUERY_ROWS):
+            query_rows = query[:, :, start:stop].reshape(groups, -1, dim)
+            grad_rows = grad[:, :, start:stop].reshape(groups, -1, dim)
+            scores = _causal_chunk_scores(query_rows, key, start, stop, group, ctx.scale)
+            probs = scores.sub_(logsumexp[:, :, start:stop, None]).exp_()
+            bmm_fp32(probs.to(query.dtype).view(groups, -1, stop).transpose(1, 2), grad_rows, out=grad_value[:, :stop])
+            grad_probs = bmm_fp32(grad_rows, value[:, :stop].transpose(1, 2)).view_as(probs)
+            # The softmax backward's row sum over the chunk's own probabilities, which hold every key its rows see:
+            # FlashAttention's rowsum(dO * O) reads the 16-bit output and loses about 2.5x on dq and dk.
+            row_sums = (probs * grad_probs).sum(-1, keepdim=True)
+            grad_scores = probs.mul_(grad_probs.sub_(row_sums))
+            if ctx.scale != 1.0:
+                grad_scores.mul_(ctx.scale)
+            grad_scores = grad_scores.to(query.dtype).view(groups, -1, stop)
+            grad_query[:, :, start:stop] = torch.bmm(grad_scores, key[:, :stop]).view(groups, group, stop - start, dim)
+            bmm_fp32(grad_scores.transpose(1, 2), query_rows, out=grad_key[:, :stop])
+        return grad_query, grad_key.to(key.dtype), grad_value.to(value.dtype), None
+
+
+def _chunked_causal_serves(
+    query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None, causal: bool
+) -> bool:
+    """Unmasked causal self-attention on Hopper, where mem-efficient SDPA past the matmul budget runs a 512-wide head
+    about 3x slower."""
+    return (
+        attention_mask is None
+        and causal
+        and query.shape[-2] == key.shape[-2] > 1
+        and is_hopper_gpu()
+        and env_flag("HALO_CHUNKED_CAUSAL", True)
+    )
+
+
+def _chunked_causal_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float
+) -> torch.Tensor:
+    """Each KV group's query heads stack on a group axis, so no KV copy is made. Returns ``[B, S, H, D]``."""
+    batch, heads, seq, dim = query.shape
+    kv_heads = key.shape[1]
+    query, key, value = to_autocast_dtype(query, key, value)
+    with torch.autocast(query.device.type, enabled=False):
+        out = _ChunkedCausalAttention.apply(
+            query.reshape(batch * kv_heads, heads // kv_heads, seq, dim),
+            key.reshape(batch * kv_heads, seq, dim),
+            value.reshape(batch * kv_heads, seq, dim),
+            scaling,
+        )
+    return out.view(batch, heads, seq, dim).transpose(1, 2).contiguous()
+
+
 class _VarlenCausalAttention(torch.autograd.Function):
     """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
 
@@ -523,9 +622,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, sliding-window calls on FA3 on
-    Hopper, other masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per
-    document, the rest on ``sdpa``."""
+    """Mem-efficient-only causal global calls within the budget on matmul attention, and unmasked ones past it on
+    chunked matmul attention on Hopper; sliding-window calls on FA3 on Hopper, other masked causal calls on
+    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -549,6 +648,10 @@ def flex_sliding_attention(
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if mem_efficient_only and _chunked_causal_serves(
+        query, key, attention_mask, module.is_causal if is_causal is None else is_causal
+    ):
+        return _chunked_causal_attention(query, key, value, scale), None
     if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window):
         documents = sliding_documents(attention_mask, sliding_window)
         out = (

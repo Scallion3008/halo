@@ -192,3 +192,7 @@ def test_inputs_fa3_has_no_kernel_for_stay_off_it():
     with patch.object(sdpa_flex_sliding, "_hopper_fa3_varlen", lambda: kernel):
         assert sdpa_flex_sliding._fa3_sliding_attention(q, k, v, documents, 32, 1.0) is None
     assert not kernel.calls
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

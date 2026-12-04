@@ -11,6 +11,7 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
+from halo.hardware import is_hopper_gpu
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention, warm_flex_sliding_kernels
@@ -375,6 +376,48 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         assert got <= 1.5 * floor + 1e-4, f"{label}: per-document {got:.2e} against SDPA's {floor:.2e}"
 
 
+def test_gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa():
+    """Past the budget on Hopper an unmasked row runs the chunked kernel, within 1.5x mem-efficient SDPA's error against
+    fp64. 3,000 tokens end on a partial chunk."""
+    group, seq, dim, scale = 8, 3000, 512, 1.0
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    q = _rms_normed(2, group, seq, dim, generator=generator).requires_grad_()
+    k = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    v = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    grad = torch.randn(2, seq, group, dim, device="cuda", generator=generator).bfloat16()
+
+    q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+    expected = _per_document_reference(q64, k64, v64, [[seq], [seq]], scale)
+    expected.backward(grad.double())
+    expected_grads = (q64.grad, k64.grad, v64.grad)
+
+    calls = []
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding._ChunkedCausalAttention,
+            "apply",
+            _counting(sdpa_flex_sliding._ChunkedCausalAttention.apply, calls),
+        ),
+    ):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(group, 1, dim, scale), q, k, v, None, scaling=scale
+        )
+    assert calls == [1], "the call must take the chunked kernel"
+    out.backward(grad)
+    chunked = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
+
+    q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q2, k2.expand(-1, group, -1, -1), v2.expand(-1, group, -1, -1), is_causal=True, scale=scale
+        ).transpose(1, 2)
+    ref.backward(grad)
+    sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+    for label, got, floor in zip(("output", "dq", "dk", "dv"), chunked, sdpa, strict=True):
+        assert got <= 1.5 * floor + 1e-4, f"{label}: chunked {got:.2e} against SDPA's {floor:.2e}"
+
+
 def test_gemma4_global_documents_are_isolated_bitwise():
     """Including the second row's (the premise: the perturbed document's own output moves)."""
     rows = [[700, 300, 500], [1000, 500]]
@@ -448,6 +491,12 @@ def run(ctx) -> dict:
         "gemma4_global_shapes_match_fp64_no_worse_than_sdpa",
         test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa,
     )
+    if is_hopper_gpu():
+        record_check(
+            checks,
+            "gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa",
+            test_gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa,
+        )
     record_check(
         checks, "gemma4_global_documents_are_isolated_bitwise", test_gemma4_global_documents_are_isolated_bitwise
     )
