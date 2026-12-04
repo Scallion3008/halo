@@ -1,6 +1,6 @@
-"""On Hopper, ``sdpa_flex_sliding`` runs a sliding-window call on FA3 varlen over the documents its mask holds: the mask
-is read once into ``cu_seqlens``, and every mask that is not exactly a causal window over whole documents stays on
-FlexAttention."""
+"""On Hopper, ``sdpa_flex_sliding`` runs a sliding-window call of at least ``FA3_SLIDING_MIN_ROWS`` batch rows x tokens
+on FA3 varlen over the documents its mask holds: the mask is read once into ``cu_seqlens``, and a smaller call or a
+mask that is not exactly a causal window over whole documents stays on FlexAttention."""
 
 from unittest.mock import patch
 
@@ -117,6 +117,12 @@ class _ReferenceVarlen:
         return out
 
 
+@pytest.fixture
+def fa3_at_any_rows(monkeypatch):
+    """The routing tests' rows sit below FA3's row floor."""
+    monkeypatch.setattr(sdpa_flex_sliding, "FA3_SLIDING_MIN_ROWS", 1)
+
+
 def _dense_reference(q, k, v, mask, scale):
     group = q.shape[1] // k.shape[1]
     kk, vv = (t.repeat_interleave(group, 1).float() for t in (k, v))
@@ -129,7 +135,7 @@ def _inputs(batch, seq, heads=4, kv_heads=2, dim=64, dtype=torch.bfloat16):
     return tuple(torch.randn(batch, h, seq, dim, generator=gen).to(dtype) for h in (heads, kv_heads, kv_heads))
 
 
-def test_a_sliding_call_on_hopper_runs_fa3_over_its_documents():
+def test_a_sliding_call_on_hopper_runs_fa3_over_its_documents(fa3_at_any_rows):
     window, rows = 64, [[300, 7, 150], [457]]
     mask = _batch(*(_window(lengths, window) for lengths in rows))
     q, k, v = _inputs(len(rows), 457)
@@ -149,7 +155,7 @@ def test_a_sliding_call_on_hopper_runs_fa3_over_its_documents():
     torch.testing.assert_close(out.float(), _dense_reference(q, k, v, mask, 0.125), rtol=2e-2, atol=2e-2)
 
 
-def test_the_documents_are_read_once_per_mask():
+def test_the_documents_are_read_once_per_mask(fa3_at_any_rows):
     window = 32
     mask = _batch(_window([100, 60], window))
     q, k, v = _inputs(1, 160)
@@ -163,6 +169,27 @@ def test_the_documents_are_read_once_per_mask():
             flex_sliding_on_cpu(module, q, k, v, mask, scaling=1.0, sliding_window=window)
     assert len(kernel.calls) == 3
     assert intervals.call_count == 1
+
+
+@pytest.mark.parametrize("seq", [sdpa_flex_sliding.FA3_SLIDING_MIN_ROWS - 1, sdpa_flex_sliding.FA3_SLIDING_MIN_ROWS])
+def test_a_call_under_the_row_floor_keeps_flexattention(seq):
+    window = 64
+    mask = _batch(_window([seq], window))
+    q, k, v = _inputs(1, seq, heads=2, kv_heads=1, dim=16)
+    kernel, flex = _ReferenceVarlen(), []
+
+    def flex_spy(query, key, value, block_masks, scaling):
+        flex.append(query.shape)
+        return torch.zeros(query.shape[0], query.shape[2], query.shape[1], value.shape[-1])
+
+    module = causal_attention(2, 1, 16, sliding_window=window)
+    with (
+        patch.object(sdpa_flex_sliding, "_hopper_fa3_varlen", lambda: kernel),
+        patch.object(sdpa_flex_sliding, "_block_sparse_attention", flex_spy),
+    ):
+        flex_sliding_on_cpu(module, q, k, v, mask, scaling=1.0, sliding_window=window)
+    on_fa3 = seq >= sdpa_flex_sliding.FA3_SLIDING_MIN_ROWS
+    assert (len(kernel.calls), len(flex)) == ((1, 0) if on_fa3 else (0, 1))
 
 
 def _serves(q, k, v, mask, window, kernel=_INSTALLED):

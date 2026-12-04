@@ -103,6 +103,11 @@ def _sliding_route_spies(calls: dict[str, list]):
     )
 
 
+def _fa3_at_any_rows():
+    """The test rows sit below FA3's row floor."""
+    return patch.object(sdpa_flex_sliding, "FA3_SLIDING_MIN_ROWS", 1)
+
+
 def _sliding_env(sliding: str) -> dict[str, str]:
     return FLEX_SLIDING_ONLY if sliding == "flex" else {}
 
@@ -204,7 +209,7 @@ def test_bf16_model_error_is_within_the_sdpa_noise_floor(sliding: str):
         model.load_state_dict(reference.state_dict())
         calls = {"flex": [], "fa3": []}
         flex_spy, fa3_spy = _sliding_route_spies(calls)
-        with patch.dict(os.environ, _sliding_env(sliding)), flex_spy, fa3_spy:
+        with patch.dict(os.environ, _sliding_env(sliding)), _fa3_at_any_rows(), flex_spy, fa3_spy:
             loss, grads = _loss_and_grads(model.to(torch.bfloat16), ids, position_ids)
         counts = {route: len(made) for route, made in calls.items()}
         assert counts == {route: 2 if attn == name and route == sliding else 0 for route in calls}, (attn, counts)
@@ -578,7 +583,7 @@ def test_a_warmed_gemma4_model_runs_without_compiling(sliding: str):
     ids, position_ids = _packed_batch([300, 150, 40])
     calls = {"flex": [], "fa3": []}
     flex_spy, fa3_spy = _sliding_route_spies(calls)
-    with patch.dict(os.environ, _sliding_env(sliding)):
+    with patch.dict(os.environ, _sliding_env(sliding)), _fa3_at_any_rows():
         torch._dynamo.reset()
         warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
         with patch.object(torch._dynamo.config, "error_on_recompile", True), flex_spy, fa3_spy:
@@ -645,6 +650,7 @@ def test_fa3_sliding_takes_autocast_promoted_queries():
         return kernel(query, key, value, *args, **kwargs)
 
     with (
+        _fa3_at_any_rows(),
         patch.object(sdpa_flex_sliding, "_fa3_sliding_attention", entry_spy),
         patch.object(sdpa_flex_sliding, "_hopper_fa3_varlen", lambda: kernel_spy),
         patch.object(sdpa_flex_sliding, "_compiled_flex", _counting(sdpa_flex_sliding._compiled_flex, flex_calls)),

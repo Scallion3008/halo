@@ -49,6 +49,10 @@ CHUNKED_CAUSAL_QUERY_ROWS = 512
 # Batch rows x tokens below which matmul attention beats the wide-head kernels on H200 (1 x 1,024: 0.73 against 0.89 ms
 # forward and backward at Gemma 4's global shape; 1 x 2,048: 2.51 against 1.48).
 WIDE_HEAD_MIN_ROWS = 2048
+# Batch rows x tokens below which sliding layers keep FlexAttention, whose rounding the base trains with. A step of so
+# few tokens amplifies any other: at 1 x 1,024 FA3's moved Gemma 4's step-2 loss 4.8% on H200, where the same code
+# scatters 0.3%.
+FA3_SLIDING_MIN_ROWS = 2048
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -643,8 +647,9 @@ def flex_sliding_attention(
 ) -> tuple[torch.Tensor, None]:
     """Mem-efficient-only causal global calls: unmasked ones on Hopper on the wide-head kernels from
     :data:`WIDE_HEAD_MIN_ROWS` rows, the rest within the budget on matmul attention, and unmasked ones past it on
-    chunked matmul attention on Hopper. Sliding-window calls on FA3 on Hopper, other masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    chunked matmul attention on Hopper. Sliding-window calls on FA3 on Hopper from :data:`FA3_SLIDING_MIN_ROWS`
+    rows, other masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per
+    document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -676,7 +681,11 @@ def flex_sliding_attention(
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
     if chunked:
         return _chunked_causal_attention(query, key, value, scale), None
-    if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window):
+    if (
+        eligible
+        and query.shape[0] * query.shape[-2] >= FA3_SLIDING_MIN_ROWS
+        and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window)
+    ):
         documents = sliding_documents(attention_mask, sliding_window)
         out = (
             None if documents is None else _fa3_sliding_attention(query, key, value, documents, sliding_window, scale)
