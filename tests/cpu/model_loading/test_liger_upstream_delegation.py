@@ -79,7 +79,7 @@ def test_the_taken_over_roles_are_declared_where_upstreams_variant_is_wrong():
     assert by_type["gpt_oss"].rms_norm == ("GptOssRMSNorm",) and by_type["gpt_oss"].rms_norm_casting_mode == "gemma"
     assert by_type["gemma4_text"].upstream_off == ("geglu", "rms_norm")
     assert by_type["gemma4_text"].rms_norm == ("Gemma4RMSNorm",)
-    assert by_type["gemma4_text"].rms_norm_kernel == "native"
+    assert by_type["gemma4_text"].rms_norm_kernel == "halo"
     assert by_type["gemma4_text"].glu_mlp == ("Gemma4TextMLP",)
     assert "gemma4_text" in dispatch._TOOLKIT_GLU_SURVIVES_EP
     for model_type in ("qwen3_5_moe", "qwen3_next"):
