@@ -77,7 +77,7 @@ def _deferred_ep(model: _Model, *, experts: bool, replica_group, dp_scope_group=
         _get_ep_param_ids=lambda: ids,
         _top_level_model=lambda: model,
     )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._deferred_param_classes, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
 
 
@@ -167,7 +167,7 @@ def _replica_leg(rank: int, ep_group, replica_group) -> list[float] | None:
         _get_ep_param_ids=lambda: set(),
         _top_level_model=lambda: model,
     )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._deferred_param_classes, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
     return None if model.shard.grad is None else model.shard.grad.to_local().tolist()
 

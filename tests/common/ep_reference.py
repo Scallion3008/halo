@@ -117,7 +117,7 @@ def sweep_ep_grads(model: torch.nn.Module) -> None:
         _get_ep_param_ids=lambda: ep_ids,
         _top_level_model=lambda: model,
     )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._deferred_param_classes, host)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
 
 

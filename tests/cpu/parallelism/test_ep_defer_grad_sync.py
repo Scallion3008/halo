@@ -267,7 +267,7 @@ def _deferred_sweep_host(**ep_attrs):
             named_parameters=lambda: [("layers.0.mlp.gate.weight", _FakeParam(_FakeDTensor(1, 4)))]
         ),
     )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._deferred_param_classes, host)
     return host
 
 
@@ -360,7 +360,7 @@ def test_each_run_sweeps_its_own_first_step():
         _get_ep_param_ids=lambda: {id(expert)},
         _top_level_model=lambda: model,
     )
-    host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
+    host._classify_deferred_params = MethodType(DistributedTrainerMixin._deferred_param_classes, host)
     expert.grad = torch.full((2,), 8.0)
     DistributedTrainerMixin._run_deferred_grad_sweep(host)
     with pytest.raises(RuntimeError, match="ran twice"):
