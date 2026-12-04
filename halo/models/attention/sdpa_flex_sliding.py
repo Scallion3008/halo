@@ -1,8 +1,10 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention (sliding-window ones on FA3
+varlen on Hopper), wide-head global layers on matmul attention or, on packed rows past its budget, mem-efficient
+attention per document; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import torch
@@ -11,7 +13,7 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
@@ -20,6 +22,7 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -61,6 +64,7 @@ _INTERVAL_ROWS = 256
 # On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
+_WINDOW_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 
@@ -167,6 +171,106 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             documents = cu_seqlens, int(cu_seqlens.diff().max())
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+def sliding_documents(attention_mask: torch.Tensor, window: int) -> tuple[torch.Tensor, int] | None:
+    """``(cu_seqlens, max_len)`` when each query attends exactly the last ``window`` keys of its own document, up to
+    itself (FlashAttention's causal ``window_size=(window - 1, 0)`` over those documents); ``None`` for any other mask.
+    Built once per mask tensor, which every sliding layer of a forward shares."""
+    if hasattr(attention_mask, _WINDOW_DOCUMENTS_ATTR):
+        return getattr(attention_mask, _WINDOW_DOCUMENTS_ATTR)
+    batch, _, seq, kv_len = attention_mask.shape
+    documents = None
+    if seq == kv_len and window >= 1:
+        positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
+        windowed = torch.ones((), dtype=torch.bool, device=attention_mask.device)
+        starts = []
+        for row in attention_mask.to(torch.bool):
+            intervals = key_intervals(row[0])
+            if intervals is None:
+                break
+            first, last = intervals
+            # A document's first query is the only one whose first key is itself (for a window of 1, every query is).
+            begins = first == positions
+            document_start = torch.where(begins, positions, 0).cummax(dim=0).values
+            expected_first = torch.maximum(document_start, positions - (window - 1))
+            windowed &= ((last == positions) & (first == expected_first)).all()
+            starts.append(positions[begins] + len(starts) * seq)
+        else:
+            if windowed.item():
+                cu_seqlens = torch.cat([*starts, positions.new_tensor([batch * seq])])
+                documents = cu_seqlens, int(cu_seqlens.diff().max())
+    setattr(attention_mask, _WINDOW_DOCUMENTS_ATTR, documents)
+    return documents
+
+
+@functools.cache
+def _hopper_fa3_varlen():
+    """FA3's varlen kernel on Hopper when this image has a build of it, else ``None``."""
+    if not is_hopper_gpu():
+        return None
+    try:
+        return flash_kernel("flash_attention_3")
+    except ImportError:
+        return None
+
+
+def _fa3_sliding_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | None,
+    window: int | None,
+) -> bool:
+    """A sliding-window call FA3 can take on Hopper: one width up to FlashAttention's, query heads a multiple of the KV
+    heads, self-attention over a dense mask. ``HALO_SLIDING_FA3=0`` keeps these calls on FlexAttention."""
+    return (
+        window is not None
+        and attention_mask is not None
+        and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[-1] == value.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.shape[1] % key.shape[1] == 0
+        and env_flag("HALO_SLIDING_FA3", True)
+        and _hopper_fa3_varlen() is not None
+    )
+
+
+def _fa3_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    documents: tuple[torch.Tensor, int],
+    window: int,
+    scaling: float,
+) -> torch.Tensor | None:
+    """FA3 varlen over each row's documents, GQA native. Returns ``[B, S, H, D]``, or ``None`` for inputs FA3 takes no
+    kernel for (anything but fp16 and bf16), which then stay on FlexAttention."""
+    batch, heads, seq, dim = query.shape
+    query, key, value = to_autocast_dtype(query, key, value)
+    if query.dtype not in (torch.bfloat16, torch.float16) or not query.dtype == key.dtype == value.dtype:
+        return None
+    cu_seqlens, max_len = documents
+
+    def tokens(tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.transpose(1, 2).reshape(batch * seq, tensor.shape[1], tensor.shape[-1])
+
+    with torch.autocast(query.device.type, enabled=False):
+        out = _hopper_fa3_varlen()(
+            tokens(query),
+            tokens(key),
+            tokens(value),
+            cu_seqlens,
+            cu_seqlens,
+            max_len,
+            max_len,
+            softmax_scale=scaling,
+            causal=True,
+            window_size=(window - 1, 0),
+            deterministic=torch.are_deterministic_algorithms_enabled(),
+        )
+    out = out[0] if isinstance(out, tuple) else out
+    return out.view(batch, seq, heads, dim)
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -419,8 +523,8 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
+    """Mem-efficient-only causal global calls within the budget on matmul attention, sliding-window calls on FA3 on
+    Hopper, other masked causal calls on FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
         query.is_cuda
@@ -444,6 +548,13 @@ def flex_sliding_attention(
     ):
         causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+    if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window):
+        documents = sliding_documents(attention_mask, sliding_window)
+        out = (
+            None if documents is None else _fa3_sliding_attention(query, key, value, documents, sliding_window, scale)
+        )
+        if out is not None:
+            return out, None
     if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
@@ -529,12 +640,18 @@ def warm_flex_sliding_kernels(
             q = torch.zeros(q_shape, device=device, dtype=dtype, requires_grad=records_grad)
             k = torch.zeros(k_shape, device=device, dtype=dtype, requires_grad=records_grad)
             v = torch.zeros(v_shape, device=device, dtype=dtype, requires_grad=records_grad)
-            out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
+            outs = [_block_sparse_attention(q, k, v, block_masks, call.scaling)]
+            # FA3 kernels load on their first launch, which would otherwise be a step's first sliding layer.
+            if _fa3_sliding_serves(q, k, v, mask[None, None], call.window):
+                scale = call.head_dim**-0.5 if call.scaling is None else call.scaling
+                documents = sliding_documents(mask[None, None], call.window)
+                outs.append(_fa3_sliding_attention(q, k, v, documents, call.window, scale))
             if records_grad:
-                out.sum().backward()
+                sum(out.sum() for out in outs if out is not None).backward()
     _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
     logger.info(
         f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
+        + (", and loaded FA3's sliding-window kernels" if _hopper_fa3_varlen() is not None else "")
     )
 
 
