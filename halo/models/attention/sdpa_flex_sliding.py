@@ -1,6 +1,6 @@
 """The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention (sliding-window ones on FA3
-varlen on Hopper), wide-head global layers on matmul attention or, past its budget, chunked matmul attention on
-Hopper and mem-efficient attention per document on packed rows; the rest on ``sdpa``."""
+varlen on Hopper), wide-head global layers on Halo's wide-head kernels or chunked matmul attention on Hopper, else on
+matmul attention within its budget, and mem-efficient attention per document on packed rows; the rest on ``sdpa``."""
 
 from __future__ import annotations
 
@@ -16,6 +16,11 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 from halo.env import env_flag
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
+from halo.kernels.wide_head_attention import (
+    MAX_SEQ,
+    WideHeadCausalAttention,
+    supports_wide_head_causal_attention,
+)
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -41,6 +46,9 @@ _SAVED_BYTES_PER_SCORE = 6
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 # Query rows per step of the chunked causal path; 512 measured fastest on H200 at Gemma 4's global shape, 4k-32k.
 CHUNKED_CAUSAL_QUERY_ROWS = 512
+# Batch rows x tokens below which matmul attention beats the wide-head kernels on H200 (1 x 1,024: 0.73 against 0.89 ms
+# forward and backward at Gemma 4's global shape; 1 x 2,048: 2.51 against 1.48).
+WIDE_HEAD_MIN_ROWS = 2048
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
 # kernel recompiles on.
@@ -461,6 +469,17 @@ def _chunked_causal_serves(
     )
 
 
+def _wide_head_attention(
+    query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float
+) -> torch.Tensor | None:
+    """``[B, S, H, D]``, or None for inputs off the wide-head kernels' contract, which take the paths below."""
+    query, key, value = to_autocast_dtype(query, key, value)
+    if not supports_wide_head_causal_attention(query, key, value):
+        return None
+    with torch.autocast(query.device.type, enabled=False):
+        return WideHeadCausalAttention.apply(query.contiguous(), key.contiguous(), value.contiguous(), scaling)
+
+
 def _chunked_causal_attention(
     query: torch.Tensor, key: torch.Tensor, value: torch.Tensor, scaling: float
 ) -> torch.Tensor:
@@ -622,8 +641,9 @@ def flex_sliding_attention(
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, and unmasked ones past it on
-    chunked matmul attention on Hopper; sliding-window calls on FA3 on Hopper, other masked causal calls on
+    """Mem-efficient-only causal global calls: unmasked ones on Hopper on the wide-head kernels from
+    :data:`WIDE_HEAD_MIN_ROWS` rows, the rest within the budget on matmul attention, and unmasked ones past it on
+    chunked matmul attention on Hopper. Sliding-window calls on FA3 on Hopper, other masked causal calls on
     FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
     boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
     eligible = (
@@ -642,15 +662,19 @@ def flex_sliding_attention(
         and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
     )
     scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+    # ``eligible`` guarantees the module's flag, which only a mem-efficient-only call reads.
+    causal = mem_efficient_only and (module.is_causal if is_causal is None else is_causal)
+    chunked = mem_efficient_only and _chunked_causal_serves(query, key, attention_mask, causal)
+    if chunked and query.shape[0] * query.shape[-2] >= WIDE_HEAD_MIN_ROWS:
+        out = _wide_head_attention(query, key, value, scale)
+        if out is not None:
+            return out, None
     if (
         mem_efficient_only
         and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     ):
-        causal = module.is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
-    if mem_efficient_only and _chunked_causal_serves(
-        query, key, attention_mask, module.is_causal if is_causal is None else is_causal
-    ):
+    if chunked:
         return _chunked_causal_attention(query, key, value, scale), None
     if eligible and _fa3_sliding_serves(query, key, value, attention_mask, sliding_window):
         documents = sliding_documents(attention_mask, sliding_window)
@@ -717,14 +741,42 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return {call for call in attention_calls(model) if _flex_runs(call)}
 
 
+def _warm_wide_head_kernels(model: torch.nn.Module, device: torch.device | None) -> None:
+    """Run the wide-head kernels forward and backward at :data:`MAX_SEQ` keys for each global call shape they serve:
+    those chunks reach every row width a shorter sequence's do, so no width compiles mid-run. Always in bf16, the
+    kernels' one dtype, which an fp32 run reaches under bf16 autocast."""
+    if not is_hopper_gpu() or not env_flag("HALO_CHUNKED_CAUSAL", True):
+        return
+    shapes = {
+        (call.heads, call.kv_heads, call.head_dim)
+        for call in attention_calls(model)
+        if call.window is None and call.head_dim == call.v_head_dim > FLASH_MAX_HEAD_DIM
+    }
+    if shapes and device is None:
+        device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    warmed = 0
+    for heads, kv_heads, dim in sorted(shapes):
+        query = torch.zeros(1, heads, MAX_SEQ, dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+        key, value = (
+            torch.zeros(1, kv_heads, MAX_SEQ, dim, device=device, dtype=torch.bfloat16, requires_grad=True)
+            for _ in "kv"
+        )
+        if supports_wide_head_causal_attention(query, key, value):
+            WideHeadCausalAttention.apply(query, key, value, 1.0).sum().backward()
+            warmed += 1
+    if warmed:
+        logger.info(f"Compiled the wide-head causal attention kernels of {warmed} call shape(s)")
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call, and the wide-head kernels, so no rank compiles
+    one mid-run, and record the deterministic mode the graphs compiled under. Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
+    _warm_wide_head_kernels(model, device)
     calls = flex_attention_calls(model)
     if not calls:  # no graph for a later mode to miss
         return
