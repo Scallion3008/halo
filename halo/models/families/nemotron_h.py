@@ -15,6 +15,8 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import env_flag
+from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, supports_mamba2_ssd_kernel
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -173,7 +175,35 @@ def _document_chunk_scan(
     seq_idx=None,
     **_kwargs,
 ):
-    """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
+    """Dispatches CUDA inputs to the fused Triton SSD kernel when enabled, falling back to the fp32 grouped PyTorch
+    body on CPU or when disabled."""
+    if (
+        hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and env_flag("HALO_MAMBA2_SSD_KERNEL", default=True)
+        and supports_mamba2_ssd_kernel(hidden_states, B, C, chunk_size)
+    ):
+        if seq_idx is not None and (initial_states is not None or return_final_states):
+            layout = _row_layout(seq_idx)
+            if sum(map(len, layout.lengths_per_row)) > hidden_states.shape[0]:
+                raise ValueError(
+                    "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                    "training rows, which take none."
+                )
+        return mamba2_ssd_chunk_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size=chunk_size,
+            D=D,
+            dt_bias=dt_bias,
+            initial_states=initial_states,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            return_final_states=return_final_states,
+            seq_idx=seq_idx,
+        )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -223,6 +253,7 @@ def _patch_mamba_mixer() -> None:
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
+
 
 
 def _require_peft_mamba_target_check():
@@ -323,6 +354,6 @@ def apply_nemotron_h_patches() -> None:
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
-            "Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA), time-step limit, Radio's "
+            "lambda1, and PEFT's Mamba target check to admit out_proj"
         )
