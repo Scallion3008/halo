@@ -128,16 +128,25 @@ def _launch_flat_chunk(
     return _PendingChunk(bucket, flat, buf, work, scatter)
 
 
+def _scatter_flat_to_bucket(flat: torch.Tensor, bucket: list[torch.Tensor]) -> None:
+    if len(bucket) == 1:
+        bucket[0].copy_(flat.view_as(bucket[0]))
+        return
+    views: list[torch.Tensor] = []
+    offset = 0
+    for g in bucket:
+        n = g.numel()
+        views.append(flat[offset : offset + n].view_as(g))
+        offset += n
+    torch._foreach_copy_(bucket, views)
+
+
 def _finish_flat_chunk(pending: _PendingChunk, *, divisor: float | None) -> None:
     pending.work.wait()
     _scale_and_write_back(pending.buf, pending.flat, divisor)
     if not pending.scatter:
         return
-    offset = 0
-    for g in pending.bucket:
-        n = g.numel()
-        g.copy_(pending.flat[offset : offset + n].view_as(g))
-        offset += n
+    _scatter_flat_to_bucket(pending.flat, pending.bucket)
 
 
 def reduce_grads_bucketed(

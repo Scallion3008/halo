@@ -86,5 +86,41 @@ def test_missing_counter_is_created_at_the_bias_width():
     assert torch.equal(router.balancing_biases, torch.zeros(5))
 
 
+@pytest.mark.parametrize("exclude_last_slot", [False, True], ids=["standard", "exclude-discard"])
+def test_multi_router_foreach_update_and_batched_run_counts(exclude_last_slot):
+    counts_per_router = [
+        [10.0, 2.0, 2.0, 2.0, 50.0] if exclude_last_slot else [10.0, 2.0, 2.0, 2.0],
+        [0.0, 4.0, 8.0, 4.0, 10.0] if exclude_last_slot else [0.0, 4.0, 8.0, 4.0],
+        [4.0, 4.0, 4.0, 4.0, 0.0] if exclude_last_slot else [4.0, 4.0, 4.0, 4.0],
+    ]
+    routers = [_Router(counts=c, num_experts=len(c)) for c in counts_per_router]
+    model = _Model(routers)
+    callback = BalancingBiasCallback(update_rate=1e-2, exclude_last_slot=exclude_last_slot, log_every_n_steps=1)
+
+    for step in (1, 2):
+        for r, c in zip(routers, counts_per_router, strict=True):
+            r.expert_load_counter = torch.tensor(c, dtype=torch.float32)
+        callback.on_step_end(args=None, state=SimpleNamespace(global_step=step), control=None, model=model)
+        # Step 2 must keep the summary device-resident until on_log consumes it (no eager host sync).
+        if step == 2:
+            assert callback._pending == {} and callback._pending_tensor is not None
+        logs: dict = {}
+        callback.on_log(args=None, state=SimpleNamespace(global_step=step), control=None, logs=logs)
+        assert "moe/load_cv" in logs and logs["moe/num_layers"] == 3.0
+        assert all(torch.equal(r.expert_load_counter, torch.zeros_like(r.expert_load_counter)) for r in routers)
+
+    # Router 0: slot 0 > mean(4) => -2e-2; slots 1..3 < mean(4) => +2e-2.
+    expected_r0 = [-2e-2, 2e-2, 2e-2, 2e-2]
+    if exclude_last_slot:
+        expected_r0.append(-1.0)
+    assert routers[0].balancing_biases.tolist() == pytest.approx(expected_r0)
+    # Router 2: uniform real slots => unchanged at 0 (discard pinned to -1 when excluded).
+    expected_r2 = [0.0, 0.0, 0.0, 0.0, -1.0] if exclude_last_slot else [0.0, 0.0, 0.0, 0.0]
+    assert routers[2].balancing_biases.tolist() == pytest.approx(expected_r2)
+    # Running int64 totals reflect two steps of exact unreduced counts.
+    assert [c.tolist() for c in callback._run_counts] == [[int(2 * v) for v in row] for row in counts_per_router]
+    assert all(c.dtype == torch.int64 for c in callback._run_counts)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

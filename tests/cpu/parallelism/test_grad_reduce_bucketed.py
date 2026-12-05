@@ -96,5 +96,20 @@ def test_non_contiguous_lone_grad_still_takes_the_flat_path(one_rank_group):
     torch.testing.assert_close(grad, pending.flat.view_as(grad))
 
 
+def test_multi_tensor_chunk_with_non_contiguous_grad_and_fp32_scatters_back(one_rank_group):
+    torch.manual_seed(1)
+    base = torch.randn(6, 6, dtype=torch.bfloat16)
+    contig = torch.randn(4, 4, dtype=torch.bfloat16)
+    grads = [contig, base.t()]
+    wants = [(g.float() / 4).to(torch.bfloat16) for g in grads]
+    ptrs = [g.data_ptr() for g in grads]
+
+    reduce_grads_bucketed(grads, op=dist.ReduceOp.SUM, divisor=4, fp32=True)
+
+    for got, want, ptr in zip(grads, wants, ptrs, strict=True):
+        assert got.data_ptr() == ptr
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

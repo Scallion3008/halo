@@ -9,6 +9,7 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
 
+from halo.distributed.expert_parallel.config import bucket_replicated_grads_enabled
 from halo.distributed.fsdp import (
     complete_fsdp2_post_backward,
     fsdp2_modules,
@@ -23,6 +24,45 @@ from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
 
 logger = logging.getLogger(__name__)
+
+
+def _divide_grads_in_place(grads: list[torch.Tensor], divisor: int) -> None:
+    """Divide ``grads`` by ``divisor`` in place with per-tensor ``div_`` rounding. For power-of-two divisors,
+    ``1.0 / divisor`` is exact in IEEE-754 so ``_foreach_mul_`` is bitwise identical to per-tensor ``div_`` in one
+    kernel launch (unlike ``_foreach_div_``, which uses true division rather than reciprocal multiply)."""
+    if divisor == 1:
+        return
+    if divisor > 0 and (divisor & (divisor - 1)) == 0:
+        torch._foreach_mul_(grads, 1.0 / divisor)
+        return
+    for grad in grads:
+        grad.div_(divisor)
+
+
+def _enable_bucketed_ep_replicated_grad_sync(trainer) -> None:
+    """Hand single-group EP router and replicated-param DP averages from per-parameter in-backward hooks to the
+    bucketed post-backward sweep: collapses dozens of unbucketed blocking all-reduces into pipelined buckets and
+    avoids stream serialization stalls under ``HALO_EP_SHARED_OVERLAP``."""
+    ep_cfg = getattr(trainer, "_ep_config", None)
+    if (
+        trainer.optimizer is None
+        or ep_cfg is None
+        or not bucket_replicated_grads_enabled()
+        or not ep_cfg.runs_post_backward_sweep
+        or getattr(ep_cfg, "sweep_reduces_across_replicas", False)
+        or not getattr(ep_cfg, "uses_backward_grad_hooks", False)
+        or getattr(ep_cfg, "sweep_reduces_replicated_grads", False)
+    ):
+        return
+    if not hasattr(trainer, "_ep_layers"):
+        return
+    layers = trainer._ep_layers()
+    if not layers:
+        return
+    removed = sum(layer.remove_dp_average_grad_hooks() for layer in layers)
+    ep_cfg.sweep_reduces_replicated_grads = True
+    if removed and is_global_main_process():
+        logger.info(f"  ✓ Deferred {removed} EP replicated-param grad hook(s) to bucketed post-backward sync")
 
 
 def register_grad_sync_step_hook(
@@ -137,6 +177,7 @@ class GradientSyncMixin:
             lambda: self._ep_config is not None and self._ep_config.runs_post_backward_sweep,
             sweep_deferred_experts,
         )
+        _enable_bucketed_ep_replicated_grad_sync(self)
         # The QLoRA sweep's per-step marker makes the clip's second call a no-op.
         register_grad_sync_step_hook(
             self,
@@ -176,12 +217,21 @@ class GradientSyncMixin:
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
-            # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
-            for grad in (param.grad for param in expert_params if param.grad is not None):
-                grad.div_(expert_divisor)
+            # One EP group: the combine already summed every rank's tokens, so the experts take only the divide,
+            # with no collective. When the trainer detached per-param router hooks, the replicated EP params reduce
+            # here in pipelined async buckets using SUM/stage_world_size to match ``build_dp_average_grad_hook``.
+            expert_grads = [param.grad for param in expert_params if param.grad is not None]
+            if expert_grads:
+                _divide_grads_in_place(expert_grads, expert_divisor)
+            if getattr(ep_cfg, "sweep_reduces_replicated_grads", False) and world_params:
+                replicated_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
+                reduce_grads_bucketed(
+                    replicated_grads,
+                    op=dist.ReduceOp.SUM,
+                    divisor=ep_cfg.stage_world_size,
+                    group=ep_cfg.dp_scope_group,
+                    fp32=fp32,
+                )
             return
 
         if replica_group is not None:
@@ -223,9 +273,9 @@ class GradientSyncMixin:
                 continue
             if id(param) in expert_ids:
                 expert_params.append(param)
-            elif id(param) in ep_ids or not isinstance(param.data, DTensor):
+            elif id(param) in ep_ids or (ep_cfg.sweep_reduces_across_replicas and not isinstance(param.data, DTensor)):
                 world_params.append(param)
-            elif ep_cfg.is_deferred_dp:
+            elif ep_cfg.sweep_reduces_across_replicas and ep_cfg.is_deferred_dp:
                 # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
                 mesh = param.data.device_mesh
                 if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:

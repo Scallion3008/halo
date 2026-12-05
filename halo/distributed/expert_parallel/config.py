@@ -8,6 +8,7 @@ from typing import Literal
 import torch.distributed as dist
 
 from halo.distributed.group_layout import CrossNodeLayout, NodeLocalLayout, ep_layout, etp_rank_lists, job_group_lists
+from halo.env import env_flag
 from halo.hardware import supports_grouped_mm
 from halo.models.moe.expert_lora_spec import ExpertLoraSpec
 from halo.runtime.collectives import build_groups
@@ -17,6 +18,12 @@ logger = logging.getLogger(__name__)
 
 # The DeepEP buffer backend: "elastic" (V2 ElasticBuffer, what "auto" resolves to) or "legacy" (V1, intranode).
 EPBufferBackend = Literal["auto", "elastic", "legacy"]
+
+
+def bucket_replicated_grads_enabled() -> bool:
+    """Whether the trainer defers single-group EP router and replicated-param averages from per-parameter in-backward
+    hooks into the bucketed post-backward sweep (default on; ``0`` restores per-parameter hooks)."""
+    return env_flag("HALO_EP_BUCKET_REPLICATED_GRADS", default=True)
 
 
 def _build_member_group(rank_lists: list[list[int]], rank: int, what: str) -> dist.ProcessGroup:
@@ -104,9 +111,12 @@ class EPConfig:
         ) and not self.experts_fsdp_managed
         # One EP group per rank block keeps the router's in-backward average, which a reentrant recompute may
         # fire once per nested backward harmlessly; the expert divide may not, so the sweep runs it once per step.
+        # A trainer with ``HALO_EP_BUCKET_REPLICATED_GRADS`` enabled may opt the replicated EP params into the same
+        # bucketed post-backward sweep (``sweep_reduces_replicated_grads``) and detach the per-parameter hooks.
         self.runs_post_backward_sweep = self.sweep_reduces_across_replicas or (
             not self.experts_fsdp_managed and self.has_grad_sync_peers
         )
+        self.sweep_reduces_replicated_grads = False
 
         scope_str = "node-local" if node_local else "cross-node"
         if is_global_main_process():

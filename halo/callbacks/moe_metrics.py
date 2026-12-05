@@ -33,14 +33,21 @@ logger = logging.getLogger(__name__)
 
 # The schema of MOE_EXPERT_TOKEN_COUNTS_FILE, raised on any change a reader has to branch on.
 RUN_COUNTS_FORMAT = 1
+_METRIC_KEYS = (
+    "moe/load_max",
+    "moe/load_min",
+    "moe/load_cv",
+    "moe/dead_frac",
+    "moe/load_max_first",
+    "moe/load_max_last",
+)
 
 
-def compute_moe_load_metrics(
+def _compute_moe_load_metrics_tensor(
     counts: torch.Tensor,
     exclude_last_slot: bool = False,
-) -> dict[str, float]:
-    """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
-    drops a router's trailing discard slot (Zaya)."""
+) -> tuple[torch.Tensor, float]:
+    """Device-resident 6-scalar summary tensor plus ``num_layers``; performs no host sync."""
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
@@ -57,8 +64,7 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    stats = torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,17 +73,25 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
+    return stats, float(counts.shape[0])
 
-    return {
-        "moe/load_max": load_max,
-        "moe/load_min": load_min,
-        "moe/load_cv": load_cv,
-        "moe/dead_frac": dead_frac,
-        "moe/load_max_first": load_max_first,
-        "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
-    }
+
+def _materialize_moe_load_metrics(stats: torch.Tensor, num_layers: float) -> dict[str, float]:
+    """One device-to-host sync for all six scalars."""
+    metrics = dict(zip(_METRIC_KEYS, stats.tolist(), strict=True))
+    metrics["moe/num_layers"] = num_layers
+    return metrics
+
+
+def compute_moe_load_metrics(
+    counts: torch.Tensor,
+    exclude_last_slot: bool = False,
+) -> dict[str, float]:
+    """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
+    drops a router's trailing discard slot (Zaya)."""
+    stats, num_layers = _compute_moe_load_metrics_tensor(counts, exclude_last_slot=exclude_last_slot)
+    return _materialize_moe_load_metrics(stats, num_layers)
 
 
 def _extract_router_logits(output) -> tuple[torch.Tensor, ...] | None:
@@ -173,8 +187,10 @@ class MoELoadMetricsBase(TrainerCallback):
         self.reduce_group: dist.ProcessGroup | None = None
         self._first_log = True
         self._pending: dict[str, float] = {}
+        self._pending_tensor: tuple[torch.Tensor, float] | None = None
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
+        self._run_counts_matrix: torch.Tensor | None = None
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
@@ -188,15 +204,37 @@ class MoELoadMetricsBase(TrainerCallback):
         self._layer_passes = passes if any(count > 1 for count in passes) else None
 
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if logs is not None and self._pending:
-            logs.update(self._pending)
-            self._pending = {}
+        if logs is not None:
+            pending = self._materialize_pending()
+            if pending:
+                logs.update(pending)
+                self._pending = {}
 
-    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
+    def _queue_load_metrics(self, counts: torch.Tensor) -> None:
+        """Compute the 6-scalar summary on device and defer the host sync until ``on_log`` reads it."""
+        self._pending_tensor = _compute_moe_load_metrics_tensor(counts, exclude_last_slot=self.exclude_last_slot)
+        self._pending = {}
+
+    def _materialize_pending(self) -> dict[str, float]:
+        if self._pending_tensor is not None:
+            self._pending = _materialize_moe_load_metrics(*self._pending_tensor)
+            self._pending_tensor = None
+        return self._pending
+
+    def _count_step(self, global_step: int, per_layer: torch.Tensor | Sequence[torch.Tensor | None]) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
         totals stay exact."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
+        if isinstance(per_layer, torch.Tensor):
+            self._count_step_matrix(per_layer)
+            return
+        if per_layer and all(c is not None for c in per_layer):
+            first = per_layer[0]
+            if all(c.shape == first.shape and c.device == first.device for c in per_layer):
+                self._count_step_matrix(torch.stack(list(per_layer), dim=0))
+                return
+        self._run_counts_matrix = None
         if len(self._run_counts) < len(per_layer):
             self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
         for position, counts in enumerate(per_layer):
@@ -204,6 +242,23 @@ class MoELoadMetricsBase(TrainerCallback):
                 continue
             # Integer-valued: a tree-packed row's token weights are example counts.
             counts = counts.detach().round().to(torch.int64)
+            total = self._run_counts[position]
+            self._run_counts[position] = counts if total is None else total.add_(counts)
+
+    def _count_step_matrix(self, stacked: torch.Tensor) -> None:
+        step_counts = stacked.detach().round().to(torch.int64)
+        matrix = self._run_counts_matrix
+        if matrix is not None and matrix.shape == step_counts.shape and matrix.device == step_counts.device:
+            matrix.add_(step_counts)
+            return
+        if not self._run_counts:
+            self._run_counts_matrix = step_counts
+            self._run_counts = list(step_counts.unbind(0))
+            return
+        self._run_counts_matrix = None
+        if len(self._run_counts) < step_counts.shape[0]:
+            self._run_counts.extend([None] * (step_counts.shape[0] - len(self._run_counts)))
+        for position, counts in enumerate(step_counts.unbind(0)):
             total = self._run_counts[position]
             self._run_counts[position] = counts if total is None else total.add_(counts)
 
@@ -259,6 +314,7 @@ class MoELoadMetricsBase(TrainerCallback):
         count from the first step after the resume."""
         self._resumed = record
         self._run_counts = []
+        self._run_counts_matrix = None
         self._first_counted_step = None
 
 
@@ -377,10 +433,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
 
-        self._pending = compute_moe_load_metrics(stacked, exclude_last_slot=self.exclude_last_slot)
+        self._queue_load_metrics(stacked)
 
         if self._first_log and is_global_main_process():
-            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._pending}")
+            logger.info(f"MoEMetricsCallback first metrics: L={num_layers}, {self._materialize_pending()}")
         self._first_log = False
         self._reset_counters()
 
@@ -440,6 +496,12 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     def _reset_counters(self) -> None:
         """Done each optimizer step, logged or not, so each metric covers one."""
-        for counter in self._counters:
-            if counter is not None:
+        active = [counter for counter in self._counters if counter is not None]
+        if not active:
+            return
+        device = active[0].device
+        if all(counter.device == device for counter in active):
+            torch._foreach_zero_(active)
+        else:
+            for counter in active:
                 counter.zero_()
