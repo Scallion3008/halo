@@ -5,7 +5,7 @@ import logging
 import torch
 import torch.distributed as dist
 
-from halo.callbacks.moe_metrics import MoELoadMetricsBase, compute_moe_load_metrics
+from halo.callbacks.moe_metrics import MoELoadMetricsBase
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.models.introspection.config_access import (
     config_model_types,
@@ -397,11 +397,37 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 f"BalancingBiasCallback requires one expert-slot width across routers, got "
                 f"{sorted(widths)}. The per-slot bias update and its all-reduce assume a single width."
             )
-        counters = torch.stack([_expert_load_counter(r).to(device) for r in routers], dim=0)
+        counter_list = [_expert_load_counter(r) for r in routers]
+        counters = torch.stack([c if c.device == device else c.to(device) for c in counter_list], dim=0)
         # This rank's own counts, before the reduce: the run totals reduce once, when read.
-        self._count_step(state.global_step, counters.unbind(0))
+        self._count_step(state.global_step, counters)
         if get_global_world_size() > 1:
             dist.all_reduce(counters, op=dist.ReduceOp.SUM, group=self.reduce_group)
+
+        real_counts = counters[:, :-1] if self.exclude_last_slot else counters
+        mean_real = real_counts.mean(dim=-1, keepdim=True)
+        update = self.update_rate * torch.sign(mean_real - real_counts)
+        updates = list(update.unbind(0))
+        biases = [r.balancing_biases[:-1] if self.exclude_last_slot else r.balancing_biases for r in routers]
+        if all(b.device == device and b.dtype == update.dtype for b in biases):
+            torch._foreach_add_(biases, updates)
+            if self.exclude_last_slot:
+                discard = [r.balancing_biases[-1:] for r in routers]
+                torch._foreach_zero_(discard)
+                torch._foreach_add_(discard, _DISCARD_SLOT_BIAS)
+        else:
+            # strict: a router list that changed under the callback would leave the tail on a frozen bias.
+            for router, upd in zip(routers, updates, strict=True):
+                if self.exclude_last_slot:
+                    router.balancing_biases[:-1].add_(upd)
+                    router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
+                else:
+                    router.balancing_biases.add_(upd)
+        if all(c.device == device for c in counter_list):
+            torch._foreach_zero_(counter_list)
+        else:
+            for counter in counter_list:
+                counter.zero_()
 
         # sign(0-0)=0 makes the update a no-op, so an all-zero counter is reported.
         if self._first_log and counters.sum() == 0 and is_global_main_process():
@@ -411,21 +437,9 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                 "The forward path is not reaching the balancing-enabled routers' load recording."
             )
 
-        # The summary ends in a host sync only on_log consumes, so it runs on logged steps only (a rank-uniform gate).
+        # Device-resident summary; host sync waits for on_log (except step-1 info log on rank 0).
         if self._first_log or state.global_step % self.log_every_n_steps == 0:
-            self._pending = compute_moe_load_metrics(counters, exclude_last_slot=self.exclude_last_slot)
-
-        real_counts = counters[:, :-1] if self.exclude_last_slot else counters
-        mean_real = real_counts.mean(dim=-1, keepdim=True)
-        update = self.update_rate * torch.sign(mean_real - real_counts)
-        # strict: a router list that changed under the callback would leave the tail on a frozen bias.
-        for router, upd in zip(routers, update, strict=True):
-            if self.exclude_last_slot:
-                router.balancing_biases[:-1].add_(upd)
-                router.balancing_biases[-1] = _DISCARD_SLOT_BIAS
-            else:
-                router.balancing_biases.add_(upd)
-            router.expert_load_counter.zero_()
+            self._queue_load_metrics(counters)
 
         if self._first_log:
             if is_global_main_process():
@@ -433,6 +447,6 @@ class BalancingBiasCallback(MoELoadMetricsBase):
                     f"BalancingBiasCallback: first update applied to {len(routers)} routers "
                     f"(reduce-group per-slot totals, router 0 — under TP/ETP partners recount shared "
                     f"tokens, a uniform scale the sign update is invariant to): {counters[0].tolist()} | "
-                    f"metrics: {self._pending}"
+                    f"metrics: {self._materialize_pending()}"
                 )
             self._first_log = False
