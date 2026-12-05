@@ -305,7 +305,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         model_types=("inkling_text", "inkling_mm_model"),
         modeling_module="transformers.models.inkling.modeling_inkling",
         rms_norm=("InklingRMSNorm",),
-        causal_lm=("InklingForCausalLM",),
         composite_causal_lm=("InklingForConditionalGeneration",),
     ),
     # Inkling 2. The norm multiplies its weight in fp32 before the cast back, Gemma's mode; `Inkling2UnweightedRMSNorm`
@@ -317,7 +316,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2RMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
-        causal_lm=("Inkling2ForCausalLM",),
         composite_causal_lm=("Inkling2ForConditionalGeneration",),
     ),
     # Inkling-2-Mini: transformers' copies of Inkling 2's classes, the same norm.
@@ -327,7 +325,6 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         rms_norm=("Inkling2LoopRMSNorm",),
         rms_norm_casting_mode="gemma",
         rms_norm_kernel="native",
-        causal_lm=("Inkling2LoopForCausalLM",),
         composite_causal_lm=("Inkling2LoopForConditionalGeneration",),
     ),
     # LFM-2, dense and MoE. The only families on the roster whose rotary is Liger's (full head_dim,
