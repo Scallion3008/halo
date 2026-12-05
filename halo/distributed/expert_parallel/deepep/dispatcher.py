@@ -48,10 +48,17 @@ def _release_uninitialized_memory_fill() -> None:
             )
 
 
+def _prepare_wire_tensor(x: torch.Tensor, backend: DeepEPBackend) -> torch.Tensor:
+    """Keep a 2D row-strided tensor uncopied when the backend pads it directly into a contiguous wire buffer."""
+    if backend.accepts_strided_input and x.ndim == 2 and x.stride(-1) == 1:
+        return x
+    return x.contiguous()
+
+
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        _prepare_wire_tensor(grad_recv_x, ctx.dispatcher.backend), grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -60,7 +67,9 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    grad_x = ctx.dispatcher.backend.combine_backward(
+        _prepare_wire_tensor(grad_combined_x, ctx.dispatcher.backend), ctx.handle
+    )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -71,7 +80,7 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = x.contiguous()
+        x = _prepare_wire_tensor(x, dispatcher.backend)
         topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
@@ -94,7 +103,7 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
+        x = _prepare_wire_tensor(x, dispatcher.backend)
         topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
