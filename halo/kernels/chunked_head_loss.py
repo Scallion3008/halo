@@ -18,7 +18,9 @@ _CHUNK_BYTES = 1024 * 1024 * 1024
 _MIN_CHUNK_ROWS = 512
 _MAX_CHUNK_ROWS = 4096
 _CHUNK_ALIGN = 128
-_MAX_BLOCK_V = 4096
+_MAX_BLOCK_V = 8192
+_SCALE_BLOCK_SIZE = 8192
+_SCALE_MAX_BLOCKS = 2048
 _TENSOR_CORE_DTYPES = (torch.float16, torch.bfloat16)
 
 
@@ -36,6 +38,51 @@ def _triton_block_and_warps(n_cols: int) -> tuple[int, int]:
     if block_v >= 512:
         return block_v, 4
     return block_v, 2
+
+
+@triton.jit(do_not_specialize=["n_elements", "num_blocks", "grid_size"])
+def _scale_inplace_if_needed_kernel(
+    x_ptr,
+    scale_ptr,
+    n_elements,
+    num_blocks,
+    grid_size,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Zero-sync in-place scalar multiply: exits immediately when ``scale == 1.0`` (standard ``loss.backward()``)."""
+    scale = tl.load(scale_ptr).to(tl.float32)
+    if scale == 1.0:
+        return
+    pid = tl.program_id(0).to(tl.int64)
+    stride = grid_size.to(tl.int64)
+    total_blocks = num_blocks.to(tl.int64)
+    total_elems = n_elements.to(tl.int64)
+    for block_idx in range(pid, total_blocks, stride):
+        offs = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offs < total_elems
+        x = tl.load(x_ptr + offs, mask=mask)
+        tl.store(x_ptr + offs, (x.to(tl.float32) * scale).to(x_ptr.dtype.element_ty), mask=mask)
+
+
+def _scale_inplace_if_needed(tensor: torch.Tensor, scale: torch.Tensor) -> None:
+    """Scale ``tensor`` in place by 0-d fp32 ``scale`` without host sync; skips HBM traffic when ``scale == 1.0``."""
+    n_elements = tensor.numel()
+    if n_elements == 0:
+        return
+    if not tensor.is_cuda or not tensor.is_contiguous():
+        tensor.mul_(scale.to(tensor.dtype))
+        return
+    num_blocks = triton.cdiv(n_elements, _SCALE_BLOCK_SIZE)
+    grid_size = min(num_blocks, _SCALE_MAX_BLOCKS)
+    _scale_inplace_if_needed_kernel[(grid_size,)](
+        tensor,
+        scale,
+        n_elements,
+        num_blocks,
+        grid_size,
+        BLOCK_SIZE=_SCALE_BLOCK_SIZE,
+        num_warps=8,
+    )
 
 
 # ``n_rows`` and ``n_cols`` vary across chunks and vocabularies; unaligned target slices (``labels[:, 1:]``) share
@@ -62,8 +109,10 @@ def _softcap_ce_fwd_bwd_kernel(
     HAS_SOFTCAP: tl.constexpr,
     WRITE_GRAD: tl.constexpr,
     RETURN_PREDICTED: tl.constexpr,
+    EVEN_V: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
+    LOG2E: tl.constexpr = 1.4426950408889634
     # int64, as n_rows * n_cols can exceed 2**31 on large vocabularies.
     row = tl.program_id(0).to(tl.int64)
     target = tl.load(targets_ptr + row).to(tl.int64)
@@ -77,30 +126,43 @@ def _softcap_ce_fwd_bwd_kernel(
             zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
             for col_start in range(0, n_cols, BLOCK_V):
                 cols = col_start + tl.arange(0, BLOCK_V)
-                tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < n_cols)
+                if EVEN_V:
+                    tl.store(logits_ptr + row_offset + cols, zeros)
+                else:
+                    tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < n_cols)
     else:
         m_i = tl.full([], float("-inf"), tl.float32)
         d_i = tl.full([], 0.0, tl.float32)
         best_col = tl.full([], 0, tl.int32)
         for col_start in range(0, n_cols, BLOCK_V):
             cols = (col_start + tl.arange(0, BLOCK_V)).to(tl.int32)
-            col_mask = cols < n_cols
-            x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-            if HAS_BIAS:
-                x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+            if EVEN_V:
+                x = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                if HAS_BIAS:
+                    x = x + tl.load(bias_ptr + cols).to(tl.float32)
+            else:
+                col_mask = cols < n_cols
+                x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
+                if HAS_BIAS:
+                    x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             if HAS_LOGIT_SCALE:
                 x = x * logit_scale
             if HAS_SOFTCAP:
                 x = tanh(x * inv_softcap) * softcap
-            z = tl.where(col_mask, x, float("-inf"))
+            z = x if EVEN_V else tl.where(col_mask, x, float("-inf"))
             block_max = tl.max(z, axis=0)
-            if RETURN_PREDICTED:
-                is_max = (z == block_max) & col_mask
-                tile_best = tl.min(tl.where(is_max, cols, n_cols), axis=0).to(tl.int32)
-                best_col = tl.where(block_max > m_i, tile_best, best_col)
+            if RETURN_PREDICTED:  # noqa: SIM102  constexpr guard must stay separate from runtime block_max > m_i
+                if block_max > m_i:
+                    is_max = (z == block_max) if EVEN_V else ((z == block_max) & col_mask)
+                    best_col = tl.min(tl.where(is_max, cols, n_cols), axis=0).to(tl.int32)
             m_new = tl.maximum(m_i, block_max)
-            decay = tl.where(m_i == m_new, 1.0, tl.exp(m_i - m_new))
-            d_i = d_i * decay + tl.sum(tl.where(col_mask, tl.exp(z - m_new), 0.0), axis=0)
+            m_new_log2 = m_new * LOG2E
+            decay = tl.where(m_i == m_new, 1.0, tl.exp2(m_i * LOG2E - m_new_log2))
+            exp_z = tl.exp2(z * LOG2E - m_new_log2)
+            if EVEN_V:
+                d_i = d_i * decay + tl.sum(exp_z, axis=0)
+            else:
+                d_i = d_i * decay + tl.sum(tl.where(col_mask, exp_z, 0.0), axis=0)
             m_i = m_new
 
         lse = m_i + tl.log(d_i)
@@ -119,23 +181,58 @@ def _softcap_ce_fwd_bwd_kernel(
             grad_scale = tl.load(inv_denom_ptr).to(tl.float32)
             if HAS_LOGIT_SCALE:
                 grad_scale = grad_scale * logit_scale
-            target_i32 = target.to(tl.int32)
-            for col_start in range(0, n_cols, BLOCK_V):
-                cols = (col_start + tl.arange(0, BLOCK_V)).to(tl.int32)
-                col_mask = cols < n_cols
-                x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
-                if HAS_BIAS:
-                    x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
-                if HAS_LOGIT_SCALE:
-                    x = x * logit_scale
-                if HAS_SOFTCAP:
-                    t = tanh(x * inv_softcap)
-                    probs = tl.exp(t * softcap - lse)
-                    grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * grad_scale * (1.0 - t * t)
-                else:
-                    probs = tl.exp(x - lse)
-                    grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * grad_scale
-                tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
+            if grad_scale == 0.0:
+                zeros = tl.zeros((BLOCK_V,), dtype=logits_ptr.dtype.element_ty)
+                for col_start in range(0, n_cols, BLOCK_V):
+                    cols = col_start + tl.arange(0, BLOCK_V)
+                    if EVEN_V:
+                        tl.store(logits_ptr + row_offset + cols, zeros)
+                    else:
+                        tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < n_cols)
+            else:
+                target_i32 = target.to(tl.int32)
+                lse_log2 = lse * LOG2E
+                # Fold log2(inv_denom) into lse_log2 when softcap and logit_scale are absent (inv_denom > 0 here),
+                # removing one fp32 multiply per vocabulary entry on every non-target tile.
+                fold_scale: tl.constexpr = (not HAS_SOFTCAP) and (not HAS_LOGIT_SCALE)
+                shifted_lse_log2 = lse_log2 - tl.log2(grad_scale) if fold_scale else lse_log2
+                for col_start in range(0, n_cols, BLOCK_V):
+                    cols = (col_start + tl.arange(0, BLOCK_V)).to(tl.int32)
+                    if EVEN_V:
+                        x = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                        if HAS_BIAS:
+                            x = x + tl.load(bias_ptr + cols).to(tl.float32)
+                    else:
+                        col_mask = cols < n_cols
+                        x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
+                        if HAS_BIAS:
+                            x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
+                    if HAS_LOGIT_SCALE:
+                        x = x * logit_scale
+                    has_target_in_tile = (target_i32 >= col_start) & (target_i32 < col_start + BLOCK_V)
+                    if HAS_SOFTCAP:
+                        t = tanh(x * inv_softcap)
+                        probs = tl.exp2(t * (softcap * LOG2E) - lse_log2)
+                        if has_target_in_tile:
+                            grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * grad_scale * (1.0 - t * t)
+                        else:
+                            grad = probs * grad_scale * (1.0 - t * t)
+                    elif fold_scale:
+                        if has_target_in_tile:
+                            probs = tl.exp2(x * LOG2E - lse_log2)
+                            grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * grad_scale
+                        else:
+                            grad = tl.exp2(x * LOG2E - shifted_lse_log2)
+                    else:
+                        probs = tl.exp2(x * LOG2E - lse_log2)
+                        if has_target_in_tile:
+                            grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * grad_scale
+                        else:
+                            grad = probs * grad_scale
+                    if EVEN_V:
+                        tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty))
+                    else:
+                        tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
 
 
 def _compute_inv_denom(
@@ -222,6 +319,7 @@ def _chunked_head_ce_cuda_forward(
         logits_buf = torch.empty((min(n_rows, rows_per_chunk), vocab_size), device=device, dtype=compute_dtype)
 
         block_v, num_warps = _triton_block_and_warps(vocab_size)
+        even_v = vocab_size % block_v == 0
         has_bias = b_compute is not None
         has_logit_scale = logit_scale is not None
         has_softcap = softcap is not None
@@ -265,8 +363,10 @@ def _chunked_head_ce_cuda_forward(
                 HAS_SOFTCAP=has_softcap,
                 WRITE_GRAD=write_grad,
                 RETURN_PREDICTED=return_predicted_tokens,
+                EVEN_V=even_v,
                 BLOCK_V=block_v,
                 num_warps=num_warps,
+                num_stages=2,
             )
 
             if grad_hidden is not None:
@@ -356,11 +456,11 @@ class _ChunkedHeadCEFunction(torch.autograd.Function):
         if deferred_inv_denom is not None:
             scale = scale * deferred_inv_denom
         if grad_hidden is not None:
-            grad_hidden.mul_(scale.to(grad_hidden.dtype))
+            _scale_inplace_if_needed(grad_hidden, scale)
         if grad_weight is not None:
-            grad_weight.mul_(scale.to(grad_weight.dtype))
+            _scale_inplace_if_needed(grad_weight, scale)
         if grad_bias is not None:
-            grad_bias.mul_(scale.to(grad_bias.dtype))
+            _scale_inplace_if_needed(grad_bias, scale)
         return (
             grad_hidden,
             grad_weight,
@@ -521,3 +621,53 @@ def chunked_head_cross_entropy(
             chunk_rows,
         )
     return loss, predicted.reshape(targets.shape) if return_predicted_tokens else None
+
+
+def warm_chunked_head_ce_kernels(
+    vocab_size: int,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    has_bias: bool = False,
+    has_logit_scale: bool = False,
+    has_softcap: bool = False,
+    return_predicted_tokens: bool = True,
+) -> None:
+    """Compile the chunked-head Triton CE and backward-scale binaries once on a 1-row dummy buffer so no training
+    step pays mid-run JIT compilation stalls."""
+    if device.type != "cuda" or vocab_size <= 0:
+        return
+    block_v, num_warps = _triton_block_and_warps(vocab_size)
+    even_v = vocab_size % block_v == 0
+    logits = torch.zeros((1, vocab_size), device=device, dtype=dtype)
+    bias = torch.zeros((vocab_size,), device=device, dtype=dtype) if has_bias else None
+    targets = torch.zeros((1,), device=device, dtype=torch.long)
+    losses = torch.empty((1,), device=device, dtype=torch.float32)
+    predicted = torch.empty((1,), device=device, dtype=torch.long) if return_predicted_tokens else None
+    inv_denom = torch.ones((), device=device, dtype=torch.float32)
+
+    for write_grad in (True, False):
+        _softcap_ce_fwd_bwd_kernel[(1,)](
+            logits,
+            bias,
+            targets,
+            losses,
+            predicted,
+            inv_denom,
+            1,
+            vocab_size,
+            LABEL_IGNORE_INDEX,
+            1.0,
+            1.0,
+            1.0,
+            HAS_BIAS=has_bias,
+            HAS_LOGIT_SCALE=has_logit_scale,
+            HAS_SOFTCAP=has_softcap,
+            WRITE_GRAD=write_grad,
+            RETURN_PREDICTED=return_predicted_tokens,
+            EVEN_V=even_v,
+            BLOCK_V=block_v,
+            num_warps=num_warps,
+            num_stages=2,
+        )
+    _scale_inplace_if_needed(logits[:, :1].contiguous(), inv_denom)
