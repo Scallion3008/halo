@@ -54,6 +54,15 @@ class EPGradSyncMixin:
         construction hooks never saw; returns how many."""
         return self._hook_dp_averaged_params()
 
+    def remove_dp_average_grad_hooks(self) -> int:
+        """Detach the in-backward router/replicated grad hooks when the trainer's bucketed post-backward sweep owns
+        them instead; returns how many hooks were removed."""
+        removed = len(self._grad_sync_hooks)
+        for handle in self._grad_sync_hooks:
+            handle.remove()
+        self._grad_sync_hooks.clear()
+        return removed
+
     def synced_trainable_param_ids(self) -> set:
         """Ids of the trainable params this layer keeps DP/EP-consistent: all under the FSDP-sharded or deferred sweep,
         else the experts and adapters (the sweep's divide), router and replicated submodules (the router hook)."""
@@ -69,8 +78,11 @@ class EPGradSyncMixin:
 
     def _hook_dp_averaged_params(self) -> int:
         # FSDP reduce-scatters fully replicated experts (ep_group_size==1, not pure ETP), and the deferred
-        # sweep owns every cross-replica topology and PP rank block: a hook would double-sync or race it.
-        if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers):
+        # sweep owns every cross-replica topology, PP rank block, and trainer-bucketed single-group EP run: a hook
+        # would double-sync or race it.
+        if not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers) or getattr(
+            self.ep_config, "sweep_reduces_replicated_grads", False
+        ):
             return 0
         dp_hook = build_dp_average_grad_hook(self.ep_config)
         trainable = [param for _, param in self._dp_averaged_named_params() if param.requires_grad]
