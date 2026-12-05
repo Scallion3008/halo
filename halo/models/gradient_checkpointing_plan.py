@@ -3,6 +3,7 @@ step. Policies replay the same forward, so losses and gradients match full check
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -18,6 +19,12 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Tighter margins for automatic layer-type-aware selective checkpointing (enabled by default under
+# gradient_checkpointing=True), where batch-max layouts and dropless EP routing skew must never OOM.
+SELECTIVE_DENSE_BUDGET_FRACTION = 0.82
+SELECTIVE_EP_BUDGET_FRACTION = 0.72
+# Probed-to-max token ratio above which fixed-length and packed runs need no length-scaling inflation.
+PROBED_TOKEN_FULL_RATIO = 0.95
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -36,6 +43,21 @@ class StepMemory:
     layer_input_bytes: int
     reserved_peak: int
     non_torch_bytes: int
+
+
+@dataclass(frozen=True)
+class LayerKindStats:
+    """Per-layer-kind recompute measurement from one fully checkpointed step: ``recompute_bytes`` is the live delta
+    left by one layer's recompute, ``input_bytes`` its checkpoint input size, and ``recompute_time_ms`` its mean
+    recompute duration in milliseconds."""
+
+    recompute_bytes: int
+    input_bytes: int
+    recompute_time_ms: float
+
+    @property
+    def extra_bytes(self) -> int:
+        return max(self.recompute_bytes - self.input_bytes, 0)
 
 
 @dataclass(frozen=True)
@@ -204,6 +226,160 @@ def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> i
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
-    for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0
+    mask = [every_n_layers != CHECKPOINTING_OFF and index % every_n_layers == 0 for index in range(len(layers))]
+    return apply_checkpointing_mask(model, mask)
+
+
+def layer_kind(layer: torch.nn.Module) -> str:
+    """Architectural block kind of a text decoder layer: reads ``block_type``, ``layer_type`` or ``attention_type``
+    when present (e.g. ``linear_attention``/``full_attention``/``moe`` on Nemotron-H), falling back to the layer and
+    MLP class names so dense-first/MoE-rest backbones stay distinct."""
+    for attr in ("block_type", "layer_type", "attention_type"):
+        kind = getattr(layer, attr, None)
+        if isinstance(kind, str) and kind:
+            return kind
+    mlp = getattr(layer, "mlp", None)
+    if mlp is not None:
+        return f"{type(layer).__name__}:{type(mlp).__name__}"
+    return type(layer).__name__
+
+
+def selective_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
+    """Budget for automatic selective checkpointing, using tighter headroom than explicit ``plan: auto``."""
+    fraction = SELECTIVE_EP_BUDGET_FRACTION if ep_group_size > 1 else SELECTIVE_DENSE_BUDGET_FRACTION
+    device_share = max(int(total_device_bytes * fraction) - step.non_torch_bytes, 0)
+    return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
+
+
+def scale_reading_for_max_tokens(
+    step: StepMemory,
+    layer_kinds: list[str],
+    kind_stats: dict[str, LayerKindStats],
+    *,
+    probed_tokens: int,
+    max_possible_tokens: int | None,
+) -> tuple[StepMemory, dict[str, LayerKindStats]]:
+    """Scale activation readings up when the probed micro-batch was shorter than the config's ``max_possible_tokens``.
+    Fixed-length and packed runs at or above :data:`PROBED_TOKEN_FULL_RATIO` pass through untouched."""
+    if not max_possible_tokens or probed_tokens <= 0:
+        return step, kind_stats
+    if probed_tokens >= PROBED_TOKEN_FULL_RATIO * max_possible_tokens:
+        return step, kind_stats
+    scale = max_possible_tokens / probed_tokens
+    scaled_kinds = {
+        kind: LayerKindStats(
+            recompute_bytes=math.ceil(stats.input_bytes * scale) + math.ceil(stats.extra_bytes * scale),
+            input_bytes=math.ceil(stats.input_bytes * scale),
+            recompute_time_ms=stats.recompute_time_ms * scale,
+        )
+        for kind, stats in kind_stats.items()
+    }
+    total_inputs = sum(kind_stats[k].input_bytes for k in layer_kinds if k in kind_stats)
+    baseline_growth = math.ceil((scale - 1.0) * (total_inputs + step.layer_recompute_bytes))
+    head = step.head_phase_peak + baseline_growth
+    backward = step.backward_peak + baseline_growth
+    peak = max(step.peak, head, backward)
+    reserved = math.ceil(peak * step.reserved_peak / max(step.peak, 1))
+    scaled_step = StepMemory(
+        peak=peak,
+        head_phase_peak=head,
+        backward_peak=backward,
+        layer_recompute_bytes=max((s.recompute_bytes for s in scaled_kinds.values()), default=step.layer_recompute_bytes),
+        layer_input_bytes=min((s.input_bytes for s in scaled_kinds.values()), default=step.layer_input_bytes),
+        reserved_peak=max(reserved, peak),
+        non_torch_bytes=step.non_torch_bytes,
+    )
+    return scaled_step, scaled_kinds
+
+
+def predict_peak_for_mask(
+    step: StepMemory,
+    layer_kinds: list[str],
+    kind_stats: dict[str, LayerKindStats],
+    checkpointed_mask: list[bool],
+) -> int:
+    """Predicted peak allocated bytes when layers with ``checkpointed_mask[i]`` stay checkpointed."""
+    if len(checkpointed_mask) != len(layer_kinds):
+        raise ValueError(
+            f"checkpointed_mask has {len(checkpointed_mask)} entries for {len(layer_kinds)} layers."
+        )
+    extra = sum(
+        kind_stats[kind].extra_bytes
+        for kind, is_ckpt in zip(layer_kinds, checkpointed_mask, strict=True)
+        if not is_ckpt and kind in kind_stats
+    )
+    head_phase = step.head_phase_peak + extra
+    all_uncheckpointed = bool(checkpointed_mask) and not any(checkpointed_mask)
+    measured_recomputes = [kind_stats[k].recompute_bytes for k in set(layer_kinds) if k in kind_stats]
+    freed_recompute = min(measured_recomputes) if (all_uncheckpointed and measured_recomputes) else 0
+    backward = step.backward_peak + extra - freed_recompute
+    return max(head_phase, backward, step.peak)
+
+
+def _evenly_spaced_indices(indices: list[int], count: int) -> list[int]:
+    """Pick ``count`` evenly spaced entries from ``indices``, anchored at the tail so freed-first layers are chosen."""
+    total = len(indices)
+    if count <= 0:
+        return []
+    if count >= total:
+        return list(indices)
+    return sorted(indices[total - 1 - (j * total) // count] for j in range(count))
+
+
+def resolve_selective_mask(
+    step: StepMemory,
+    layer_kinds: list[str],
+    kind_stats: dict[str, LayerKindStats],
+    budget_bytes: int,
+) -> tuple[list[bool], int]:
+    """Greedy compute-per-byte selection of layers to un-checkpoint within ``budget_bytes``.
+    Returns ``(checkpointed_mask, predicted_peak)`` where ``True`` keeps a layer checkpointed."""
+    num_layers = len(layer_kinds)
+    if num_layers == 0 or step.peak > budget_bytes:
+        return [True] * num_layers, step.peak
+    measured_kinds = sorted({k for k in layer_kinds if k in kind_stats})
+    if not measured_kinds:
+        return [True] * num_layers, step.peak
+    if len(measured_kinds) == len(set(layer_kinds)):
+        all_off = [False] * num_layers
+        pred_off = predict_peak_for_mask(step, layer_kinds, kind_stats, all_off)
+        if pred_off <= budget_bytes:
+            return all_off, pred_off
+
+    ordered_kinds = sorted(
+        measured_kinds,
+        key=lambda k: (
+            kind_stats[k].recompute_time_ms / max(kind_stats[k].extra_bytes, 1),
+            -kind_stats[k].extra_bytes,
+            k,
+        ),
+        reverse=True,
+    )
+    mask = [True] * num_layers
+    for kind in ordered_kinds:
+        indices = [i for i, lk in enumerate(layer_kinds) if lk == kind]
+        for count in range(len(indices), 0, -1):
+            trial = list(mask)
+            for idx in _evenly_spaced_indices(indices, count):
+                trial[idx] = False
+            if predict_peak_for_mask(step, layer_kinds, kind_stats, trial) <= budget_bytes:
+                mask = trial
+                break
+    return mask, predict_peak_for_mask(step, layer_kinds, kind_stats, mask)
+
+
+def apply_checkpointing_mask(model: torch.nn.Module, checkpointed_mask: list[bool]) -> int:
+    """Only the per-layer ``gradient_checkpointing`` flags move, preserving the installed scoped checkpoint function.
+    Returns the count left checkpointed."""
+    layers = plan_layers(model)
+    if not layers:
+        raise RuntimeError(
+            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
+        )
+    if len(checkpointed_mask) != len(layers):
+        raise ValueError(
+            f"Checkpointing mask has {len(checkpointed_mask)} entries for {len(layers)} text decoder layers."
+        )
+    for layer, checkpointed in zip(layers, checkpointed_mask, strict=True):
+        layer.gradient_checkpointing = bool(checkpointed)
     return sum(layer.gradient_checkpointing for layer in layers)
