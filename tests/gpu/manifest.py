@@ -600,6 +600,13 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "step3p7", "gemma4"), timeout=900
     ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
+    "kernels/test_fused_relu2.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
+    "kernels/test_deepep_pad.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
+    "kernels/test_mamba2_ssd.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
+    "kernels/test_grouped_rms_norm_gated.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600
+    ),
+    "kernels/test_chunked_head_loss.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     "kernels/test_fused_moe_adjoint.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "moe", "gemma4", "qwen3"), timeout=600
     ),

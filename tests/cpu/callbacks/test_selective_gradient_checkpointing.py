@@ -465,3 +465,7 @@ def test_apply_checkpointing_mask_validates_length_and_preserves_scoped_checkpoi
         apply_checkpointing_mask(model, [True])
     with pytest.raises(ValueError, match="entries"):
         predict_peak_for_mask(_synthetic_nemotron_stats()[0], NEMOTRON_52_KINDS, {}, [True])
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

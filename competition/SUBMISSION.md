@@ -32,7 +32,7 @@ count, model, sequence length, batch size, seed, repeats. Then one line per meas
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- [NVIDIA/TileGym](https://github.com/NVIDIA/TileGym): 3-kernel forward/backward Blackwell Mamba-2 SSD algorithm structure, adapted to Triton 3.6.0 with Nemotron-H extensions (`dt_bias`, `dt_softplus`, `dt_limit`, `seq_idx` document resets, non-chunk-multiple lengths, `initial_states`).
 
 ## Limits
 

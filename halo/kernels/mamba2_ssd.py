@@ -1790,8 +1790,8 @@ class _Mamba2SSDFunction(torch.autograd.Function):
             BLOCK_Q=block_q,
             BLOCK_P=block_p,
             BLOCK_N=block_n,
-            num_warps=8,
-            num_stages=2,
+            num_warps=4,
+            num_stages=3,
         )
 
         dA = dA_part.sum(dim=(0, 2)).to(ctx.A_dtype)
