@@ -32,6 +32,7 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
+from halo.kernels.deepep_pad import pad_hidden_dim, warm_pad_hidden_dim
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
 from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
@@ -252,6 +253,11 @@ class DeepEPBackend(ABC):
     def buffer(self):
         return self._arena.buffer if self._arena is not None else None
 
+    @property
+    def accepts_strided_input(self) -> bool:
+        """Whether the backend reads 2D row-strided inputs (``stride(-1) == 1``) without a leading copy."""
+        return False
+
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         """COLLECTIVE over the EP group. Build or grow the buffer to serve ``num_tokens`` per rank."""
@@ -292,6 +298,10 @@ class _ElasticBackend(DeepEPBackend):
         self._padded_hidden = padded_wire_hidden(dispatcher.hidden_dim)
         self._needs_pad = self._padded_hidden != dispatcher.hidden_dim
 
+    @property
+    def accepts_strided_input(self) -> bool:
+        return self._needs_pad
+
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
@@ -320,6 +330,13 @@ class _ElasticBackend(DeepEPBackend):
         self._num_topk = num_topk
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
+            if self._needs_pad and torch.cuda.is_available():
+                warm_pad_hidden_dim(
+                    d.hidden_dim,
+                    self._padded_hidden,
+                    device=torch.device("cuda", torch.cuda.current_device()),
+                    dtype=torch.bfloat16,
+                )
             self._log_built(self._arena.capacity, deterministic)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
@@ -418,11 +435,7 @@ class _ElasticBackend(DeepEPBackend):
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
         if not self._needs_pad:
             return t
-        hidden = self._d.hidden_dim
-        out = t.new_empty((*t.shape[:-1], self._padded_hidden))
-        out[..., :hidden].copy_(t)
-        out[..., hidden:].zero_()
-        return out
+        return pad_hidden_dim(t, self._padded_hidden)
 
     def _slice(self, t: torch.Tensor) -> torch.Tensor:
         """Drop the wire padding as a view: every consumer reads the padded row stride like a contiguous row."""

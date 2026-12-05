@@ -20,6 +20,11 @@ from halo.kernels.fused_glu import (
     resolve_fused_glu_mul,
     warm_glu_bwd_weighted,
 )
+from halo.kernels.fused_relu2 import (
+    relu2_bwd_weighted,
+    relu2_forward,
+    warm_relu2_bwd_weighted,
+)
 from halo.kernels.grouped_mm import (
     GROUPED_MM_SMALL_TILE_DIM,
     gather_dual_grouped_mm,
@@ -181,6 +186,100 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
         return grad_gate, grad_up, grad_down_w, grad_weights, None, None, None, None
 
 
+class _FusedRelu2DownUnpermute(torch.autograd.Function):
+    """Fused gateless ``relu2 -> down_proj -> MoEWeightedUnpermute`` using the linear-adjoint identity in backward:
+    ``<g_raw, h @ W_down> == <g_raw @ W_down.T, h>`` and ``dL/dW_down == (w * h).T @ g_raw``. Drops both
+    ``expert_out`` and ``relu2_out`` from saved activations while recomputing ``h`` in registers in one Triton pass."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        up_out: torch.Tensor,
+        down_w: torch.Tensor,
+        weights: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        offs: torch.Tensor,
+    ) -> torch.Tensor:
+        if up_out.stride(-1) != 1:
+            up_out = up_out.contiguous()
+        weights = weights.contiguous()
+        sorted_token_idx = sorted_token_idx.contiguous()
+        offs = offs.to(torch.int32)
+
+        relu2_out = relu2_forward(up_out)
+        expert_out = F.grouped_mm(relu2_out, down_w, offs=offs)
+        out = gather_reduce_rows(expert_out, inv_map, weights)
+
+        needs_up = ctx.needs_input_grad[0]
+        needs_down_w = ctx.needs_input_grad[1]
+        needs_weights = ctx.needs_input_grad[2]
+        needs_any = needs_up or needs_down_w or needs_weights
+
+        ctx.save_for_backward(
+            up_out if needs_any else None,
+            down_w if (needs_up or needs_weights) else None,
+            weights if needs_any else None,
+            sorted_token_idx,
+            offs if needs_any else None,
+        )
+        ctx.down_w_shape, ctx.down_w_dtype = down_w.shape, down_w.dtype
+        ctx.weights_dtype = weights.dtype
+        ctx.up_shape, ctx.up_dtype = up_out.shape, up_out.dtype
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        up_out, down_w, weights, sorted_token_idx, offs = ctx.saved_tensors
+        needs_up = ctx.needs_input_grad[0]
+        needs_down_w = ctx.needs_input_grad[1]
+        needs_weights = ctx.needs_input_grad[2]
+
+        n_sorted = sorted_token_idx.shape[0]
+        if n_sorted == 0:
+            grad_up = torch.empty(ctx.up_shape, device=grad_out.device, dtype=ctx.up_dtype) if needs_up else None
+            grad_down_w = (
+                torch.zeros(ctx.down_w_shape, device=grad_out.device, dtype=ctx.down_w_dtype) if needs_down_w else None
+            )
+            grad_weights = (
+                torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
+            )
+            return grad_up, grad_down_w, grad_weights, None, None, None
+
+        if grad_out.stride(-1) != 1:
+            grad_out = grad_out.contiguous()
+        g_raw = materialize_grouped_mm_grad(grad_out.index_select(0, sorted_token_idx))
+
+        if not (needs_up or needs_weights):
+            grad_down_w = None
+            if needs_down_w:
+                h = relu2_forward(up_out)
+                h_weighted = h * weights.unsqueeze(-1).to(h.dtype)
+                grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs)
+            return None, grad_down_w, None, None, None, None
+
+        u = F.grouped_mm(g_raw, down_w.transpose(-2, -1), offs=offs)
+        # ``u`` is a fresh backward-only buffer; overwriting it in place for ``dup`` drops one [n_sorted, mid] allocation.
+        dup = (
+            (u if (u.dtype == up_out.dtype and u.shape == up_out.shape and u.is_contiguous()) else torch.empty_like(up_out))
+            if needs_up
+            else None
+        )
+
+        grad_weights, h_weighted = relu2_bwd_weighted(
+            up_out,
+            u,
+            weights,
+            dup,
+            write_up_grad=needs_up,
+            weight_grad=needs_weights,
+            needs_h_weighted=needs_down_w,
+        )
+        del u
+        grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs) if needs_down_w else None
+        return dup, grad_down_w, grad_weights, None, None, None
+
+
 class EPExpertComputeMixin:
     """Expert compute, mixed into :class:`EPMoELayerBase`, whose construction builds the state annotated here."""
 
@@ -325,16 +424,7 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
-                    if self._supports_fused_glu_down_unpermute(device):
-                        assert isinstance(self._fused_glu_mul, GluCombine)
-                        warm_glu_bwd_weighted(
-                            _WARMUP_TOKENS,
-                            self._expert_intermediate_width(),
-                            self._fused_glu_mul,
-                            packed=self._stores_fused_glu,
-                            device=device,
-                            dtype=dtype,
-                        )
+                    self._warm_fused_down_unpermute(device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -396,6 +486,13 @@ class EPExpertComputeMixin:
             return self._compute_experts_grouped(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
         return self._compute_experts_loop(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
+    def _has_standard_grouped_projections(self) -> bool:
+        return (
+            (self._lowp is None or not self._lowp.enabled)
+            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
+        )
+
     def _supports_fused_glu_down_unpermute(self, device: torch.device) -> bool:
         """Whether this layer's architecture and precision run the fused linear-adjoint ``GLU + down_proj + unpermute``
         backward (independent of per-projection LoRA toggles so warm-up compiles it ahead of dispatch)."""
@@ -403,14 +500,31 @@ class EPExpertComputeMixin:
             device.type == "cuda"
             and fused_glu_enabled()
             and isinstance(self._fused_glu_mul, GluCombine)
-            and (self._lowp is None or not self._lowp.enabled)
-            and type(self)._grouped_expert_ffn is EPExpertComputeMixin._grouped_expert_ffn
+            and self._has_standard_grouped_projections()
             and type(self)._glu_ffn is EPExpertComputeMixin._glu_ffn
-            and type(self)._expert_base_proj is EPExpertComputeMixin._expert_base_proj
         )
 
-    def _can_fuse_glu_down_unpermute(self, tokens: torch.Tensor) -> bool:
-        return self._supports_fused_glu_down_unpermute(tokens.device) and not (
+    def _supports_fused_down_unpermute(self, device: torch.device) -> bool:
+        """Whether this layer runs a fused linear-adjoint ``activation + down_proj + unpermute`` backward."""
+        return self._supports_fused_glu_down_unpermute(device)
+
+    def _warm_fused_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
+        if self._supports_fused_glu_down_unpermute(device):
+            assert isinstance(self._fused_glu_mul, GluCombine)
+            warm_glu_bwd_weighted(
+                _WARMUP_TOKENS,
+                self._expert_intermediate_width(),
+                self._fused_glu_mul,
+                packed=self._stores_fused_glu,
+                device=device,
+                dtype=dtype,
+            )
+
+    def _warm_fused_relu2_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
+        warm_relu2_bwd_weighted(_WARMUP_TOKENS, self._expert_intermediate_width(), device=device, dtype=dtype)
+
+    def _can_fuse_down_unpermute(self, tokens: torch.Tensor) -> bool:
+        return self._supports_fused_down_unpermute(tokens.device) and not (
             self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs
         )
 
@@ -435,7 +549,7 @@ class EPExpertComputeMixin:
     ) -> torch.Tensor:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
-        if self._can_fuse_glu_down_unpermute(tokens):
+        if self._can_fuse_down_unpermute(tokens):
             return self._compute_experts_grouped_fused(tokens, experts, weights, output_dtype, recv_counts=recv_counts)
 
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
@@ -510,6 +624,45 @@ class EPExpertComputeMixin:
             inv_map,
             offs,
             self._fused_glu_mul,
+        )
+
+    def _compute_experts_grouped_fused_relu2(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        """Grouped-GEMM path for gateless ``relu2`` experts with conditional ``sorted_tokens`` recompute and fused
+        linear-adjoint ``relu2 + down_proj + weighted unpermute``."""
+        counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        sorted_token_idx, sorted_weights, _, offs, inv_map = sort_routing_by_expert(
+            experts, weights, self.experts_per_rank, counts
+        )
+        n_sorted = sorted_token_idx.shape[0]
+        x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
+
+        with torch.amp.autocast("cuda", dtype=output_dtype):
+            can_recompute = not (
+                self._expert_adapters_enabled and "up_proj" in self._expert_lora_attrs
+            ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.up_proj.requires_grad)
+            if can_recompute:
+                up_out = gather_grouped_mm(
+                    x_tokens, self.up_proj.to(output_dtype), sorted_token_idx, inv_map, offs=offs
+                )
+            else:
+                sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+
+        return _FusedRelu2DownUnpermute.apply(
+            up_out,
+            self.down_proj.to(output_dtype),
+            sorted_weights.to(output_dtype),
+            sorted_token_idx,
+            inv_map,
+            offs,
         )
 
     def _grouped_expert_ffn(

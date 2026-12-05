@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.fused_relu2 import FusedRelu2, fused_relu2, fused_relu2_enabled, is_relu2_activation
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -30,6 +31,10 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         super()._adopt_expert_compute(original_layer, experts)
+        self._is_relu2 = is_relu2_activation(self.act_fn)
+        shared = getattr(self, self._shared_expert_attr, None)
+        if shared is not None and is_relu2_activation(getattr(shared, "act_fn", None)):
+            shared.act_fn = FusedRelu2()
         self.fc1_latent_proj = original_layer.fc1_latent_proj
         self.fc2_latent_proj = original_layer.fc2_latent_proj
 
@@ -43,9 +48,37 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
         self.down_proj = nn.Parameter(down.transpose(1, 2).contiguous())
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
-        """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        """Fused ``relu2`` on CUDA when enabled; otherwise autocast off so ``pow(2)`` stays in ``tokens.dtype``."""
+        if self._is_relu2:
+            return fused_relu2(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
+
+    def _supports_fused_down_unpermute(self, device: torch.device) -> bool:
+        return (
+            device.type == "cuda"
+            and fused_relu2_enabled()
+            and self._is_relu2
+            and self._has_standard_grouped_projections()
+            and type(self)._glu_ffn is EPNemotronHMoELayer._glu_ffn
+        )
+
+    def _warm_fused_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
+        if self._supports_fused_down_unpermute(device):
+            self._warm_fused_relu2_down_unpermute(device, dtype)
+
+    def _compute_experts_grouped_fused(
+        self,
+        tokens: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        output_dtype: torch.dtype,
+        *,
+        recv_counts: tuple[int, ...] | None,
+    ) -> torch.Tensor:
+        return self._compute_experts_grouped_fused_relu2(
+            tokens, experts, weights, output_dtype, recv_counts=recv_counts
+        )
 
     def _glu_ffn(self, x: torch.Tensor, proj: Callable[[torch.Tensor, str], torch.Tensor]) -> torch.Tensor:
         return proj(self._expert_activation(proj(x, "up_proj")), "down_proj")
