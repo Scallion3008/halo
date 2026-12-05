@@ -15,24 +15,26 @@ from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unp
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
-from halo.kernels.chunked_head_loss import chunked_head_cross_entropy
+from halo.env import env_flag
+from halo.kernels.chunked_head_loss import chunked_head_cross_entropy, warm_chunked_head_ce_kernels
 from halo.kernels.logprobs import (
     LABEL_IGNORE_INDEX,
     chunked_token_sum,
     cross_entropy_sum,
     logit_chunk_rows,
-    shift_labels_left,
 )
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
 from halo.models.introspection.module_tree import hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
 _COMPOSITE_LCE_MARKER = "_halo_composite_lce_forward"
 _LOSS_ONLY_KWARGS = frozenset({"num_items_in_batch", "ignore_index"})
+_COARSE_HEAD_DTYPES = (torch.bfloat16, torch.float16)
 
 
 @functools.lru_cache(maxsize=1)
@@ -140,20 +142,89 @@ def _resolve_router_logits_flag(model: nn.Module, explicit: bool | None, router_
     return True if requested else None
 
 
+def _uses_coarse_chunked_head_loss() -> bool:
+    return env_flag("HALO_COARSE_CHUNKED_HEAD_LOSS", True)
+
+
+def _can_use_coarse_chunked_head_loss(hidden_states: torch.Tensor, head: nn.Linear, kwargs: dict) -> bool:
+    """Whether a plain ``LigerForCausalLMLoss`` call can route through ``chunked_head_cross_entropy`` with identical
+    shift semantics, ``num_items_in_batch`` normalization, and ``token_accuracy``."""
+    if not _uses_coarse_chunked_head_loss():
+        return False
+    if not (hidden_states.is_cuda and head.weight.is_cuda):
+        return False
+    compute_dtype = (
+        torch.get_autocast_dtype("cuda")
+        if torch.is_autocast_enabled("cuda") and hidden_states.dtype != torch.float64
+        else hidden_states.dtype
+    )
+    if compute_dtype not in _COARSE_HEAD_DTYPES:
+        return False
+    if kwargs.get("ce_weight") is not None:
+        return False
+    if kwargs.get("label_smoothing", 0.0) or kwargs.get("lse_square_scale", 0.0) or kwargs.get("z_loss_weight", 0.0):
+        return False
+    if kwargs.get("return_z_loss", False) or kwargs.get("use_token_scaling", False):
+        return False
+    if kwargs.get("final_logit_softcapping") is not None or kwargs.get("softcap") is not None:
+        return False
+    if kwargs.get("accum_dtype") is not None or kwargs.get("return_predicted_tokens", False):
+        return False
+    if "reduction" in kwargs:
+        return False
+    return kwargs.get("chunk_mem_const", 1) == 1
+
+
+def _warm_coarse_chunked_head_loss(model: nn.Module) -> None:
+    """Compile the chunked-head Triton kernels for ``model``'s LM head once at load time."""
+    base = base_transformers_model(model)
+    head = base.get_output_embeddings()
+    if not isinstance(head, nn.Linear) or not head.weight.is_cuda:
+        return
+    if head.weight.dtype not in _COARSE_HEAD_DTYPES:
+        return
+    transform = resolve_head_transform_spec(type(base)).transform(base.config)
+    needs_transformed = transform.softcap is not None or transform.vocab_size is not None or head.bias is not None
+    if not needs_transformed and not _uses_coarse_chunked_head_loss():
+        return
+    vocab_size = head.weight.shape[0]
+    if transform.vocab_size is not None and transform.vocab_size < vocab_size:
+        vocab_size = transform.vocab_size
+    warm_chunked_head_ce_kernels(
+        vocab_size,
+        head.weight.dtype,
+        head.weight.device,
+        has_bias=head.bias is not None,
+        has_logit_scale=transform.logit_scale is not None,
+        has_softcap=transform.softcap is not None,
+        return_predicted_tokens=True,
+    )
+
+
 def _fused_transformed_causal_lm_loss(
-    head: nn.Linear, transform: HeadTransform, hidden_states: torch.Tensor, labels, shift_labels, kwargs: dict
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Shifted causal-LM loss and token accuracy under ``HeadTransform`` (including softcap and vocab truncation),
-    matching ``ForCausalLMLoss`` normalization without materializing the ``[N, V]`` logits plane or syncing the host."""
+    head: nn.Linear,
+    transform: HeadTransform,
+    hidden_states: torch.Tensor,
+    labels,
+    shift_labels,
+    kwargs: dict,
+    *,
+    return_token_accuracy: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Shifted causal-LM loss and optional token accuracy under ``HeadTransform`` (including softcap and vocab
+    truncation), matching ``ForCausalLMLoss`` / ``LigerForCausalLMLoss`` normalization without materializing the
+    ``[N, V]`` logits plane or syncing the host."""
     ignore_index = kwargs.get("ignore_index", LABEL_IGNORE_INDEX)
     if shift_labels is not None:
-        rows, targets = hidden_states, shift_labels
-    elif hidden_states.size(1) > 1:
-        rows, targets = hidden_states[:, :-1, :], labels[:, 1:]
+        targets = shift_labels
     else:
-        rows, targets = hidden_states, shift_labels_left(labels)
+        # Pad on the right and shift left like LigerForCausalLMLoss so hidden_states stays contiguous and aligned
+        # (e.g. 4096 instead of 4095) without copying hidden_states[:, :-1, :] when batch > 1.
+        targets = F.pad(labels, (0, 1), value=ignore_index)[..., 1:].contiguous()
+    if targets.device != hidden_states.device:
+        targets = targets.to(hidden_states.device)
 
-    flat_hidden = rows.reshape(-1, rows.shape[-1])
+    flat_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
     flat_targets = targets.reshape(-1)
     loss, predicted_tokens = chunked_head_cross_entropy(
         flat_hidden,
@@ -166,8 +237,10 @@ def _fused_transformed_causal_lm_loss(
         hidden_scale=transform.hidden_scale,
         vocab_size=transform.vocab_size,
         num_items_in_batch=kwargs.get("num_items_in_batch"),
-        return_predicted_tokens=True,
+        return_predicted_tokens=return_token_accuracy,
     )
+    if not return_token_accuracy or predicted_tokens is None:
+        return loss, None
     valid = flat_targets != ignore_index
     num_valid = valid.sum()
     correct = ((predicted_tokens == flat_targets) & valid).sum(dtype=torch.float32)
@@ -182,6 +255,16 @@ def _fused_causal_lm_loss(
     head = model.get_output_embeddings()
     if transform.softcap is not None or transform.vocab_size is not None or head.bias is not None:
         return _fused_transformed_causal_lm_loss(head, transform, hidden_states, labels, shift_labels, kwargs)
+    if _can_use_coarse_chunked_head_loss(hidden_states, head, kwargs):
+        return _fused_transformed_causal_lm_loss(
+            head,
+            transform,
+            hidden_states,
+            labels,
+            shift_labels,
+            kwargs,
+            return_token_accuracy=bool(kwargs.get("return_token_accuracy", False)),
+        )
     # LigerForCausalLMLoss applies the shift, the `num_items_in_batch` normalisation matching ForCausalLMLoss (a mean
     # would normalise per-rank, scaling the loss by world_size), and the token accuracy TRL reads under
     # use_liger_kernel.
@@ -281,6 +364,7 @@ def build_composite_lce_forward(
         )
 
     setattr(composite_lce_forward, _COMPOSITE_LCE_MARKER, True)
+    register_kernel_warmup(_warm_coarse_chunked_head_loss)
     return composite_lce_forward
 
 
@@ -355,6 +439,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
             router_logits=getattr(outputs, "router_logits", None),
         )
 
+    register_kernel_warmup(_warm_coarse_chunked_head_loss)
     return lce_forward
 
 
