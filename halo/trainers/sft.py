@@ -8,14 +8,20 @@ from typing import ClassVar
 
 import datasets
 import torch
-from transformers import Trainer
+from transformers import ProcessorMixin, Trainer
 from trl import SFTTrainer
 from trl.trainer.utils import entropy_from_logits
 
+from halo.callbacks.gradient_checkpointing_plan import (
+    GradientCheckpointingPlanCallback,
+    SelectiveGradientCheckpointingCallback,
+    maybe_build_auto_selective_gc_callback,
+)
 from halo.distributed.context_parallel.sequence_chunks import cp_local_targets, cp_shift_against_full_labels
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.tokenizer_setup import resolve_tokenizer
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
@@ -146,9 +152,35 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         if self.parallelism_config.is_cp_mode:
             # The CP loss is its own mean: HF's num_items_in_batch scaling would inflate it cp_size x.
             self.model_accepts_loss_kwargs = False
+        gc_requested = bool(self.args.gradient_checkpointing)
+        gc_kwargs = dict(self.args.gradient_checkpointing_kwargs or {})
         self._configure_distributed_modes()
 
         self._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+        self._maybe_install_auto_selective_gc(gc_requested=gc_requested, gc_kwargs=gc_kwargs)
+
+    def _maybe_install_auto_selective_gc(self, *, gc_requested: bool, gc_kwargs: dict) -> None:
+        model_config = getattr(base_transformers_model(self.model), "config", None)
+        multimodal_rows = not self._separate_media_groups and (
+            (model_config is not None and config_declares_multimodality(model_config))
+            or isinstance(self.processing_class, ProcessorMixin)
+        )
+        has_plan = any(
+            isinstance(cb, (GradientCheckpointingPlanCallback, SelectiveGradientCheckpointingCallback))
+            for cb in self.callback_handler.callbacks
+        )
+        callback = maybe_build_auto_selective_gc_callback(
+            self.args,
+            self.model,
+            self.parallelism_config,
+            gradient_checkpointing=gc_requested,
+            gradient_checkpointing_kwargs=gc_kwargs,
+            multimodal_rows=multimodal_rows,
+            has_explicit_plan_callback=has_plan,
+            trains_on_generated_rollouts=self.SYNCS_TO_EXTERNAL_GENERATOR,
+        )
+        if callback is not None:
+            self.add_callback(callback)
 
     def compute_loss(self, model, inputs, return_outputs=False, num_items_in_batch=None):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
