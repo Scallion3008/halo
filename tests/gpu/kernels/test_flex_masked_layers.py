@@ -12,8 +12,11 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
+from halo.hardware import is_hopper_gpu
+from halo.kernels import wide_head_attention
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
+from halo.models.attention.layout import attention_calls
 from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention, warm_flex_sliding_kernels
 from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
@@ -378,6 +381,125 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
         assert got <= 1.5 * floor + 1e-4, f"{label}: per-document {got:.2e} against SDPA's {floor:.2e}"
 
 
+def test_gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa():
+    """Past the budget on Hopper an unmasked row runs the chunked kernel, within 1.5x mem-efficient SDPA's error against
+    fp64. 3,000 tokens end on a partial chunk."""
+    group, seq, dim, scale = 8, 3000, 512, 1.0
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    q = _rms_normed(2, group, seq, dim, generator=generator).requires_grad_()
+    k = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    v = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    grad = torch.randn(2, seq, group, dim, device="cuda", generator=generator).bfloat16()
+
+    q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+    expected = _per_document_reference(q64, k64, v64, [[seq], [seq]], scale)
+    expected.backward(grad.double())
+    expected_grads = (q64.grad, k64.grad, v64.grad)
+
+    calls = []
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(
+            sdpa_flex_sliding._ChunkedCausalAttention,
+            "apply",
+            _counting(sdpa_flex_sliding._ChunkedCausalAttention.apply, calls),
+        ),
+    ):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(group, 1, dim, scale), q, k, v, None, scaling=scale
+        )
+    assert calls == [1], "the call must take the chunked kernel"
+    out.backward(grad)
+    chunked = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
+
+    q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q2, k2.expand(-1, group, -1, -1), v2.expand(-1, group, -1, -1), is_causal=True, scale=scale
+        ).transpose(1, 2)
+    ref.backward(grad)
+    sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+    for label, got, floor in zip(("output", "dq", "dk", "dv"), chunked, sdpa, strict=True):
+        assert got <= 1.5 * floor + 1e-4, f"{label}: chunked {got:.2e} against SDPA's {floor:.2e}"
+
+
+def test_gemma4_unmasked_rows_on_the_wide_head_kernels_match_fp64_no_worse_than_sdpa(
+    batch: int, heads: int, kv_heads: int, seq: int, scale: float
+):
+    """On Hopper unmasked rows of whole chunks run the wide-head kernels, within 1.5x mem-efficient SDPA's error
+    against fp64."""
+    dim = 512
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    q = _rms_normed(batch, heads, seq, dim, generator=generator).requires_grad_()
+    k = _rms_normed(batch, kv_heads, seq, dim, generator=generator).requires_grad_()
+    v = _rms_normed(batch, kv_heads, seq, dim, generator=generator).requires_grad_()
+    grad = torch.randn(batch, seq, heads, dim, device="cuda", generator=generator).bfloat16()
+
+    q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+    expected = _per_document_reference(q64, k64, v64, [[seq]] * batch, scale)
+    expected.backward(grad.double())
+    expected_grads = (q64.grad, k64.grad, v64.grad)
+
+    calls = []
+    kernel = sdpa_flex_sliding.WideHeadCausalAttention
+    with patch.object(kernel, "apply", _counting(kernel.apply, calls)):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(heads, kv_heads, dim, scale), q, k, v, None, scaling=scale
+        )
+    assert calls == [1], "the call must take the wide-head kernels"
+    out.backward(grad)
+    wide = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
+
+    q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q2,
+            k2.repeat_interleave(heads // kv_heads, 1),
+            v2.repeat_interleave(heads // kv_heads, 1),
+            is_causal=True,
+            scale=scale,
+        ).transpose(1, 2)
+    ref.backward(grad)
+    sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+    for label, got, floor in zip(("output", "dq", "dk", "dv"), wide, sdpa, strict=True):
+        assert got <= 1.5 * floor + 1e-4, f"{label}: wide-head {got:.2e} against SDPA's {floor:.2e}"
+
+
+def test_a_warmed_gemma4_compiles_no_wide_head_kernel_mid_run():
+    """The load warm-up covers every row width: wide-head calls of other lengths and batches afterwards add no
+    compiled Triton kernel. The kernels' caches start empty, so the count is the warm-up's own."""
+    patch_sdpa_for_wide_heads()
+    model = _gemma4(register_flex_sliding_attention()).to(torch.bfloat16)
+    kernels = (
+        wide_head_attention._softmax_row_stats,
+        wide_head_attention._normalized_output,
+        wide_head_attention._output_gradient_row_sums,
+        wide_head_attention._probability_and_score_gradient_tiles,
+    )
+    device = torch.cuda.current_device()
+    for kernel in kernels:
+        kernel.device_caches.clear()
+    warm_flex_sliding_kernels(model, dtype=torch.bfloat16)
+    compiled = sum(len(kernel.device_caches[device][0]) for kernel in kernels)
+    assert compiled > len(kernels), "premise: the warm-up compiled every kernel and several row widths"
+    # The model's own global call, which the warm-up reads.
+    (call,) = (call for call in attention_calls(model) if call.window is None)
+    heads, kv_heads, dim = call.heads, call.kv_heads, call.head_dim
+    calls = []
+    kernel = sdpa_flex_sliding.WideHeadCausalAttention
+    generator = torch.Generator(device="cuda").manual_seed(4)
+    for batch, seq in ((1, 2048), (2, 1536), (1, 8192)):
+        q = _rms_normed(batch, heads, seq, dim, generator=generator).requires_grad_()
+        k, v = (_rms_normed(batch, kv_heads, seq, dim, generator=generator).requires_grad_() for _ in "kv")
+        with patch.object(kernel, "apply", _counting(kernel.apply, calls)):
+            out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                causal_attention(heads, kv_heads, dim, 1.0), q, k, v, None, scaling=1.0
+            )
+        out.float().sum().backward()
+    assert len(calls) == 3, "premise: every call took the wide-head kernels"
+    assert sum(len(kernel.device_caches[device][0]) for kernel in kernels) == compiled
+
+
 def test_gemma4_global_documents_are_isolated_bitwise():
     """Including the second row's (the premise: the perturbed document's own output moves)."""
     rows = [[700, 300, 500], [1000, 500]]
@@ -451,6 +573,26 @@ def run(ctx) -> dict:
         "gemma4_global_shapes_match_fp64_no_worse_than_sdpa",
         test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa,
     )
+    if is_hopper_gpu():
+        record_check(
+            checks,
+            "gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa",
+            test_gemma4_unmasked_global_rows_match_fp64_no_worse_than_sdpa,
+        )
+        # Gemma 4's heads and scale, then a 4:1 group at a width past 4,096 keys and a scale other than 1.
+        for batch, heads, kv_heads, seq, scale in ((2, 16, 2, 2048, 1.0), (1, 4, 1, 8192, 512**-0.5)):
+            record_check(
+                checks,
+                f"gemma4_unmasked_rows_on_the_wide_head_kernels_match_fp64_no_worse_than_sdpa[{heads}/{kv_heads}x{seq}]",
+                lambda: test_gemma4_unmasked_rows_on_the_wide_head_kernels_match_fp64_no_worse_than_sdpa(
+                    batch, heads, kv_heads, seq, scale
+                ),
+            )
+        record_check(
+            checks,
+            "a_warmed_gemma4_compiles_no_wide_head_kernel_mid_run",
+            test_a_warmed_gemma4_compiles_no_wide_head_kernel_mid_run,
+        )
     record_check(
         checks, "gemma4_global_documents_are_isolated_bitwise", test_gemma4_global_documents_are_isolated_bitwise
     )

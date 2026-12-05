@@ -537,6 +537,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._parameter_walk_memos = {}
+        self._top_level_of = (None, None)
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
@@ -580,8 +582,14 @@ class DistributedTrainerMixin(
         return model
 
     def _top_level_model(self) -> nn.Module:
-        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``."""
-        return unwrap_framework_wrappers(self.model)
+        """The full model under accelerate/DDP and ``torch.compile``; its parameters include an untied ``lm_head``.
+        Memoized per ``self.model`` object, since the unwrap walks and reassigns every module and runs several times a
+        step; the post-wrap setup clears it."""
+        model, top = getattr(self, "_top_level_of", (None, None))
+        if model is not self.model:
+            top = unwrap_framework_wrappers(self.model)
+            self._top_level_of = (self.model, top)
+        return top
 
     def get_total_train_batch_size(self, args) -> int:
         """Over the toolkit's DP width: the base Trainer's divisors read state the toolkit never sets and have no PP or

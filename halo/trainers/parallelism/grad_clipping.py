@@ -10,10 +10,12 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.tensor import DTensor
+from transformers.utils import is_sagemaker_mp_enabled
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+from halo.trainers.parallelism.parameter_memos import ParameterMemoMixin
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -94,7 +96,7 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
     return total_norm
 
 
-class GradientClippingMixin:
+class GradientClippingMixin(ParameterMemoMixin):
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""
@@ -288,6 +290,14 @@ class GradientClippingMixin:
             f"Cannot pick an FSDP shard group from a {mesh.ndim}D mesh with dims {dim_names}: "
             f"expected a 1D full-shard mesh or a 2D HSDP mesh carrying {MeshDim.DP_SHARD!r}."
         )
+
+    def _clip_grad_norm(self, model):
+        """transformers' clip, handed ``model``'s parameters as a list kept per parameter set rather than a fresh walk
+        of the module tree each step; Halo turns off its mixed-mesh branch, and SageMaker fp16 keeps the base."""
+        if is_sagemaker_mp_enabled() and self.args.fp16:
+            return super()._clip_grad_norm(model)
+        params = self._memoized_over_parameters("clip_params", model, lambda: list(model.parameters()))
+        return self.accelerator.clip_grad_norm_(params, self.args.max_grad_norm)
 
     def _has_mixed_mesh_grads(self, model) -> bool:
         """Always ``False``: HF would send mixed DTensor/plain gradients to its own per-mesh norm, bypassing the

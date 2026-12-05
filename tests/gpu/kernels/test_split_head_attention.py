@@ -293,6 +293,8 @@ def test_flex_sliding_dispatch_for_wide_and_sliding_backends():
     real_sha = sdpa_flex_sliding.split_head_attention
     with (
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton"}),
+        # Dispatch as off Hopper: on Hopper the wide-head kernels and chunked matmul attention take wide-head calls.
+        patch.object(sdpa_flex_sliding, "is_hopper_gpu", lambda: False),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding, "split_head_attention", lambda *a, **kw: calls.append(1) or real_sha(*a, **kw)
@@ -316,7 +318,8 @@ def test_flex_sliding_dispatch_for_wide_and_sliding_backends():
         mask = torch.stack([_doc_mask(lengths, window) for lengths in rows])[:, None]
         ref_s, (ref_sdq, ref_sdk, ref_sdv) = _sdpa_reference(qs, ks, vs, gs, scale=1.0, window=window, rows=rows)
         for backend in ("triton", "fa2", "flex"):
-            with patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": backend}):
+            # HALO_SLIDING_FA3=0 keeps a Hopper's "flex" on FlexAttention rather than FA3.
+            with patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": backend, "HALO_SLIDING_FA3": "0"}):
                 qt, kt, vt = (t.detach().clone().requires_grad_() for t in (qs, ks, vs))
                 out, _ = sdpa_flex_sliding.flex_sliding_attention(
                     causal_attention(16, 8, 256, sliding_window=window),

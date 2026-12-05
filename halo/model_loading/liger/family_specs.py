@@ -12,7 +12,7 @@ _WITHHOLDABLE_UPSTREAM_ROLES = {"rms_norm": "rms_norm", "swiglu": "glu_mlp", "ge
 
 _RMS_NORM_CASTING_MODES = ("llama", "gemma")
 
-_RmsNormKernel = Literal["liger", "native"]
+_RmsNormKernel = Literal["liger", "native", "halo"]
 _RMS_NORM_KERNELS = get_args(_RmsNormKernel)
 
 
@@ -32,7 +32,9 @@ class LigerFamilySpec:
     rms_norm_casting_mode: str = "llama"
     rms_norm_offset: float = 0.0
     # "liger" swaps in LigerRMSNorm; "native" torch's fused `F.rms_norm` under the same mode (offset 0 only), which
-    # also serves weightless norms and is several times cheaper to launch and run.
+    # also serves weightless norms and is several times cheaper to launch and run; "halo" Halo's Triton kernels
+    # (gemma mode, offset 0) on the weighted norms they pay on, whose backward reduces the weight gradient across the
+    # whole GPU, and "native" on the rest.
     rms_norm_kernel: _RmsNormKernel = "liger"
     # Gated norm classes: `norm(x) * weight * act(gate)` over the last dim, served by `fla`'s fused kernel
     # under the same `rms_norm` flag. A grouped gated norm is a different function and must not be listed.
@@ -100,10 +102,15 @@ class LigerFamilySpec:
                 f"LigerFamilySpec for {self.model_types} sets rms_norm_kernel={self.rms_norm_kernel!r}; "
                 f"expected one of {_RMS_NORM_KERNELS}"
             )
-        if self.rms_norm_kernel == "native" and self.rms_norm_offset:
+        if self.rms_norm_kernel in ("native", "halo") and self.rms_norm_offset:
             raise ValueError(
-                f"LigerFamilySpec for {self.model_types} pairs the native RMSNorm with offset "
-                f"{self.rms_norm_offset}; the native kernel implements offset 0 only"
+                f"LigerFamilySpec for {self.model_types} pairs the {self.rms_norm_kernel} RMSNorm with offset "
+                f"{self.rms_norm_offset}; that kernel implements offset 0 only"
+            )
+        if self.rms_norm_kernel == "halo" and self.rms_norm_casting_mode != "gemma":
+            raise ValueError(
+                f"LigerFamilySpec for {self.model_types} pairs the halo RMSNorm with the "
+                f"{self.rms_norm_casting_mode!r} casting mode; that kernel implements the gemma mode only"
             )
         if self.upstream_off and not self.delegates_to_upstream:
             raise ValueError(f"LigerFamilySpec for {self.model_types} withholds upstream flags but does not delegate")
@@ -267,7 +274,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         delegates_to_upstream=True,
         upstream_off=("rms_norm",),
     ),
-    # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take torch's fused kernel.
+    # Gemma 4: the norms (fp32 normalize and weight multiply, some weightless) take Halo's Triton kernels where they pay.
     # Upstream owns the rotary (off) and the text-only head; Halo's composite head fuses the 262k softcapped
     # `Gemma4ForConditionalGeneration` loss by default. `geglu` is taken over for `Gemma4TextMLP`, the dense
     # MLP beside every layer's experts: upstream's swap never checks the activation.
@@ -276,7 +283,7 @@ LIGER_FAMILY_SPECS: tuple[LigerFamilySpec, ...] = (
         modeling_module="transformers.models.gemma4.modeling_gemma4",
         rms_norm=("Gemma4RMSNorm",),
         rms_norm_casting_mode="gemma",
-        rms_norm_kernel="native",
+        rms_norm_kernel="halo",
         glu_mlp=("Gemma4TextMLP",),
         composite_causal_lm=("Gemma4ForConditionalGeneration",),
         composite_flce_default=True,

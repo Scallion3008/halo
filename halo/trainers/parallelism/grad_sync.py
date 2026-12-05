@@ -21,6 +21,7 @@ from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, 
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.parameter_memos import ParameterMemoMixin
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +59,7 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
-class GradientSyncMixin:
+class GradientSyncMixin(ParameterMemoMixin):
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
 
@@ -212,7 +213,12 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        (``is_deferred_dp``: replica-group AVG). Classified once per parameter set; the sweep runs every step."""
+        return self._memoized_over_parameters(
+            "deferred_param_classes", self._top_level_model(), lambda: self._deferred_param_classes(ep_cfg)
+        )
+
+    def _deferred_param_classes(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
