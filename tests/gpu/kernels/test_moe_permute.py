@@ -8,7 +8,13 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import (
+    MoEWeightedUnpermute,
+    build_inv_map,
+    gather_reduce_rows,
+    gather_rows,
+    warm_permute_kernels,
+)
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -16,8 +22,16 @@ DTYPE_TOLS = ((torch.float32, 1e-5), (torch.bfloat16, 2e-2))
 # A bf16 result accumulated in fp32 is the exact result rounded once; rounding a partial sum to bf16 lands 1.4x-1.7x
 # that floor at dense routings.
 BF16_FLOOR_RATIO_MAX = 1.1
-# (tokens, top_k, hidden, fraction of the top_k slots that hold a row) — includes >4096 for the multi-tile bwd path.
-ROUTINGS = ((517, 8, 2816, 0.5), (64, 4, 100, 1.0), (33, 8, 1025, 0.1), (41, 4, 5120, 0.5))
+# (tokens, top_k, hidden, fraction of the top_k slots that hold a row) — covers N_TILES 1..4 (<=4096) and 2D (>4096),
+# including Nemotron's EP8 H=2688 top_k=6 sparse routing (~78% sentinels) and unaligned hidden dims.
+ROUTINGS = (
+    (517, 8, 2816, 0.5),
+    (257, 6, 2688, 0.22),
+    (64, 4, 100, 1.0),
+    (33, 8, 1025, 0.1),
+    (64, 4, 4096, 0.5),
+    (41, 4, 5120, 0.5),
+)
 
 
 def _routing(n_tokens: int, top_k: int, n_sorted: int, generator: torch.Generator):
@@ -172,6 +186,71 @@ def test_one_compile_serves_every_row_count():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm, "a row count compiled a new binary"
 
 
+def test_gather_rows_matches_index_select():
+    """``gather_rows`` matches ``index_select`` bit-for-bit across N_TILES 1..4 & 2D (>4096), dtypes, aligned and
+    unaligned row strides (DeepEP padded views), non-unit trailing strides, broadcast rows, and empty indices."""
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    for dtype in (torch.bfloat16, torch.float32):
+        for hidden in (100, 1025, 2048, 2688, 4096, 5120):
+            n_src, n_out = 97, 211
+            idx = torch.randint(0, n_src, (n_out,), generator=generator, device="cuda", dtype=torch.long)
+            src = torch.randn(n_src, hidden, generator=generator, device="cuda", dtype=dtype)
+            assert torch.equal(gather_rows(src, idx), src.index_select(0, idx)), (dtype, hidden, "contig")
+
+            # Aligned row-strided view (DeepEP padded transport buffer, e.g. 2688 -> 2816).
+            pad = ((hidden + 127) // 128) * 128 + 128
+            wide_aligned = torch.randn(n_src, pad, generator=generator, device="cuda", dtype=dtype)[:, :hidden]
+            assert torch.equal(gather_rows(wide_aligned, idx), wide_aligned.index_select(0, idx)), (
+                dtype,
+                hidden,
+                "aligned_stride",
+            )
+
+            # Unaligned row-strided view.
+            wide_unaligned = torch.randn(n_src, hidden + 1, generator=generator, device="cuda", dtype=dtype)[
+                :, :hidden
+            ]
+            assert torch.equal(gather_rows(wide_unaligned, idx), wide_unaligned.index_select(0, idx)), (
+                dtype,
+                hidden,
+                "unaligned_stride",
+            )
+
+        # Non-unit trailing stride, row-broadcast (stride(0)==0), and empty output.
+        transposed = torch.randn(2688, 64, generator=generator, device="cuda", dtype=dtype).t()
+        idx = torch.randint(0, 64, (130,), generator=generator, device="cuda", dtype=torch.long)
+        assert torch.equal(gather_rows(transposed, idx), transposed.index_select(0, idx))
+
+        broadcast = torch.randn(1, 2688, generator=generator, device="cuda", dtype=dtype).expand(64, 2688)
+        got_bc = gather_rows(broadcast, idx)
+        assert got_bc.is_contiguous() and torch.equal(got_bc, broadcast.index_select(0, idx))
+
+        empty_idx = torch.empty(0, device="cuda", dtype=torch.long)
+        got_empty = gather_rows(torch.empty(0, 2688, device="cuda", dtype=dtype), empty_idx)
+        assert got_empty.shape == (0, 2688) and got_empty.dtype == dtype
+
+
+def test_gather_rows_one_compile_serves_aligned_strides_and_counts():
+    """One warmed binary serves every aligned row stride (contiguous tokens and DeepEP-padded grads) and row count."""
+    kernel = moe_permute._gather_rows_kernel
+    reduce_kernel = moe_permute._gather_reduce_kernel
+    kernel.device_caches.clear()
+    reduce_kernel.device_caches.clear()
+
+    warm_permute_kernels(16, 2688, 6, torch.device("cuda"), torch.bfloat16)
+    warm_rows = len(kernel.device_caches[torch.cuda.current_device()][0])
+    warm_reduce = len(reduce_kernel.device_caches[torch.cuda.current_device()][0])
+
+    for n_out, row_stride in ((1, 2688), (17, 2816), (513, 3072), (1024, 2689)):
+        src = torch.randn(64, row_stride, device="cuda", dtype=torch.bfloat16)[:, :2688]
+        idx = torch.randint(0, 64, (n_out,), device="cuda", dtype=torch.long)
+        gather_rows(src, idx)
+    assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm_rows, (
+        "gather_rows compiled a new binary past warm_permute_kernels"
+    )
+    assert len(reduce_kernel.device_caches[torch.cuda.current_device()][0]) == warm_reduce
+
+
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -197,6 +276,12 @@ def run(ctx) -> dict:
         checks,
         "one_backward_compile_serves_every_gradient_row_stride",
         test_one_backward_compile_serves_every_gradient_row_stride,
+    )
+    record_check(checks, "gather_rows_matches_index_select", test_gather_rows_matches_index_select)
+    record_check(
+        checks,
+        "gather_rows_one_compile_serves_aligned_strides_and_counts",
+        test_gather_rows_one_compile_serves_aligned_strides_and_counts,
     )
     return {"checks": checks}
 
