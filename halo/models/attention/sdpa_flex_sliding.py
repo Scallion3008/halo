@@ -16,6 +16,12 @@ from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_pinned, env_str
 from halo.hardware import is_blackwell_gpu
+from halo.kernels.cute_attention import (
+    _cute_stack_available,
+    cute_attention,
+    cute_attention_unsupported,
+    warm_cute_attention_kernels,
+)
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.split_head_attention import (
@@ -84,10 +90,13 @@ _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
-_WIDE_HEAD_BACKENDS = frozenset({"triton", "legacy"})
-_SLIDING_BACKENDS = frozenset({"auto", "flex", "triton", "fa2"})
+_WIDE_HEAD_BACKENDS = frozenset({"auto", "cute", "triton", "legacy"})
+_SLIDING_BACKENDS = frozenset({"auto", "cute", "flex", "triton", "fa2"})
 # Head widths served by FA4's SM100 windowless causal CuTe kernel when ``seq_len <= sliding_window``.
 _FA4_SHORT_CAUSAL_HEAD_DIMS = frozenset({128, 256})
+# Minimum B * S tokens before routing wide-head global calls to CuTe/tcgen05 over cuBLAS matmul (keeps tiny 1k×1 on
+# cuBLAS matmul while capturing CuTe's 3-5× speedup from 1k×16 / 2k×1 / 4k×1 upward).
+_CUTE_GLOBAL_MIN_TOKENS = 2048
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -107,17 +116,26 @@ class _DocumentLayout(NamedTuple):
 
 
 def _wide_head_attn_backend() -> str:
-    raw = (env_str("HALO_WIDE_HEAD_ATTN") or "triton").strip().lower()
+    raw = (env_str("HALO_WIDE_HEAD_ATTN") or "auto").strip().lower()
     if raw in _WIDE_HEAD_BACKENDS:
         return raw
     warn_once(
         logger,
         _warned_env_values,
         ("HALO_WIDE_HEAD_ATTN", raw),
-        "Ignoring invalid HALO_WIDE_HEAD_ATTN=%r (expected one of %s); using 'triton'.",
+        "Ignoring invalid HALO_WIDE_HEAD_ATTN=%r (expected one of %s); using 'auto'.",
         raw,
         sorted(_WIDE_HEAD_BACKENDS),
     )
+    return "auto"
+
+
+def _effective_wide_head_backend() -> str:
+    backend = _wide_head_attn_backend()
+    if backend != "auto":
+        return backend
+    if is_blackwell_gpu() and _cute_stack_available():
+        return "cute"
     return "triton"
 
 
@@ -164,7 +182,7 @@ def _effective_sliding_backend(head_dim: int) -> str:
     if backend != "auto":
         return backend
     if head_dim == _TUNED_HEAD_DIM and is_blackwell_gpu():
-        return "triton"
+        return "cute" if _cute_stack_available() else "triton"
     return "flex"
 
 
@@ -785,23 +803,44 @@ def flex_sliding_attention(
     causal = module.is_causal if is_causal is None else is_causal
     same_shape_self = query.shape[-1] == value.shape[-1] and query.shape[-2] == key.shape[-2]
 
-    # Keep cuBLAS matmul attention within its 2 GiB score budget (faster than split-head at small B*S^2 and avoids
-    # CTA under-utilization on Blackwell); route wider-budget calls to Triton split-head FlashAttention instead of
-    # falling back to mem-efficient SDPA.
+    # Keep cuBLAS matmul attention within its 2 GiB score budget for Triton (or tiny B*S < 2048 for CuTe); route wider
+    # calls to Blackwell CuTe/tcgen05 or Triton split-head FlashAttention instead of mem-efficient SDPA.
     matmul_within_budget = (
         query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
     )
+    wide_backend = _effective_wide_head_backend()
     if (
         eligible
         and sliding_window is None
         and same_shape_self
         and query.shape[-1] > FLASH_MAX_HEAD_DIM
         and query.device.type == "cuda"
-        and not matmul_within_budget
-        and _wide_head_attn_backend() == "triton"
+        and wide_backend in ("cute", "triton")
     ):
         q_in, k_in, v_in = to_autocast_dtype(query, key, value)
-        if split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1]) is None:
+        use_cute_wide = (
+            wide_backend == "cute"
+            and (query.shape[0] * query.shape[-2] >= _CUTE_GLOBAL_MIN_TOKENS or not matmul_within_budget)
+            and cute_attention_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1])
+            is None
+        )
+        if use_cute_wide:
+            resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, None)
+            if resolved is not None:
+                _, cu_seqlens, max_len = resolved
+                with torch.autocast(q_in.device.type, enabled=False):
+                    out = cute_attention(
+                        q_in,
+                        k_in,
+                        v_in,
+                        scale=scale,
+                        cu_seqlens=cu_seqlens,
+                        max_seqlen=max_len if cu_seqlens is not None else None,
+                    )
+                return out, None
+        if not matmul_within_budget and (
+            split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1]) is None
+        ):
             resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, None)
             if resolved is not None:
                 _, cu_seqlens, max_len = resolved
@@ -845,24 +884,56 @@ def flex_sliding_attention(
         and query.device.type == "cuda"
     ):
         sliding_backend = _effective_sliding_backend(query.shape[-1])
-        if sliding_backend in ("triton", "fa2"):
+        if sliding_backend in ("cute", "triton", "fa2"):
             q_in, k_in, v_in = to_autocast_dtype(query, key, value)
-            can_run = (
-                split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1]) is None
-                if sliding_backend == "triton"
-                else (
+            if sliding_backend == "cute":
+                use_cute_sliding = (
+                    cute_attention_unsupported(
+                        q_in.dtype,
+                        q_in.device,
+                        q_in.shape[-1],
+                        q_in.shape[1],
+                        k_in.shape[1],
+                        window_size=sliding_window,
+                    )
+                    is None
+                )
+                can_run = use_cute_sliding or (
+                    split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1])
+                    is None
+                )
+            elif sliding_backend == "triton":
+                use_cute_sliding = False
+                can_run = (
+                    split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1])
+                    is None
+                )
+            else:
+                use_cute_sliding = False
+                can_run = (
                     _fa2_available()
                     and q_in.dtype in SPLIT_HEAD_DTYPES
                     and q_in.shape[-1] % 8 == 0
                     and k_in.shape[1] >= 1
                     and q_in.shape[1] % k_in.shape[1] == 0
                 )
-            )
             if can_run:
                 resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, sliding_window)
                 if resolved is not None:
                     _, cu_seqlens, max_len = resolved
-                    if sliding_backend == "triton":
+                    if use_cute_sliding:
+                        with torch.autocast(q_in.device.type, enabled=False):
+                            out = cute_attention(
+                                q_in,
+                                k_in,
+                                v_in,
+                                scale=scale,
+                                window_size=sliding_window,
+                                cu_seqlens=cu_seqlens,
+                                max_seqlen=max_len if cu_seqlens is not None else None,
+                            )
+                        return out, None
+                    if sliding_backend in ("cute", "triton"):
                         with torch.autocast(q_in.device.type, enabled=False):
                             out = split_head_attention(
                                 q_in,
@@ -955,7 +1026,7 @@ def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
 
 def split_head_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     """The wide-head and Triton-served sliding calls whose Triton binaries the warm-up compiles."""
-    wide_triton = _wide_head_attn_backend() == "triton"
+    wide_triton = _effective_wide_head_backend() == "triton"
     calls: set[AttentionCall] = set()
     for call in attention_calls(model):
         if call.softcap is not None or call.head_dim != call.v_head_dim:
@@ -967,6 +1038,24 @@ def split_head_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
             and _effective_sliding_backend(call.head_dim) == "triton"
         )
         if is_wide_triton or is_sliding_triton:
+            calls.add(call)
+    return calls
+
+
+def cute_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """The wide-head and Blackwell sliding calls whose CuTe/tcgen05 binaries the warm-up compiles."""
+    wide_cute = _effective_wide_head_backend() == "cute"
+    calls: set[AttentionCall] = set()
+    for call in attention_calls(model):
+        if call.softcap is not None or call.head_dim != call.v_head_dim:
+            continue
+        is_wide_cute = call.window is None and call.head_dim > FLASH_MAX_HEAD_DIM and wide_cute
+        is_sliding_cute = (
+            call.window is not None
+            and call.head_dim <= FLASH_MAX_HEAD_DIM
+            and _effective_sliding_backend(call.head_dim) == "cute"
+        )
+        if is_wide_cute or is_sliding_cute:
             calls.add(call)
     return calls
 
@@ -1041,8 +1130,9 @@ def warm_flex_sliding_kernels(
         return
     calls = flex_attention_calls(model)
     triton_calls = split_head_attention_calls(model)
+    cute_calls = cute_attention_calls(model)
     fa4_calls = fa4_short_causal_calls(model)
-    if not calls and not triton_calls and not fa4_calls:
+    if not calls and not triton_calls and not cute_calls and not fa4_calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -1080,6 +1170,21 @@ def warm_flex_sliding_kernels(
                 warmed += 1
         if warmed:
             logger.info(f"Compiled the {SDPA_FLEX_SLIDING} Triton split-head kernels of {warmed} call(s)")
+    if cute_calls and device.type == "cuda" and dtype in SPLIT_HEAD_DTYPES:
+        warmed = 0
+        for call in sorted(cute_calls, key=str):
+            if (
+                cute_attention_unsupported(
+                    dtype, device, call.head_dim, call.heads, call.kv_heads, window_size=call.window
+                )
+                is None
+            ):
+                warm_cute_attention_kernels(
+                    device, dtype, call.heads, call.kv_heads, call.head_dim, window_size=call.window
+                )
+                warmed += 1
+        if warmed:
+            logger.info(f"Compiled the {SDPA_FLEX_SLIDING} CuTe/tcgen05 attention kernels of {warmed} call(s)")
     if fa4_calls and device.type == "cuda" and dtype in SPLIT_HEAD_DTYPES:
         _warm_fa4_short_causal_kernels(fa4_calls, dtype=dtype, device=device)
 

@@ -1378,15 +1378,20 @@ def warm_cute_attention_kernels(
     cu_seqlens = torch.tensor([0, length // 2, length], dtype=torch.int32, device=device)
     for is_varlen in (False, True):
         q = torch.zeros((1, heads, length, head_dim), dtype=dtype, device=device, requires_grad=True)
-        kv = torch.zeros((1, kv_heads, length, head_dim), dtype=dtype, device=device, requires_grad=True)
-        out = cute_attention(
-            q,
-            kv,
-            kv,
-            scale=head_dim**-0.5,
-            window_size=window_size,
-            cu_seqlens=cu_seqlens if is_varlen else None,
-            max_seqlen=length - length // 2 if is_varlen else None,
-        )
-        out.backward(torch.zeros_like(out))
+        k = torch.zeros((1, kv_heads, length, head_dim), dtype=dtype, device=device, requires_grad=True)
+        kv_pairs = [(k, k)]
+        if head_dim == 512:
+            v = torch.zeros((1, kv_heads, length, head_dim), dtype=dtype, device=device, requires_grad=True)
+            kv_pairs.append((k, v))
+        for k_in, v_in in kv_pairs:
+            out = cute_attention(
+                q,
+                k_in,
+                v_in,
+                scale=head_dim**-0.5,
+                window_size=window_size,
+                cu_seqlens=cu_seqlens if is_varlen else None,
+                max_seqlen=length - length // 2 if is_varlen else None,
+            )
+            out.backward(torch.zeros_like(out))
     torch.cuda.synchronize(device)

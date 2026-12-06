@@ -132,7 +132,7 @@ def test_backend_env_knobs_and_warmup_calls(caplog):
     with patch.dict(os.environ, {}, clear=False):
         os.environ.pop("HALO_WIDE_HEAD_ATTN", None)
         os.environ.pop("HALO_SLIDING_ATTN_BACKEND", None)
-        assert sdpa_flex_sliding._wide_head_attn_backend() == "triton"
+        assert sdpa_flex_sliding._wide_head_attn_backend() == "auto"
         assert sdpa_flex_sliding._sliding_attn_backend() == "auto"
 
     with patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy", "HALO_SLIDING_ATTN_BACKEND": "fa2"}):
@@ -143,7 +143,7 @@ def test_backend_env_knobs_and_warmup_calls(caplog):
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "bogus", "HALO_SLIDING_ATTN_BACKEND": "bogus"}),
         caplog.at_level("WARNING", logger=sdpa_flex_sliding.logger.name),
     ):
-        assert sdpa_flex_sliding._wide_head_attn_backend() == "triton"
+        assert sdpa_flex_sliding._wide_head_attn_backend() == "auto"
         assert sdpa_flex_sliding._sliding_attn_backend() == "auto"
     assert any("HALO_WIDE_HEAD_ATTN" in r.getMessage() for r in caplog.records)
     assert any("HALO_SLIDING_ATTN_BACKEND" in r.getMessage() for r in caplog.records)
@@ -151,18 +151,35 @@ def test_backend_env_knobs_and_warmup_calls(caplog):
     with (
         patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": "auto"}),
         patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+        patch.object(sdpa_flex_sliding, "_cute_stack_available", lambda: False),
     ):
         assert sdpa_flex_sliding._effective_sliding_backend(256) == "triton"
         assert sdpa_flex_sliding._effective_sliding_backend(128) == "flex"
+
+    with (
+        patch.dict(os.environ, {"HALO_SLIDING_ATTN_BACKEND": "auto", "HALO_WIDE_HEAD_ATTN": "auto"}),
+        patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+        patch.object(sdpa_flex_sliding, "_cute_stack_available", lambda: True),
+    ):
+        assert sdpa_flex_sliding._effective_sliding_backend(256) == "cute"
+        assert sdpa_flex_sliding._effective_wide_head_backend() == "cute"
 
     cfg = Gemma4TextConfig(**TINY_GEMMA4_WIDE_HEAD_CONFIG, layer_types=["sliding_attention", "full_attention"])
     model = Gemma4ForCausalLM(cfg)
     with (
         patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "triton", "HALO_SLIDING_ATTN_BACKEND": "auto"}),
         patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+        patch.object(sdpa_flex_sliding, "_cute_stack_available", lambda: False),
     ):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
         assert {c.head_dim for c in triton_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"], 512}
+    with (
+        patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "auto", "HALO_SLIDING_ATTN_BACKEND": "auto"}),
+        patch.object(sdpa_flex_sliding, "is_blackwell_gpu", lambda: True),
+        patch.object(sdpa_flex_sliding, "_cute_stack_available", lambda: True),
+    ):
+        cute_calls = sdpa_flex_sliding.cute_attention_calls(model)
+        assert {c.head_dim for c in cute_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"], 512}
     with patch.dict(os.environ, {"HALO_WIDE_HEAD_ATTN": "legacy", "HALO_SLIDING_ATTN_BACKEND": "triton"}):
         triton_calls = sdpa_flex_sliding.split_head_attention_calls(model)
         assert {c.head_dim for c in triton_calls} == {TINY_GEMMA4_WIDE_HEAD_CONFIG["head_dim"]}
