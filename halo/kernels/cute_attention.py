@@ -7,6 +7,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+from collections.abc import Callable
 from typing import Any
 
 import torch
@@ -18,9 +19,26 @@ try:
     import cuda.bindings.driver as cuda
     import cutlass
     import cutlass.cute as cute
-    from cutlass.cute.typing import Int32
+    from cutlass import Float32, Int32, const_expr
+    from cutlass.cute.nvgpu import tcgen05
+    from cutlass.pipeline import PipelineAsync
+    from flash_attn.cute import barrier, copy_utils, pipeline
+    from flash_attn.cute.block_info import BlockInfo
+    from flash_attn.cute.block_sparsity import BlockSparseTensors
     from flash_attn.cute.cute_dsl_utils import assume_tensor_aligned
-    from flash_attn.cute.interface import _bwd_preprocess, _flash_attn_fwd, torch2cute_dtype_map
+    from flash_attn.cute.flash_bwd_preprocess import PackGQA
+    from flash_attn.cute.flash_bwd_sm100 import FlashAttentionBackwardSm100
+    from flash_attn.cute.interface import (
+        BIN_BATCH_SEARCH_THRESH,
+        _bwd_postprocess_convert,
+        _bwd_preprocess,
+        _compute_tile_cumsum,
+        _flash_attn_fwd,
+        get_broadcast_dims,
+        to_cute_tensor,
+        torch2cute_dtype_map,
+    )
+    from flash_attn.cute.seqlen_info import sequence_row_offset
     from flash_attn.cute.sm100_hd256_2cta_fmha_backward_dkdvkernel import (
         BlackwellFusedMultiHeadAttentionBackwardDKDVKernel,
     )
@@ -28,6 +46,7 @@ try:
         BlackwellFusedMultiHeadAttentionBackwardDQKernel,
     )
     from flash_attn.cute.utils import (
+        AuxData,
         as_bshkrd_tensor,
         as_shhb_tensor,
         convert_from_dlpack_leading_static,
@@ -45,6 +64,9 @@ _LOG2_E = 1.4426950408889634
 _TL_LOG2_E = tl.constexpr(_LOG2_E)
 _TL_INV_LOG2_E = tl.constexpr(1.0 / _LOG2_E)
 _HD256_M_BLOCK = 128
+_HD256_N_BLOCK = 64
+_HD256_FUSED_CLUSTER_SIZE = 2
+_HD256_FUSED_CAUSAL_MAX_SEQ = 4096
 _D512_SCRATCH_BUDGET_BYTES = 384 * 1024 * 1024
 _D512_FUSED_BLOCK_M = 4
 _D512_FUSED_BLOCK_N = 1024
@@ -60,13 +82,25 @@ _CUBLAS_COMPUTE_32F = 68
 _CUBLAS_GEMM_DEFAULT_TENSOR_OP = 99
 _CUBLAS_LIB_CANDIDATES = ("libcublas.so.13", "libcublas.so.12", "libcublas.so")
 
-# Compiled CuTe DSL backward executables keyed by (dtype, is_causal, wl, wr, is_varlen, bcast).
+# Compiled CuTe DSL backward executables: split 2CTA fallback and fused SM100 2CTA with delayed semaphore release.
 _hd256_bwd_cache: dict[tuple, Any] = {}
+_hd256_fused_bwd_cache: dict[tuple, Any] = {}
 
 
 @functools.lru_cache(maxsize=16)
 def _device_sm_major(device_index: int) -> int:
     return torch.cuda.get_device_capability(device_index)[0]
+
+
+@functools.lru_cache(maxsize=16)
+def _device_arch(device_index: int) -> int:
+    major, minor = torch.cuda.get_device_capability(device_index)
+    return major * 10 + minor
+
+
+@functools.lru_cache(maxsize=16)
+def _device_sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 def _cute_stack_available() -> bool:
@@ -645,13 +679,318 @@ def _build_hd256_bwd_executable(
     )
 
 
+if _CUTE_IMPORT_OK:
+
+    class _HD256FusedBackwardSm100(FlashAttentionBackwardSm100):
+        """Fused SM100 2CTA head_dim=256 backward (64-row KV tile, serial schedule) with delayed deterministic
+        semaphore release.
+
+        Stock ``FlashAttentionBackwardSm100.dQacc_reduce`` disables delayed semaphore release for all
+        ``TWO_CTA_SERIAL`` configs because head_dim=192 aliases ``sdS_xchg`` onto ``sdQaccum``. Head_dim=256 uses
+        the M=64 accumulator layout (``acc_m64=True``, ``xchg_aliases_dQaccum=False``, ``sdQaccum_stage=2``),
+        so ``sdQaccum`` has no exchange alias and ``m_block - 1`` can safely overlap its final TMA reduce with
+        ``m_block``'s MMA/softmax before releasing ``m_block - 1``'s semaphore at ``stage == 0`` of ``m_block``."""
+
+        @cute.jit
+        def dQacc_reduce(  # noqa: N802
+            self,
+            mdQaccum: cute.Tensor,  # noqa: N803
+            sdQaccum: cute.Tensor,  # noqa: N803
+            thr_mma_dQ: cute.ThrMma,  # noqa: N803
+            tdQtdQ: cute.Tensor,  # noqa: N803
+            pipeline_dQ: PipelineAsync,  # noqa: N803
+            dQaccum_empty_mbar_ptr: cute.Pointer | None,  # noqa: N803
+            block_info: BlockInfo,
+            SeqlenInfoCls: Callable,  # noqa: N803
+            TileSchedulerCls: Callable,  # noqa: N803
+            mdQ_semaphore: cute.Tensor | None,  # noqa: N803
+            blocksparse_tensors: BlockSparseTensors | None = None,
+        ):
+            assert (
+                self.deterministic
+                and self.spt
+                and not self.xchg_aliases_dQaccum
+                and not self.use_block_sparsity
+                and self.sdQaccum_stage == 2
+            ), "_HD256FusedBackwardSm100 requires deterministic SPT non-sparse hd256 with sdQaccum_stage=2"
+            del dQaccum_empty_mbar_ptr, blocksparse_tensors
+
+            num_reduce_threads = cute.arch.WARP_SIZE * len(self.reduce_warp_ids)
+            tidx = cute.arch.thread_idx()[0] % num_reduce_threads
+            warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx() % len(self.reduce_warp_ids))
+            is_tma_warp = warp_idx == 0
+            cta_rank_in_cluster = cute.arch.make_warp_uniform(cute.arch.block_idx_in_cluster())
+
+            tmem_load_atom = cute.make_copy_atom(
+                tcgen05.copy.Ld32x32bOp(tcgen05.copy.Repetition(self.dQ_reduce_ncol_t2r)), Float32
+            )
+            thr_copy_t2r = tcgen05.make_tmem_copy(tmem_load_atom, tdQtdQ).get_slice(tidx)
+            tdQtdQ_t2r = thr_copy_t2r.partition_S(tdQtdQ)
+            tdQcdQ = thr_mma_dQ.partition_C(cute.make_identity_tensor(self.mma_tiler_dsk[:2]))
+            tdQrdQ_t2r_shape = thr_copy_t2r.partition_D(tdQcdQ).shape
+            expected_reduce_stages_t2r = self.dQaccum_reduce_stage_t2r // self.cta_group_size
+            assert cute.size(tdQrdQ_t2r_shape, mode=[1]) == expected_reduce_stages_t2r, (
+                "dQaccum t2r reduce stage mismatch"
+            )
+            expected_reduce_stages = self.dQaccum_reduce_stage // self.cta_group_size
+            stage_offset = (
+                expected_reduce_stages * cta_rank_in_cluster if const_expr(self.use_2cta_instrs) else 0
+            )
+
+            thr_copy_dQaccum_r2s = copy_utils.tiled_copy_1d(
+                self.dqaccum_dtype, num_reduce_threads, num_copy_elems=128 // self.dqaccum_dtype.width
+            ).get_slice(tidx)
+            tdQsdQ = thr_copy_dQaccum_r2s.partition_D(sdQaccum)
+
+            tile_scheduler = TileSchedulerCls()
+            work_tile = tile_scheduler.initial_work_tile_info()
+            dQ_consumer_state = pipeline.make_pipeline_state(
+                cutlass.pipeline.PipelineUserType.Consumer, 1
+            )
+            dQ_tma_store_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer, self.sdQaccum_stage
+            )
+            while work_tile.is_valid_tile:
+                n_block, head_idx, batch_idx, _ = work_tile.tile_idx
+                n_block_cta_group = n_block // self.cta_group_size
+                seqlen = SeqlenInfoCls(batch_idx)
+                m_block_min, m_block_max = block_info.get_m_block_min_max(seqlen, n_block_cta_group)
+                if const_expr(not seqlen.has_cu_seqlens_q):
+                    mdQaccum_cur = mdQaccum[None, head_idx, batch_idx]
+                else:
+                    row_offset = sequence_row_offset(
+                        seqlen.offset_q, batch_idx, self.pack_factor, self.tile_m
+                    )
+                    mdQaccum_cur = cute.domain_offset(
+                        (row_offset * self.tile_hdim,), mdQaccum[None, head_idx]
+                    )
+                gdQaccum_ = cute.local_tile(mdQaccum_cur, (self.tile_m * self.tile_hdim,), (None,))
+                gdQaccum = cute.flat_divide(
+                    gdQaccum_, (self.tile_m * self.tile_hdim // self.dQaccum_reduce_stage,)
+                )
+
+                assert mdQ_semaphore is not None
+                mdQ_semaphore_cur = mdQ_semaphore[None, None, head_idx, batch_idx]
+
+                loop_count = m_block_max - m_block_min
+                process_tile = (
+                    const_expr(not self.is_local and not self.is_varlen_q) or m_block_min < m_block_max
+                )
+                for iter_idx in cutlass.range(loop_count, unroll=1):
+                    m_block = m_block_min + iter_idx
+                    pipeline_dQ.consumer_wait(dQ_consumer_state)
+                    tdQrdQ_t2r = cute.make_rmem_tensor(tdQrdQ_t2r_shape, Float32)
+                    cute.copy(thr_copy_t2r, tdQtdQ_t2r, tdQrdQ_t2r)
+                    cute.arch.fence_view_async_tmem_load()
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        pipeline_dQ.consumer_release(dQ_consumer_state)
+                    dQ_consumer_state.advance()
+
+                    if m_block_max > 0:
+                        m_block = cutlass.min(m_block, m_block_max - 1)
+                    gdQaccum_cur = gdQaccum[None, None, m_block]
+                    tdQrdQ_shape = (
+                        self.dQ_reduce_ncol,
+                        self.tile_hdim // self.cta_group_size // self.dQ_reduce_ncol,
+                    )
+                    tdQrdQ = cute.make_tensor(tdQrdQ_t2r.iterator, tdQrdQ_shape)
+
+                    for stage in cutlass.range_constexpr(cute.size(tdQrdQ, mode=[1])):
+                        smem_idx = dQ_tma_store_producer_state.index
+                        tdQsdQ_r2s = tdQsdQ[None, None, smem_idx]
+                        tdQrdQ_r2s = cute.make_tensor(tdQrdQ[None, stage].iterator, tdQsdQ_r2s.shape)
+                        cute.copy(thr_copy_dQaccum_r2s, tdQrdQ_r2s, tdQsdQ_r2s)
+                        cute.arch.fence_view_async_shared()
+                        if const_expr(stage == 0):
+                            lock_value = self._dq_semaphore_lock_value(
+                                iter_idx,
+                                Int32(0),
+                                None,
+                                None,
+                                None,
+                                block_info,
+                                seqlen,
+                                m_block,
+                                n_block_cta_group,
+                            )
+                            barrier.wait_eq(
+                                mdQ_semaphore_cur[(m_block, None)].iterator,
+                                tidx,
+                                cta_rank_in_cluster,
+                                lock_value,
+                            )
+                        self.reduce_sync_barrier.arrive_and_wait()
+                        if is_tma_warp:
+                            with cute.arch.elect_one():
+                                copy_utils.cpasync_reduce_bulk_add_f32(
+                                    sdQaccum[None, smem_idx].iterator,
+                                    gdQaccum_cur[None, stage + stage_offset].iterator,
+                                    self.tma_copy_bytes["dQ"],
+                                )
+                            cute.arch.cp_async_bulk_commit_group()
+                            # read=False waits for global visibility of the older stage (including m_block - 1's last
+                            # stage when stage == 0 here) before m_block - 1's semaphore is released below.
+                            cute.arch.cp_async_bulk_wait_group(self.sdQaccum_stage - 1, read=False)
+                        self.reduce_sync_barrier.arrive_and_wait()
+                        dQ_tma_store_producer_state.advance()
+
+                        if const_expr(stage == 0):  # noqa: SIM102
+                            if m_block > m_block_min:
+                                barrier.arrive_inc(
+                                    mdQ_semaphore_cur[(m_block - 1, None)].iterator,
+                                    tidx,
+                                    cta_rank_in_cluster,
+                                    1,
+                                )
+
+                if process_tile:
+                    if is_tma_warp:
+                        cute.arch.cp_async_bulk_wait_group(0, read=False)
+                    self.reduce_sync_barrier.arrive_and_wait()
+                    barrier.arrive_inc(
+                        mdQ_semaphore_cur[(m_block_max - 1, None)].iterator,
+                        tidx,
+                        cta_rank_in_cluster,
+                        1,
+                    )
+
+                tile_scheduler.advance_to_next_work()
+                work_tile = tile_scheduler.get_current_work()
+
+
+def _use_hd256_fused_bwd(
+    heads: int,
+    kv_heads: int,
+    seq: int,
+    *,
+    window_size: int | None,
+    is_varlen: bool,
+    max_seqlen: int | None,
+) -> bool:
+    """Route head_dim=256 backward to fused SM100 2CTA (``_HD256FusedBackwardSm100``) for packable GQA
+    (``qhead_per_kvhead >= 2`` dividing ``_HD256_M_BLOCK``) on sliding-window layers and short causal runs up to
+    ``_HD256_FUSED_CAUSAL_MAX_SEQ``. Packing keeps ``dK/dV`` in TMEM (zero fp32 dKV postprocess) and advances
+    ``m_block_min`` by ``>= 2`` per KV cluster so delayed semaphore release stays stall-free. MHA
+    (``qhead_per_kvhead == 1``), non-packable GQA, and long full-causal runs keep the atomic-free split 2CTA path."""
+    qhead_per_kvhead = heads // kv_heads
+    if qhead_per_kvhead <= 1 or _HD256_M_BLOCK % qhead_per_kvhead != 0:
+        return False
+    if window_size is not None:
+        return True
+    span = max_seqlen if (is_varlen and max_seqlen is not None) else seq
+    return span <= _HD256_FUSED_CAUSAL_MAX_SEQ
+
+
+def _build_hd256_fused_bwd_executable(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    dout: torch.Tensor,
+    dk: torch.Tensor,
+    dv: torch.Tensor,
+    lse_log2: torch.Tensor,
+    dpsum: torch.Tensor,
+    dq_accum: torch.Tensor,
+    dq_semaphore: torch.Tensor,
+    cu_seqlens: torch.Tensor | None,
+    cu_total_m_blocks_k: torch.Tensor | None,
+    bwd_tensormap_workspace: torch.Tensor | None,
+    *,
+    qhead_per_kvhead: int,
+    pack_gqa: bool,
+    is_causal: bool,
+    is_local: bool,
+    window_size_left: int | None,
+    window_size_right: int | None,
+    scale: float,
+):
+    current_stream = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
+    fa_bwd_obj = _HD256FusedBackwardSm100(
+        256,
+        256,
+        is_causal=is_causal,
+        is_local=is_local,
+        qhead_per_kvhead=qhead_per_kvhead,
+        tile_m=_HD256_M_BLOCK,
+        tile_n=_HD256_N_BLOCK,
+        cluster_size=_HD256_FUSED_CLUSTER_SIZE,
+        use_2cta_instrs=True,
+        deterministic=True,
+        spt=True,
+        pack_gqa=pack_gqa,
+    )
+    q_t, k_t, v_t, do_t, dk_t, dv_t = (to_cute_tensor(t) for t in (q, k, v, dout, dk, dv))
+    lse_t, dpsum_t, dq_acc_t = (to_cute_tensor(t) for t in (lse_log2, dpsum, dq_accum))
+    cu_t = to_cute_tensor(cu_seqlens, assumed_align=4) if cu_seqlens is not None else None
+    cu_m_t = to_cute_tensor(cu_total_m_blocks_k, assumed_align=4) if cu_total_m_blocks_k is not None else None
+    sem_t = convert_from_dlpack_leading_static(
+        dq_semaphore.detach(), leading_dim=3, alignment=4, stride_order=dq_semaphore.dim_order()
+    )
+    tmap_t = (
+        to_cute_tensor(bwd_tensormap_workspace, assumed_align=128, leading_dim=2)
+        if bwd_tensormap_workspace is not None
+        else None
+    )
+    return cute.compile(
+        fa_bwd_obj,
+        q_t,
+        k_t,
+        v_t,
+        do_t,
+        lse_t,
+        dpsum_t,
+        dq_acc_t,
+        dk_t,
+        dv_t,
+        float(scale),
+        cu_t,
+        cu_t,
+        None,
+        None,
+        window_size_left,
+        window_size_right,
+        sem_t,
+        None,
+        None,
+        AuxData(None, None),
+        None,
+        cu_m_t,
+        tmap_t,
+        current_stream,
+        options="--enable-tvm-ffi",
+    )
+
+
 def _bshd_view_or_contiguous(tensor: torch.Tensor, *, need_contiguous: bool) -> torch.Tensor:
     """View ``[B, H, S, D]`` as ``[B, S, H, D]`` with zero copy when ``D`` stays contiguous, copying only when
-    ``need_contiguous`` is required (e.g. flattening ``B * S`` for varlen) or ``stride(-1) != 1``."""
+    ``need_contiguous`` is required (e.g. flattening ``B * S`` for varlen with ``B > 1``) or ``stride(-1) != 1``."""
     bshd = tensor.transpose(1, 2)
     if need_contiguous or bshd.stride(-1) != 1:
         return bshd.contiguous()
     return bshd
+
+
+def _hd256_qkv_view(tensor: torch.Tensor, *, is_varlen: bool) -> torch.Tensor:
+    """View ``[B, H, S, D]`` as ``[B, S, H, D]`` (dense) or ``[B * S, H, D]`` (varlen), avoiding any copy when
+    ``D`` is contiguous and either dense or single-row packed varlen (``B == 1``)."""
+    batch, heads, seq, dim = tensor.shape
+    if is_varlen:
+        if batch == 1 and tensor.stride(-1) == 1:
+            return tensor.squeeze(0).transpose(0, 1)
+        return tensor.transpose(1, 2).contiguous().view(batch * seq, heads, dim)
+    return _bshd_view_or_contiguous(tensor, need_contiguous=False)
+
+
+def _hd256_bshd_view(tensor: torch.Tensor, *, is_varlen: bool) -> torch.Tensor:
+    """View ``[B, S, H, D]`` as ``[B, S, H, D]`` (dense) or ``[B * S, H, D]`` (varlen) with zero copy when ``B == 1``
+    and ``stride(-1) == 1``."""
+    batch, seq, heads, dim = tensor.shape
+    if is_varlen:
+        if batch == 1 and tensor.stride(-1) == 1:
+            return tensor.squeeze(0)
+        return tensor.contiguous().view(batch * seq, heads, dim)
+    return tensor if tensor.stride(-1) == 1 else tensor.contiguous()
 
 
 def _hd256_forward(
@@ -665,17 +1004,10 @@ def _hd256_forward(
     max_seqlen: int | None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     batch, heads, seq, dim = query.shape
-    kv_heads = key.shape[1]
     is_varlen = cu_seqlens is not None
-    q_bshd = _bshd_view_or_contiguous(query, need_contiguous=is_varlen)
-    k_bshd = _bshd_view_or_contiguous(key, need_contiguous=is_varlen)
-    v_bshd = _bshd_view_or_contiguous(value, need_contiguous=is_varlen)
-    if is_varlen:
-        q_in = q_bshd.view(batch * seq, heads, dim)
-        k_in = k_bshd.view(batch * seq, kv_heads, dim)
-        v_in = v_bshd.view(batch * seq, kv_heads, dim)
-    else:
-        q_in, k_in, v_in = q_bshd, k_bshd, v_bshd
+    q_in = _hd256_qkv_view(query, is_varlen=is_varlen)
+    k_in = _hd256_qkv_view(key, is_varlen=is_varlen)
+    v_in = _hd256_qkv_view(value, is_varlen=is_varlen)
 
     eff_local = window_size is not None and (is_varlen or seq > window_size)
     wl = (window_size - 1) if eff_local else None
@@ -695,6 +1027,240 @@ def _hd256_forward(
         return_lse=True,
     )[:2]
     return out.view(batch, seq, heads, dim), lse
+
+
+def _hd256_fused_backward(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    output: torch.Tensor,
+    grad_output: torch.Tensor,
+    lse: torch.Tensor,
+    *,
+    scale: float,
+    window_size: int | None,
+    cu_seqlens: torch.Tensor | None,
+    max_seqlen: int | None,
+    needs_q: bool,
+    needs_k: bool,
+    needs_v: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+    batch, heads, seq, dim = query.shape
+    kv_heads = key.shape[1]
+    qhead_per_kvhead = heads // kv_heads
+    pack_gqa = qhead_per_kvhead > 1
+    scratch_heads = kv_heads if pack_gqa else heads
+    rows_per_token = qhead_per_kvhead if pack_gqa else 1
+    is_varlen = cu_seqlens is not None
+    device = query.device
+    device_idx = device.index if device.index is not None else torch.cuda.current_device()
+    arch = _device_arch(device_idx)
+    cute_dtype = torch2cute_dtype_map[query.dtype]
+
+    q_in = _hd256_qkv_view(query, is_varlen=is_varlen)
+    k_in = _hd256_qkv_view(key, is_varlen=is_varlen)
+    v_in = _hd256_qkv_view(value, is_varlen=is_varlen)
+    o_in = _hd256_bshd_view(output, is_varlen=is_varlen)
+    do_in = _hd256_bshd_view(grad_output, is_varlen=is_varlen)
+
+    if is_varlen:
+        total = batch * seq
+        num_seqs = int(cu_seqlens.shape[0] - 1)
+        span = int(max_seqlen) if max_seqlen is not None else total
+        if batch == 1:
+            dq_out = torch.empty(1, heads, seq, dim, dtype=query.dtype, device=device) if needs_q else None
+            dk_out = torch.empty(1, kv_heads, seq, dim, dtype=key.dtype, device=device)
+            dv_out = torch.empty(1, kv_heads, seq, dim, dtype=value.dtype, device=device)
+            dq_in = dq_out.squeeze(0).transpose(0, 1) if dq_out is not None else None
+            dk_in = dk_out.squeeze(0).transpose(0, 1)
+            dv_in = dv_out.squeeze(0).transpose(0, 1)
+        else:
+            dq_out = dk_out = dv_out = None
+            dq_in = torch.empty(total, heads, dim, dtype=query.dtype, device=device) if needs_q else None
+            dk_in = torch.empty(total, kv_heads, dim, dtype=key.dtype, device=device)
+            dv_in = torch.empty(total, kv_heads, dim, dtype=value.dtype, device=device)
+        total_q_rows_padded = (
+            (total * rows_per_token + cu_seqlens.shape[0] * _HD256_M_BLOCK - 1) // _HD256_M_BLOCK * _HD256_M_BLOCK
+        )
+        scratch_shape = (scratch_heads, total_q_rows_padded)
+        seqlen_q_rows_rounded = (span * rows_per_token + _HD256_M_BLOCK - 1) // _HD256_M_BLOCK * _HD256_M_BLOCK
+        seqlen_k_rounded = (span + _HD256_N_BLOCK - 1) // _HD256_N_BLOCK * _HD256_N_BLOCK
+        if (seqlen_k_rounded // _HD256_N_BLOCK) % _HD256_FUSED_CLUSTER_SIZE != 0:
+            seqlen_k_rounded += _HD256_N_BLOCK
+        n_blocks_bound = total // _HD256_N_BLOCK + 2 * num_seqs + 1
+        n_ctas = max(n_blocks_bound * heads * 2, 2 * _device_sm_count(device_idx)) + 8
+        bwd_tensormap_workspace = torch.empty((n_ctas, 3, 16), dtype=torch.int64, device=device)
+    else:
+        num_seqs = batch
+        span = seq
+        dq_out = torch.empty(batch, heads, seq, dim, dtype=query.dtype, device=device) if needs_q else None
+        dk_out = torch.empty(batch, kv_heads, seq, dim, dtype=key.dtype, device=device)
+        dv_out = torch.empty(batch, kv_heads, seq, dim, dtype=value.dtype, device=device)
+        dq_in = dq_out.transpose(1, 2) if dq_out is not None else None
+        dk_in = dk_out.transpose(1, 2)
+        dv_in = dv_out.transpose(1, 2)
+        seqlen_q_rows_rounded = (seq * rows_per_token + _HD256_M_BLOCK - 1) // _HD256_M_BLOCK * _HD256_M_BLOCK
+        seqlen_k_rounded = (seq + _HD256_N_BLOCK - 1) // _HD256_N_BLOCK * _HD256_N_BLOCK
+        if (seqlen_k_rounded // _HD256_N_BLOCK) % _HD256_FUSED_CLUSTER_SIZE != 0:
+            seqlen_k_rounded += _HD256_N_BLOCK
+        scratch_shape = (batch, scratch_heads, seqlen_q_rows_rounded)
+        bwd_tensormap_workspace = None
+
+    dq_accum = torch.empty(*scratch_shape[:-1], scratch_shape[-1] * dim, dtype=torch.float32, device=device)
+    dpsum = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
+    lse_log2 = torch.empty(*scratch_shape, dtype=torch.float32, device=device)
+    dq_semaphore = torch.zeros(
+        num_seqs,
+        scratch_heads,
+        seqlen_q_rows_rounded // _HD256_M_BLOCK,
+        _HD256_FUSED_CLUSTER_SIZE,
+        dtype=torch.int32,
+        device=device,
+    )
+
+    cu_total_m_blocks_q = None
+    cu_total_m_blocks_k = None
+    if is_varlen and num_seqs > BIN_BATCH_SEARCH_THRESH:
+        cu_total_m_blocks_q, _ = _compute_tile_cumsum(
+            cu_seqlens=cu_seqlens,
+            tile_size=_HD256_M_BLOCK,
+            qhead_per_kvhead=qhead_per_kvhead,
+            pack_gqa=pack_gqa,
+        )
+        cu_total_m_blocks_k, _ = _compute_tile_cumsum(
+            cu_seqlens=cu_seqlens,
+            tile_size=_HD256_N_BLOCK,
+            cluster_shape_m=_HD256_FUSED_CLUSTER_SIZE,
+        )
+
+    _bwd_preprocess(
+        o_in,
+        do_in,
+        dpsum,
+        lse,
+        lse_log2,
+        dq_accum,
+        cu_seqlens,
+        None,
+        None,
+        cute_dtype,
+        dim,
+        dim,
+        _HD256_M_BLOCK,
+        pack_gqa=PackGQA.PACKED_ROW_OUTPUTS if pack_gqa else PackGQA.OFF,
+        qhead_per_kvhead=qhead_per_kvhead if pack_gqa else 1,
+        nheads_kv=kv_heads if pack_gqa else 1,
+        cu_total_m_blocks=cu_total_m_blocks_q,
+        fake_mode=False,
+    )
+
+    eff_local = window_size is not None and (is_varlen or seq > window_size)
+    is_causal = not eff_local
+    wl = (window_size - 1) if eff_local else None
+    wr = 0 if eff_local else None
+
+    single_q_block = (seqlen_q_rows_rounded // _HD256_M_BLOCK) == 1
+    single_k_block = (seqlen_k_rounded // _HD256_N_BLOCK) == 1
+    orders = tuple(t.dim_order() for t in (q_in, k_in, v_in, do_in, dk_in, dv_in))
+    bcast = tuple(get_broadcast_dims(t) for t in (q_in, k_in, v_in, do_in, dq_semaphore))
+    cache_key = (
+        arch,
+        query.dtype,
+        qhead_per_kvhead,
+        pack_gqa,
+        is_causal,
+        eff_local,
+        is_varlen,
+        single_q_block,
+        single_k_block,
+        cu_total_m_blocks_k is not None,
+        bcast,
+        orders,
+    )
+    exe = _hd256_fused_bwd_cache.get(cache_key)
+    if exe is None:
+        exe = _build_hd256_fused_bwd_executable(
+            q_in,
+            k_in,
+            v_in,
+            do_in,
+            dk_in,
+            dv_in,
+            lse_log2,
+            dpsum,
+            dq_accum,
+            dq_semaphore,
+            cu_seqlens,
+            cu_total_m_blocks_k,
+            bwd_tensormap_workspace,
+            qhead_per_kvhead=qhead_per_kvhead,
+            pack_gqa=pack_gqa,
+            is_causal=is_causal,
+            is_local=eff_local,
+            window_size_left=wl,
+            window_size_right=wr,
+            scale=scale,
+        )
+        _hd256_fused_bwd_cache[cache_key] = exe
+
+    exe(
+        q_in.detach(),
+        k_in.detach(),
+        v_in.detach(),
+        do_in.detach(),
+        lse_log2,
+        dpsum,
+        dq_accum,
+        dk_in,
+        dv_in,
+        float(scale),
+        cu_seqlens,
+        cu_seqlens,
+        None,
+        None,
+        wl,
+        wr,
+        dq_semaphore,
+        None,
+        None,
+        AuxData(None, None),
+        None,
+        cu_total_m_blocks_k,
+        bwd_tensormap_workspace,
+    )
+
+    if needs_q:
+        dq_accum_order, _ = FlashAttentionBackwardSm100.accum_tile_orders(True, _HD256_N_BLOCK)
+        _bwd_postprocess_convert(
+            dq_accum,
+            dq_in,
+            scale,
+            cu_seqlens,
+            None,
+            arch,
+            cute_dtype,
+            dim,
+            _HD256_M_BLOCK,
+            128,
+            1,
+            False,
+            use_2cta_instrs=True,
+            cluster_size=1,
+            accum_order=dq_accum_order,
+            cu_total_m_blocks=cu_total_m_blocks_q,
+            fake_mode=False,
+            pack_factor=rows_per_token,
+        )
+
+    if is_varlen and batch > 1:
+        grad_q = dq_in.view(batch, seq, heads, dim).transpose(1, 2).contiguous() if needs_q else None
+        grad_k = dk_in.view(batch, seq, kv_heads, dim).transpose(1, 2).contiguous() if needs_k else None
+        grad_v = dv_in.view(batch, seq, kv_heads, dim).transpose(1, 2).contiguous() if needs_v else None
+    else:
+        grad_q = dq_out if needs_q else None
+        grad_k = dk_out if needs_k else None
+        grad_v = dv_out if needs_v else None
+    return grad_q, grad_k, grad_v
 
 
 def _hd256_backward(
@@ -717,28 +1283,50 @@ def _hd256_backward(
     kv_heads = key.shape[1]
     is_varlen = cu_seqlens is not None
 
-    q_bshd = _bshd_view_or_contiguous(query, need_contiguous=is_varlen)
-    k_bshd = _bshd_view_or_contiguous(key, need_contiguous=is_varlen)
-    v_bshd = _bshd_view_or_contiguous(value, need_contiguous=is_varlen)
-    out_c = output if (not is_varlen and output.stride(-1) == 1) else output.contiguous()
-    do_c = grad_output if (not is_varlen and grad_output.stride(-1) == 1) else grad_output.contiguous()
+    if _use_hd256_fused_bwd(
+        heads, kv_heads, seq, window_size=window_size, is_varlen=is_varlen, max_seqlen=max_seqlen
+    ):
+        return _hd256_fused_backward(
+            query,
+            key,
+            value,
+            output,
+            grad_output,
+            lse,
+            scale=scale,
+            window_size=window_size,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_seqlen,
+            needs_q=needs_q,
+            needs_k=needs_k,
+            needs_v=needs_v,
+        )
+
+    q_in = _hd256_qkv_view(query, is_varlen=is_varlen)
+    k_in = _hd256_qkv_view(key, is_varlen=is_varlen)
+    v_in = _hd256_qkv_view(value, is_varlen=is_varlen)
+    o_in = _hd256_bshd_view(output, is_varlen=is_varlen)
+    do_in = _hd256_bshd_view(grad_output, is_varlen=is_varlen)
+
     if is_varlen:
         total = batch * seq
-        q_in = q_bshd.view(total, heads, dim)
-        k_in = k_bshd.view(total, kv_heads, dim)
-        v_in = v_bshd.view(total, kv_heads, dim)
-        o_in = out_c.view(total, heads, dim)
-        do_in = do_c.view(total, heads, dim)
-        dq_in = torch.empty_like(q_in)
-        dk_in = torch.empty_like(k_in)
-        dv_in = torch.empty_like(v_in)
-        dq_out = dk_out = dv_out = None
+        if batch == 1:
+            dq_out = torch.empty(1, heads, seq, dim, dtype=query.dtype, device=query.device)
+            dk_out = torch.empty(1, kv_heads, seq, dim, dtype=key.dtype, device=key.device)
+            dv_out = torch.empty(1, kv_heads, seq, dim, dtype=value.dtype, device=value.device)
+            dq_in = dq_out.squeeze(0).transpose(0, 1)
+            dk_in = dk_out.squeeze(0).transpose(0, 1)
+            dv_in = dv_out.squeeze(0).transpose(0, 1)
+        else:
+            dq_in = torch.empty_like(q_in)
+            dk_in = torch.empty_like(k_in)
+            dv_in = torch.empty_like(v_in)
+            dq_out = dk_out = dv_out = None
         num_docs = cu_seqlens.shape[0] - 1
         total_padded = total + num_docs * _HD256_M_BLOCK
         dpsum = torch.empty(heads, total_padded, dtype=torch.float32, device=query.device)
         lse_log2 = torch.empty(heads, total_padded, dtype=torch.float32, device=query.device)
     else:
-        q_in, k_in, v_in, o_in, do_in = q_bshd, k_bshd, v_bshd, out_c, do_c
         # Allocate directly in [B, H, S, D] so the kernel writes the final grad layout with zero transpose copy.
         dq_out = torch.empty(batch, heads, seq, dim, dtype=query.dtype, device=query.device)
         dk_out = torch.empty(batch, kv_heads, seq, dim, dtype=key.dtype, device=key.device)
@@ -812,7 +1400,7 @@ def _hd256_backward(
         max_seqlen if is_varlen else None,
     )
 
-    if is_varlen:
+    if is_varlen and batch > 1:
         grad_q = dq_in.view(batch, seq, heads, dim).transpose(1, 2).contiguous() if needs_q else None
         grad_k = dk_in.view(batch, seq, kv_heads, dim).transpose(1, 2).contiguous() if needs_k else None
         grad_v = dv_in.view(batch, seq, kv_heads, dim).transpose(1, 2).contiguous() if needs_v else None
