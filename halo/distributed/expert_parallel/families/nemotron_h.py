@@ -8,7 +8,14 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
-from halo.kernels.fused_relu2 import FusedRelu2, fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.fused_relu2 import (
+    FusedRelu2,
+    fused_relu2,
+    fused_relu2_enabled,
+    fused_relu2_linear,
+    is_relu2_activation,
+    warm_relu2_linear,
+)
 from halo.kernels.moe_router import (
     bf16_to_fp32_linear,
     fused_moe_router_enabled,
@@ -89,7 +96,30 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_fused_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
         if self._supports_fused_down_unpermute(device):
             self._warm_fused_relu2_down_unpermute(device, dtype)
+        if getattr(self, self._shared_expert_attr, None) is not None and fused_relu2_enabled():
+            warm_relu2_linear(device=device, dtype=dtype)
         self._warm_fused_router(device, dtype)
+
+    @staticmethod
+    def _can_fuse_shared_relu2_linear(shared: nn.Module, hidden_states: torch.Tensor) -> bool:
+        down = getattr(shared, "down_proj", None)
+        return (
+            hidden_states.is_cuda
+            and fused_relu2_enabled()
+            and hasattr(shared, "up_proj")
+            and isinstance(getattr(shared, "act_fn", None), FusedRelu2)
+            and type(down) is nn.Linear
+            and not down._forward_pre_hooks
+            and not down._forward_hooks
+            and not shared._forward_pre_hooks
+            and not shared._forward_hooks
+        )
+
+    def _shared_expert_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        shared = getattr(self, self._shared_expert_attr)
+        if self._can_fuse_shared_relu2_linear(shared, hidden_states):
+            return fused_relu2_linear(shared.up_proj(hidden_states), shared.down_proj.weight, shared.down_proj.bias)
+        return shared(hidden_states)
 
     def _compute_experts_grouped_fused(
         self,

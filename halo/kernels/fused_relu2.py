@@ -93,6 +93,26 @@ def _relu2_bwd_kernel(x_ptr, dout_ptr, dx_ptr, n_elements, BLOCK_SIZE: tl.conste
         tl.store((dx_ptr + base) + offs, dx, mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_elements"])
+def _relu2_bwd_recompute_kernel(x_ptr, dout_ptr, dx_ptr, act_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    n_el = n_elements.to(tl.int64)
+    base = tl.program_id(0).to(tl.int64) * BLOCK_SIZE
+    offs = tl.arange(0, BLOCK_SIZE)
+    if base + BLOCK_SIZE <= n_el:
+        x = tl.load((x_ptr + base) + offs, eviction_policy="evict_first").to(tl.float32)
+        dout = tl.load((dout_ptr + base) + offs).to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store((act_ptr + base) + offs, r * r)
+        tl.store((dx_ptr + base) + offs, tl.where(x > 0.0, 2.0 * x * dout, 0.0))
+    else:
+        mask = offs < (n_el - base)
+        x = tl.load((x_ptr + base) + offs, mask=mask, eviction_policy="evict_first").to(tl.float32)
+        dout = tl.load((dout_ptr + base) + offs, mask=mask).to(tl.float32)
+        r = tl.maximum(x, 0.0)
+        tl.store((act_ptr + base) + offs, r * r, mask=mask)
+        tl.store((dx_ptr + base) + offs, tl.where(x > 0.0, 2.0 * x * dout, 0.0), mask=mask)
+
+
 # Runtime flags stay unspecialized so the one binary warmed before dispatch serves every grad combination and row count.
 @triton.jit(do_not_specialize=["write_up_grad", "weight_grad", "write_h_weighted"])
 def _relu2_bwd_weighted_kernel(
@@ -164,6 +184,118 @@ def _relu2_forward_cuda(x: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _relu2_bwd_recompute_cuda(
+    x_contig: torch.Tensor, grad_act_contig: torch.Tensor, *, inplace_dx: bool = False
+) -> tuple[torch.Tensor, torch.Tensor]:
+    act = torch.empty_like(x_contig)
+    dx = grad_act_contig if inplace_dx else torch.empty_like(x_contig)
+    n_elements = x_contig.numel()
+    if n_elements > 0:
+        grid = (triton.cdiv(n_elements, _RELU2_BLOCK_SIZE),)
+        _relu2_bwd_recompute_kernel[grid](
+            x_contig,
+            grad_act_contig,
+            dx,
+            act,
+            n_elements,
+            BLOCK_SIZE=_RELU2_BLOCK_SIZE,
+            num_warps=_RELU2_NUM_WARPS,
+        )
+    return dx, act
+
+
+class _FusedRelu2Linear(torch.autograd.Function):
+    """Fused ``F.linear(relu2(up_out), down_weight, down_bias)``: drops ``relu2(up_out)`` from saved activations and
+    recomputes it alongside ``grad_up_out`` in one Triton pass during backward."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        up_out: torch.Tensor,
+        down_weight: torch.Tensor,
+        down_bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if torch.is_autocast_enabled("cuda"):
+            compute_dtype = torch.get_autocast_dtype("cuda")
+            up_c = up_out.to(compute_dtype)
+            w_c = down_weight.to(compute_dtype)
+            b_c = down_bias.to(compute_dtype) if down_bias is not None else None
+        else:
+            compute_dtype = up_out.dtype
+            up_c = up_out
+            w_c = down_weight
+            b_c = down_bias
+
+        act = _relu2_forward_cuda(up_c)
+        out = F.linear(act, w_c, b_c)
+
+        needs_up, needs_w, _ = ctx.needs_input_grad
+        ctx.save_for_backward(
+            up_out if (needs_up or needs_w) else None,
+            down_weight if needs_up else None,
+        )
+        ctx.compute_dtype = compute_dtype
+        ctx.up_shape = up_out.shape
+        ctx.up_dtype = up_out.dtype
+        ctx.weight_shape = down_weight.shape
+        ctx.weight_dtype = down_weight.dtype
+        ctx.has_bias = down_bias is not None
+        ctx.bias_dtype = down_bias.dtype if down_bias is not None else None
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        up_out, down_weight = ctx.saved_tensors
+        needs_up, needs_w, needs_b = ctx.needs_input_grad
+        out_features = ctx.weight_shape[0]
+
+        g_2d = grad_out.to(ctx.compute_dtype).reshape(-1, out_features)
+        n_rows = g_2d.shape[0]
+        grad_bias = g_2d.sum(dim=0).to(ctx.bias_dtype) if (needs_b and ctx.has_bias) else None
+
+        if n_rows == 0:
+            grad_up = torch.empty(ctx.up_shape, device=grad_out.device, dtype=ctx.up_dtype) if needs_up else None
+            grad_w = (
+                torch.zeros(ctx.weight_shape, device=grad_out.device, dtype=ctx.weight_dtype) if needs_w else None
+            )
+            return grad_up, grad_w, grad_bias
+
+        grad_up = None
+        grad_w = None
+        if needs_up or needs_w:
+            up_2d = up_out.to(ctx.compute_dtype).reshape(n_rows, ctx.weight_shape[1]).contiguous()
+            if needs_up and needs_w:
+                grad_act = g_2d @ down_weight.to(ctx.compute_dtype)
+                if not grad_act.is_contiguous():
+                    grad_act = grad_act.contiguous()
+                dx_2d, act_2d = _relu2_bwd_recompute_cuda(up_2d, grad_act, inplace_dx=True)
+                grad_w = (g_2d.t() @ act_2d).to(ctx.weight_dtype)
+                del act_2d
+                grad_up = dx_2d.to(ctx.up_dtype).view(ctx.up_shape)
+            elif needs_up:
+                grad_act = g_2d @ down_weight.to(ctx.compute_dtype)
+                if not grad_act.is_contiguous():
+                    grad_act = grad_act.contiguous()
+                n_elements = up_2d.numel()
+                if n_elements > 0:
+                    grid = (triton.cdiv(n_elements, _RELU2_BLOCK_SIZE),)
+                    _relu2_bwd_kernel[grid](
+                        up_2d,
+                        grad_act,
+                        grad_act,
+                        n_elements,
+                        BLOCK_SIZE=_RELU2_BLOCK_SIZE,
+                        num_warps=_RELU2_NUM_WARPS,
+                    )
+                grad_up = grad_act.to(ctx.up_dtype).view(ctx.up_shape)
+            else:
+                act_2d = _relu2_forward_cuda(up_2d)
+                grad_w = (g_2d.t() @ act_2d).to(ctx.weight_dtype)
+                del act_2d
+
+        return grad_up, grad_w, grad_bias
+
+
 class _FusedRelu2(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x: torch.Tensor) -> torch.Tensor:
@@ -197,6 +329,16 @@ def fused_relu2(x: torch.Tensor) -> torch.Tensor:
     if x.is_cuda and fused_relu2_enabled():
         return _FusedRelu2.apply(x)
     return relu2_eager(x)
+
+
+def fused_relu2_linear(
+    up_out: torch.Tensor, down_weight: torch.Tensor, down_bias: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Fused ``F.linear(relu2(up_out), down_weight, down_bias)`` dropping ``relu2(up_out)`` from saved activations on
+    CUDA; eager fallback off CUDA or when ``HALO_FUSED_RELU2=0``."""
+    if up_out.is_cuda and fused_relu2_enabled():
+        return _FusedRelu2Linear.apply(up_out, down_weight, down_bias)
+    return F.linear(relu2_eager(up_out), down_weight, down_bias)
 
 
 class FusedRelu2(nn.Module):
@@ -273,3 +415,12 @@ def warm_relu2_bwd_weighted(num_rows: int, width: int, *, device: torch.device, 
     u = torch.zeros((num_rows, width), device=device, dtype=dtype)
     weights = torch.zeros((num_rows,), device=device, dtype=dtype)
     relu2_bwd_weighted(up, u, weights, dup)
+
+
+def warm_relu2_linear(*, device: torch.device, dtype: torch.dtype) -> None:
+    """Precompile :func:`_relu2_bwd_recompute_kernel` (shape-agnostic) ahead of the first EP dispatch."""
+    if device.type != "cuda" or not fused_relu2_enabled():
+        return
+    x = torch.zeros((16,), device=device, dtype=dtype)
+    dout = torch.zeros((16,), device=device, dtype=dtype)
+    _relu2_bwd_recompute_cuda(x, dout, inplace_dx=True)

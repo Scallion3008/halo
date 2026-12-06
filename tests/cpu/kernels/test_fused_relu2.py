@@ -16,6 +16,7 @@ from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoEL
 from halo.kernels.fused_relu2 import (
     FusedRelu2,
     fused_relu2,
+    fused_relu2_linear,
     is_relu2_activation,
     relu2_bwd_weighted,
     relu2_eager,
@@ -180,6 +181,39 @@ def test_ep_nemotron_h_shared_experts_uses_fused_relu2_with_no_extra_params():
     ep_out = ep_layer.shared_experts(x)
     assert torch.equal(ep_out, ref_out)
     assert isinstance(ep_layer.shared_experts.act_fn, nn.Module)
+
+    # Guard checks: CPU inputs, non-plain nn.Linear subclasses (LoRA), and forward hooks must decline fusion.
+    assert EPNemotronHMoELayer._can_fuse_shared_relu2_linear(ep_layer.shared_experts, x) is False
+    handle = ep_layer.shared_experts.down_proj.register_forward_hook(lambda _m, _i, o: o)
+    try:
+        assert ep_layer.shared_experts.down_proj._forward_hooks
+        assert EPNemotronHMoELayer._can_fuse_shared_relu2_linear(ep_layer.shared_experts, x) is False
+    finally:
+        handle.remove()
+
+
+def test_fused_relu2_linear_cpu_matches_eager_fwd_and_bwd():
+    torch.manual_seed(11)
+    for use_bias in (False, True):
+        up = torch.randn(2, 7, 24, dtype=torch.float32) * 2.0
+        w = torch.randn(16, 24, dtype=torch.float32) * 0.1
+        b = torch.randn(16, dtype=torch.float32) * 0.1 if use_bias else None
+        grad = torch.randn(2, 7, 16, dtype=torch.float32)
+
+        u1, w1 = up.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        b1 = b.clone().requires_grad_(True) if b is not None else None
+        u2, w2 = up.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        b2 = b.clone().requires_grad_(True) if b is not None else None
+
+        o1 = fused_relu2_linear(u1, w1, b1)
+        o2 = F.linear(relu2_eager(u2), w2, b2)
+        assert torch.equal(o1, o2)
+        o1.backward(grad)
+        o2.backward(grad)
+        assert torch.equal(u1.grad, u2.grad)
+        assert torch.equal(w1.grad, w2.grad)
+        if use_bias:
+            assert torch.equal(b1.grad, b2.grad)
 
 
 if __name__ == "__main__":
