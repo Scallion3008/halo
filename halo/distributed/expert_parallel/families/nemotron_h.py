@@ -6,10 +6,16 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
 from halo.kernels.fused_relu2 import FusedRelu2, fused_relu2, fused_relu2_enabled, is_relu2_activation
+from halo.kernels.moe_router import (
+    bf16_to_fp32_linear,
+    fused_moe_router_enabled,
+    fused_sigmoid_topk_router,
+    supports_fused_sigmoid_topk,
+    warm_sigmoid_topk_kernels,
+)
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -63,9 +69,27 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
             and type(self)._glu_ffn is EPNemotronHMoELayer._glu_ffn
         )
 
+    def _warm_fused_router(self, device: torch.device, dtype: torch.dtype) -> None:
+        if (
+            device.type == "cuda"
+            and fused_moe_router_enabled()
+            and self.n_group == 1
+            and supports_fused_sigmoid_topk(self.num_experts, self.top_k)
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+        ):
+            split_bf16 = dtype == torch.bfloat16 and self.gate.weight.dtype == torch.bfloat16
+            warm_sigmoid_topk_kernels(
+                self.num_experts,
+                self.top_k,
+                device=device,
+                split_bf16=split_bf16,
+                hidden_dim=self.gate.weight.shape[1] if split_bf16 else None,
+            )
+
     def _warm_fused_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
         if self._supports_fused_down_unpermute(device):
             self._warm_fused_relu2_down_unpermute(device, dtype)
+        self._warm_fused_router(device, dtype)
 
     def _compute_experts_grouped_fused(
         self,
@@ -89,10 +113,32 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._expert_activation(gate_up)
 
+    def _can_use_fused_router(self, flat: torch.Tensor) -> bool:
+        return (
+            self._can_use_fused_sigmoid_routing(flat)
+            and flat.dtype == torch.bfloat16
+            and self.gate.weight.dtype == torch.bfloat16
+            and type(self)._router_logits is EPNemotronHMoELayer._router_logits
+            and type(self).route_tokens_to_experts is EPGroupLimitedMoELayerBase.route_tokens_to_experts
+        )
+
+    def _route_hidden_states(self, flat: torch.Tensor, **kwargs) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._can_use_fused_router(flat):
+            bias = self._resolve_selection_bias(flat)
+            return fused_sigmoid_topk_router(
+                flat,
+                self.gate.weight,
+                bias,
+                top_k=self.top_k,
+                norm_topk_prob=self.norm_topk_prob,
+                scaling_factor=self.routed_scaling_factor,
+                eps=self._TOPK_WEIGHT_NORM_EPS,
+            )
+        return super()._route_hidden_states(flat, **kwargs)
+
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
-        with torch.amp.autocast("cuda", enabled=False):
-            return F.linear(flat.float(), self.gate.weight.float())
+        return bf16_to_fp32_linear(flat, self.gate.weight)
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
