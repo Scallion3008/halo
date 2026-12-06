@@ -3,6 +3,8 @@ rejects (``"Invalid strides/sizes, got [0, 0, 0]"``) and offsets cast to the int
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 from torch.autograd import Function
@@ -66,7 +68,16 @@ class _GatherGroupedMMFunction(Function):
     saves the smaller ``tokens`` buffer and re-gathers it in backward for ``grad_weight``."""
 
     @staticmethod
-    def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs):
+    def forward(
+        ctx,
+        tokens,
+        weight,
+        sorted_token_idx,
+        inv_map,
+        offs,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+    ):
         if offs is not None:
             offs = offs.to(torch.int32)
         sorted_tokens = gather_rows(tokens, sorted_token_idx)
@@ -79,6 +90,8 @@ class _GatherGroupedMMFunction(Function):
             inv_map if needs_tokens else None,
             offs,
         )
+        ctx.out_padded_hidden = out_padded_hidden
+        ctx.on_padded_buf = on_padded_buf
         return out
 
     @staticmethod
@@ -89,12 +102,17 @@ class _GatherGroupedMMFunction(Function):
         grad_tokens = None
         if needs_tokens:
             grad_sorted = F.grouped_mm(grad_output, weight.transpose(-2, -1), offs=offs)
-            grad_tokens = gather_reduce_rows(grad_sorted, inv_map)
+            grad_tokens = gather_reduce_rows(
+                grad_sorted,
+                inv_map,
+                out_padded_hidden=ctx.out_padded_hidden,
+                on_padded_buf=ctx.on_padded_buf,
+            )
         grad_weight = None
         if needs_weight:
             sorted_tokens = gather_rows(tokens, sorted_token_idx)
             grad_weight = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_output, offs=offs)
-        return grad_tokens, grad_weight, None, None, None
+        return (grad_tokens, grad_weight, *(None,) * (len(ctx.needs_input_grad) - 2))
 
 
 class _GatherDualGroupedMMFunction(Function):
@@ -103,7 +121,17 @@ class _GatherDualGroupedMMFunction(Function):
     gradient."""
 
     @staticmethod
-    def forward(ctx, tokens, gate_weight, up_weight, sorted_token_idx, inv_map, offs):
+    def forward(
+        ctx,
+        tokens,
+        gate_weight,
+        up_weight,
+        sorted_token_idx,
+        inv_map,
+        offs,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+    ):
         if offs is not None:
             offs = offs.to(torch.int32)
         sorted_tokens = gather_rows(tokens, sorted_token_idx)
@@ -119,6 +147,8 @@ class _GatherDualGroupedMMFunction(Function):
             inv_map if needs_tokens else None,
             offs,
         )
+        ctx.out_padded_hidden = out_padded_hidden
+        ctx.on_padded_buf = on_padded_buf
         return gate, up
 
     @staticmethod
@@ -138,7 +168,12 @@ class _GatherDualGroupedMMFunction(Function):
                 grad_sorted_up = F.grouped_mm(grad_up, up_weight.transpose(-2, -1), offs=offs)
                 grad_sorted = grad_sorted_up if grad_sorted is None else grad_sorted + grad_sorted_up
             if grad_sorted is not None:
-                grad_tokens = gather_reduce_rows(grad_sorted, inv_map)
+                grad_tokens = gather_reduce_rows(
+                    grad_sorted,
+                    inv_map,
+                    out_padded_hidden=ctx.out_padded_hidden,
+                    on_padded_buf=ctx.on_padded_buf,
+                )
         grad_gate_w = None
         grad_up_w = None
         if (needs_gate_w and grad_gate is not None) or (needs_up_w and grad_up is not None):
@@ -147,7 +182,7 @@ class _GatherDualGroupedMMFunction(Function):
                 grad_gate_w = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_gate, offs=offs)
             if needs_up_w and grad_up is not None:
                 grad_up_w = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_up, offs=offs)
-        return grad_tokens, grad_gate_w, grad_up_w, None, None, None
+        return (grad_tokens, grad_gate_w, grad_up_w, *(None,) * (len(ctx.needs_input_grad) - 3))
 
 
 def grouped_mm(mat_a, mat_b, *, offs=None):
@@ -161,8 +196,12 @@ def gather_grouped_mm(
     inv_map: torch.Tensor,
     *,
     offs: torch.Tensor | None = None,
+    out_padded_hidden: int | None = None,
+    on_padded_buf: Callable[[torch.Tensor], None] | None = None,
 ) -> torch.Tensor:
-    return _GatherGroupedMMFunction.apply(tokens, weight, sorted_token_idx, inv_map, offs)
+    return _GatherGroupedMMFunction.apply(
+        tokens, weight, sorted_token_idx, inv_map, offs, out_padded_hidden, on_padded_buf
+    )
 
 
 def gather_dual_grouped_mm(
@@ -173,5 +212,9 @@ def gather_dual_grouped_mm(
     inv_map: torch.Tensor,
     *,
     offs: torch.Tensor | None = None,
+    out_padded_hidden: int | None = None,
+    on_padded_buf: Callable[[torch.Tensor], None] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _GatherDualGroupedMMFunction.apply(tokens, gate_weight, up_weight, sorted_token_idx, inv_map, offs)
+    return _GatherDualGroupedMMFunction.apply(
+        tokens, gate_weight, up_weight, sorted_token_idx, inv_map, offs, out_padded_hidden, on_padded_buf
+    )

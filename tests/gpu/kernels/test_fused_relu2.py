@@ -15,7 +15,7 @@ from halo.distributed.expert_parallel.families.nemotron_h import EPNemotronHMoEL
 from halo.distributed.expert_parallel.moe_layer import compute as compute_mod
 from halo.distributed.expert_parallel.moe_layer.compute import _FusedRelu2DownUnpermute
 from halo.kernels import fused_relu2 as fused_relu2_mod
-from halo.kernels.fused_relu2 import FusedRelu2, fused_relu2, relu2_bwd_weighted, relu2_eager
+from halo.kernels.fused_relu2 import FusedRelu2, fused_relu2, fused_relu2_linear, relu2_bwd_weighted, relu2_eager
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map
 from tests.common.harness import gpu_test_main, record_check
@@ -276,11 +276,114 @@ def _build_nemotron_layer(
     return EPNemotronHMoELayer(block.to(DEV, torch.bfloat16), ep_cfg).to(DEV)
 
 
+def test_fused_relu2_linear_parity_pruning_autocast_and_single_compile():
+    """``fused_relu2_linear`` matches ``F.linear(relu2(up), w, b)`` forward and backward across dtypes, 2D/3D, bias,
+    autocast with fp32 weights, frozen branches, empty input, drops ``relu2(up)`` from saved activations, and compiles
+    one binary across all shapes."""
+    recomp_k = fused_relu2_mod._relu2_bwd_recompute_kernel
+    recomp_k.device_caches.clear()
+
+    # Exact saved-activation drop + bf16/fp32 parity with and without bias.
+    for dtype, tol in ((torch.float32, 1e-4), (torch.bfloat16, 2e-2)):
+        for use_bias in (False, True):
+            gen = torch.Generator(device=DEV).manual_seed(77 + int(use_bias))
+            shape = (2, 128, 3712) if dtype == torch.bfloat16 else (19, 128)
+            out_dim = 2688 if dtype == torch.bfloat16 else 96
+            base_up = torch.randn(shape, generator=gen, device=DEV, dtype=dtype) * 0.5
+            base_w = torch.randn(out_dim, shape[-1], generator=gen, device=DEV, dtype=dtype) * 0.05
+            base_b = torch.randn(out_dim, generator=gen, device=DEV, dtype=dtype) * 0.05 if use_bias else None
+            grad = torch.randn(*shape[:-1], out_dim, generator=gen, device=DEV, dtype=dtype)
+
+            u_f, w_f = base_up.clone().requires_grad_(True), base_w.clone().requires_grad_(True)
+            b_f = base_b.clone().requires_grad_(True) if use_bias else None
+            u_e, w_e = base_up.clone().requires_grad_(True), base_w.clone().requires_grad_(True)
+            b_e = base_b.clone().requires_grad_(True) if use_bias else None
+
+            saved_f: list[torch.Tensor] = []
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: saved_f.append(t) or t, lambda t: t):
+                out_f = fused_relu2_linear(u_f, w_f, b_f)
+            saved_e: list[torch.Tensor] = []
+            with torch.autograd.graph.saved_tensors_hooks(lambda t: saved_e.append(t) or t, lambda t: t):
+                out_e = torch.nn.functional.linear(fused_relu2(u_e), w_e, b_e)
+
+            assert torch.equal(out_f, out_e), (dtype, use_bias, "fwd")
+            uniq_f = list({id(t): t for t in saved_f}.values())
+            uniq_e = list({id(t): t for t in saved_e}.values())
+            # F.linear flattens 3D activations to 2D before saving, so match by numel + trailing width.
+            assert sum(1 for t in uniq_f if t.numel() == base_up.numel() and t.shape[-1] == shape[-1]) == 1, (
+                "relu2(up_out) must not be saved"
+            )
+            assert sum(1 for t in uniq_e if t.numel() == base_up.numel() and t.shape[-1] == shape[-1]) == 2
+            bytes_f = sum(t.numel() * t.element_size() for t in uniq_f)
+            bytes_e = sum(t.numel() * t.element_size() for t in uniq_e)
+            assert bytes_e - bytes_f == base_up.numel() * base_up.element_size()
+
+            out_f.backward(grad)
+            out_e.backward(grad)
+            assert fro_rel_err(u_f.grad, u_e.grad) < tol, (dtype, use_bias, "grad_up")
+            assert fro_rel_err(w_f.grad, w_e.grad) < tol, (dtype, use_bias, "grad_w")
+            if use_bias:
+                assert fro_rel_err(b_f.grad, b_e.grad) < tol, (dtype, use_bias, "grad_b")
+
+            # Frozen branches.
+            for up_g, w_g, b_g in ((True, False, False), (False, True, False), (False, False, True)):
+                if b_g and not use_bias:
+                    continue
+                uf = base_up.clone().requires_grad_(up_g)
+                wf = base_w.clone().requires_grad_(w_g)
+                bf = base_b.clone().requires_grad_(b_g) if use_bias else None
+                fused_relu2_linear(uf, wf, bf).backward(grad)
+                assert (uf.grad is not None) is up_g
+                assert (wf.grad is not None) is w_g
+                if use_bias:
+                    assert (bf.grad is not None) is b_g
+                if up_g:
+                    assert torch.equal(uf.grad, u_f.grad)
+                if w_g:
+                    assert fro_rel_err(wf.grad, w_f.grad) < tol
+
+    # Autocast with fp32 master weight.
+    up_bf = torch.randn(2, 32, 128, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    w_fp32 = torch.randn(64, 128, device=DEV, dtype=torch.float32, requires_grad=True)
+    up_ref = up_bf.detach().clone().requires_grad_(True)
+    w_ref = w_fp32.detach().clone().requires_grad_(True)
+    grad_bf = torch.randn(2, 32, 64, device=DEV, dtype=torch.bfloat16)
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        o_f = fused_relu2_linear(up_bf, w_fp32)
+        o_r = torch.nn.functional.linear(fused_relu2(up_ref), w_ref)
+    assert o_f.dtype == torch.bfloat16 and torch.equal(o_f, o_r)
+    o_f.backward(grad_bf)
+    o_r.backward(grad_bf)
+    assert w_fp32.grad.dtype == torch.float32
+    assert fro_rel_err(up_bf.grad, up_ref.grad) < 2e-2
+    assert fro_rel_err(w_fp32.grad, w_ref.grad) < 2e-2
+
+    # Empty input (N == 0).
+    e_up = torch.empty(0, 64, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    e_w = torch.randn(32, 64, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    e_b = torch.randn(32, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+    e_out = fused_relu2_linear(e_up, e_w, e_b)
+    assert e_out.shape == (0, 32)
+    e_out.sum().backward()
+    assert e_up.grad.shape == (0, 64) and torch.all(e_w.grad == 0) and torch.all(e_b.grad == 0)
+
+    # Single-binary compile across bf16 shapes.
+    recomp_k.device_caches.clear()
+    fused_relu2_mod.warm_relu2_linear(device=torch.device(DEV), dtype=torch.bfloat16)
+    assert _compiled_binaries(recomp_k) == 1
+    for shape in ((1, 16, 3712), (2, 131, 3712), (77, 1856)):
+        u = torch.randn(shape, device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        w = torch.randn(64, shape[-1], device=DEV, dtype=torch.bfloat16, requires_grad=True)
+        fused_relu2_linear(u, w).sum().backward()
+    assert _compiled_binaries(recomp_k) == 1
+
+
 def test_ep_nemotron_h_end_to_end_recompute_lora_fp32_experts_and_warmup():
     num_experts, hidden, mid, top_k = 4, 256, 192, 2
     bwd_w_k = fused_relu2_mod._relu2_bwd_weighted_kernel
     fwd_k = fused_relu2_mod._relu2_fwd_kernel
     bwd_k = fused_relu2_mod._relu2_bwd_kernel
+    recomp_k = fused_relu2_mod._relu2_bwd_recompute_kernel
 
     for label, latent, fp32_experts in (
         ("lightning_bf16", None, False),
@@ -294,9 +397,15 @@ def test_ep_nemotron_h_end_to_end_recompute_lora_fp32_experts_and_warmup():
         bwd_w_k.device_caches.clear()
         fwd_k.device_caches.clear()
         bwd_k.device_caches.clear()
+        recomp_k.device_caches.clear()
         fused_layer._warm_expert_kernels(torch.device(DEV), torch.bfloat16, wire_dim, top_k)
-        warm = (_compiled_binaries(bwd_w_k), _compiled_binaries(fwd_k), _compiled_binaries(bwd_k))
-        assert warm == (1, 1, 1), f"{label}: warm-up binaries={warm}"
+        warm = (
+            _compiled_binaries(bwd_w_k),
+            _compiled_binaries(fwd_k),
+            _compiled_binaries(bwd_k),
+            _compiled_binaries(recomp_k),
+        )
+        assert warm == (1, 1, 1, 1), f"{label}: warm-up binaries={warm}"
 
         for n_tokens in (17, 64):
             gen = torch.Generator(device=DEV).manual_seed(n_tokens + 200)
@@ -331,9 +440,17 @@ def test_ep_nemotron_h_end_to_end_recompute_lora_fp32_experts_and_warmup():
                 f"{label}: sorted_tokens or expert_out was saved"
             )
             assert sum(1 for t in unique_fused if t.shape == (n_sorted, mid)) == 1
+            # Shared experts drop relu2(up_out): only one (n_tokens * 2*mid) activation (up_out) is saved.
+            shared_numel = n_tokens * 2 * mid
+            assert sum(1 for t in unique_fused if t.numel() == shared_numel and t.shape[-1] == 2 * mid) == 1
+            assert sum(1 for t in unique_ref if t.numel() == shared_numel and t.shape[-1] == 2 * mid) == 2
             fused_bytes = sum(t.numel() * t.element_size() for t in unique_fused)
             ref_bytes = sum(t.numel() * t.element_size() for t in unique_ref)
-            assert fused_bytes < ref_bytes - n_sorted * (wire_dim + mid) * 2, (label, fused_bytes, ref_bytes)
+            assert fused_bytes < ref_bytes - (n_sorted * (wire_dim + mid) + n_tokens * (2 * mid)) * 2, (
+                label,
+                fused_bytes,
+                ref_bytes,
+            )
 
             assert fro_rel_err(out_f, out_r) < 2e-2, f"{label} n={n_tokens} output"
             assert fro_rel_err(x_f.grad, x_r.grad) < 3e-2, f"{label} n={n_tokens} x.grad"
@@ -342,17 +459,39 @@ def test_ep_nemotron_h_end_to_end_recompute_lora_fp32_experts_and_warmup():
             ):
                 assert pf.grad.dtype == pf.dtype, f"{label} {name} grad dtype mismatch"
                 assert fro_rel_err(pf.grad, pr.grad) < 3e-2, f"{label} n={n_tokens} {name}.grad"
+            for (name, pf), (_, pr) in zip(
+                fused_layer.shared_experts.named_parameters(), ref_layer.shared_experts.named_parameters(), strict=True
+            ):
+                assert fro_rel_err(pf.grad, pr.grad) < 3e-2, f"{label} n={n_tokens} shared.{name}.grad"
 
-        assert (_compiled_binaries(bwd_w_k), _compiled_binaries(fwd_k), _compiled_binaries(bwd_k)) == warm, (
-            f"{label}: compiled a new relu2 binary past warm-up"
-        )
+        assert (
+            _compiled_binaries(bwd_w_k),
+            _compiled_binaries(fwd_k),
+            _compiled_binaries(bwd_k),
+            _compiled_binaries(recomp_k),
+        ) == warm, f"{label}: compiled a new relu2 binary past warm-up"
 
-        # LoRA down_proj guard must fall back cleanly to the unfused path.
+        # LoRA down_proj guard must fall back cleanly on both routed experts and shared_experts.
         fused_layer._expert_lora_attrs = frozenset({"down_proj"})
         fused_layer._expert_adapters_enabled = True
         assert fused_layer._can_fuse_down_unpermute(torch.empty(1, device=DEV)) is False
         fused_layer._expert_adapters_enabled = False
         assert fused_layer._can_fuse_down_unpermute(torch.empty(1, device=DEV)) is True
+
+        class _LoraLinearStub(nn.Linear):
+            pass
+
+        orig_down = fused_layer.shared_experts.down_proj
+        fused_layer.shared_experts.down_proj = _LoraLinearStub(
+            orig_down.in_features, orig_down.out_features, bias=orig_down.bias is not None, device=DEV
+        )
+        assert fused_layer._can_fuse_shared_relu2_linear(
+            fused_layer.shared_experts, torch.empty(1, device=DEV)
+        ) is False
+        fused_layer.shared_experts.down_proj = orig_down
+        assert fused_layer._can_fuse_shared_relu2_linear(
+            fused_layer.shared_experts, torch.empty(1, device=DEV)
+        ) is True
 
 
 def test_relu2_large_numel_int64_offset():
@@ -410,6 +549,11 @@ def run(ctx) -> dict:
         checks,
         "fused_relu2_down_unpermute_parity_pruning_and_edges",
         test_fused_relu2_down_unpermute_parity_pruning_and_edges,
+    )
+    record_check(
+        checks,
+        "fused_relu2_linear_parity_pruning_autocast_and_single_compile",
+        test_fused_relu2_linear_parity_pruning_autocast_and_single_compile,
     )
     record_check(
         checks,
