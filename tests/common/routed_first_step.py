@@ -98,7 +98,8 @@ def gather_routed_grads(model: torch.nn.Module, routed: RoutedStep) -> None:
 
 
 class _RoutedGradRecorder(TrainerCallback):
-    """Gathers the routed gradients at the first optimizer step, after the clip seam's EP sync."""
+    """Gathers the routed gradients at the first optimizer step, after the clip seam's EP sync. With one EP group,
+    clipping on and AdamWBF16, the expert grads there still owe the divide folded into the step."""
 
     def __init__(self, model: torch.nn.Module, routed: RoutedStep):
         self._model = model

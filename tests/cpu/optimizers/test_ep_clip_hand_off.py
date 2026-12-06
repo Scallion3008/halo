@@ -24,10 +24,13 @@ class _EPTrainer(GradientClippingMixin):
         self._ep_config = SimpleNamespace()
         self._install_ep_clip()
 
-    def _run_deferred_grad_sweep(self) -> None:
-        pass
+    def _run_deferred_grad_sweep(self, fold_divide_into=None) -> None:
+        return None
 
-    def _compute_global_grad_norm(self, params) -> torch.Tensor:
+    def _is_expert_divide_foldable(self) -> bool:
+        return False
+
+    def _compute_global_grad_norm(self, params, expert_grad_factor=None) -> torch.Tensor:
         return torch.linalg.vector_norm(
             torch.stack([torch.linalg.vector_norm(p.grad, dtype=torch.float32) for p in params])
         )

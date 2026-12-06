@@ -362,6 +362,8 @@ The TP clip, and the EP clip under any other optimizer, scale every local gradie
 in place (`scale_shards_to_max_norm_`). Under EP with AdamWBF16 stepping exactly the clipped parameters
 that hold gradients, the EP clip hands the coefficient to the optimizer instead (`defer_grad_scale`),
 which multiplies it into each gradient inside its fused step; the gradients stay unscaled until then.
+There a single EP group's expert divide rides the same step, and the clip counts it in the expert norm
+([Expert Parallelism → Gradient synchronization](../parallelism/expert-parallelism.md#gradient-synchronization)).
 
 ## Optimizer construction
 

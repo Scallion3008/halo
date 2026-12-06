@@ -35,6 +35,8 @@ _SHAPES = (
 _INTERMITTENT = 5
 _SCALED_STEPS = {2, 5}
 _STEPS = 6
+# Owe a deferred 1/2: bf16, fp32, a bf16 param with fp32 grads, and one in the no-decay group.
+_FACTORED = {1, 4, 5, 7}
 # A dense model's parameter count, at 64k elements each, to show the per-parameter launch cost.
 _TIMING_PARAMS = 400
 # One Qwen3-8B decoder layer's full shapes: q, k, v, o, q_norm, k_norm, gate, up, down, two RMSNorms.
@@ -156,6 +158,29 @@ class _Shards(nn.Module):
     def forward(self, coefficients: list[torch.Tensor]) -> torch.Tensor:
         """A loss whose gradient for each param is its coefficient."""
         return sum((p * c).sum() for p, c in zip(self.parameters(), coefficients, strict=True))
+
+
+def test_a_deferred_factor_steps_as_the_in_place_divide():
+    """Fused launches, eager fp32 and a mixed-dtype grad: a power-of-two factor folded into the step lands where
+    ``grad.div_`` ahead of it does, bit for bit, with and without a clip scale."""
+    named_f, named_d = _named_params("cuda"), _named_params("cuda")
+    params_f, params_d = [p for _, p in named_f], [p for _, p in named_d]
+    folded, divided = AdamWBF16(_groups(named_f), lr=1e-2), AdamWBF16(_groups(named_d), lr=1e-2)
+    mismatches = []
+    for step in range(_STEPS):
+        grads = _grads_for(params_f, step)
+        for i, (pf, pd, grad) in enumerate(zip(params_f, params_d, grads, strict=True)):
+            pf.grad = grad.clone()
+            pd.grad = grad.clone().div_(2) if i in _FACTORED else grad.clone()
+        if step in _SCALED_STEPS:
+            folded.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+            divided.defer_grad_scale(torch.tensor(0.3, device="cuda"))
+        folded.defer_grad_factor([params_f[i] for i in _FACTORED], 0.5)
+        folded.step()
+        divided.step()
+        mismatches += _state_mismatches(folded, divided, params_f, params_d, f"step {step}")
+    assert not mismatches, mismatches
+    assert not torch.equal(params_f[1], _named_params("cuda")[1][1]), "premise: the factored params moved"
 
 
 def test_fsdp2_shards_match():
@@ -337,6 +362,9 @@ def run(ctx) -> dict:
     record_check(checks, "fsdp2_shards_match", test_fsdp2_shards_match)
     record_check(checks, "resumed_state_matches", test_resumed_state_matches)
     record_check(checks, "device_skip_is_exact", test_device_skip_is_exact)
+    record_check(
+        checks, "deferred_factor_steps_as_the_in_place_divide", test_a_deferred_factor_steps_as_the_in_place_divide
+    )
     metrics = {
         f"host_ms_per_step_{_TIMING_PARAMS}_params_fused": _host_ms_per_step(AdamWBF16),
         f"host_ms_per_step_{_TIMING_PARAMS}_params_per_parameter": _host_ms_per_step(PerParameterAdamWBF16),

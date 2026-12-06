@@ -58,6 +58,12 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _expert_divisor(ep_cfg) -> int:
+    """The DP width that expert grads, summed over the EP group by the DeepEP backward, divide by: ETP partners slice
+    one expert and share a batch, so the ETP factor drops out."""
+    return ep_cfg.stage_world_size // ep_cfg.expert_tp_size
+
+
 class GradientSyncMixin:
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
@@ -156,13 +162,15 @@ class GradientSyncMixin:
         grads = [p.grad for p in agree_grad_presence(params)]
         reduce_grads_bucketed(grads, op=dist.ReduceOp.AVG, fp32=self.parallelism_config.fp32_grad_reduce)
 
-    def _run_deferred_grad_sweep(self) -> None:
+    def _run_deferred_grad_sweep(self, fold_divide_into: torch.optim.Optimizer | None = None) -> float | None:
         """COLLECTIVE, once per optimizer step. Deferred because in-backward hooks would race the EP group's DeepEP
         combine, re-fire per microbatch (PP), or re-fire per nested backward of a reentrant recompute, which the expert
-        divide cannot absorb."""
+        divide cannot absorb. With ``fold_divide_into`` (an optimizer, where :meth:`_is_expert_divide_foldable`) the
+        single-group divide becomes that optimizer's deferred grad factor, and the factor the expert grads still owe
+        is returned; otherwise ``None``."""
         ep_cfg = require_ep_config(self._ep_config)
         if not ep_cfg.runs_post_backward_sweep:
-            return
+            return None
         # The expert leg (SUM/world_size) is not idempotent: a second pass halves every expert grad.
         if not claim_optimizer_step(self, "_deferred_sweep_last_step"):
             raise RuntimeError(
@@ -171,8 +179,7 @@ class GradientSyncMixin:
             )
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
-        # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
-        expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
+        expert_divisor = _expert_divisor(ep_cfg)
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
@@ -180,9 +187,13 @@ class GradientSyncMixin:
             # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
             # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
             # grads train with.
+            if fold_divide_into is not None:
+                factor = 1.0 / expert_divisor
+                fold_divide_into.defer_grad_factor([p for p in expert_params if p.grad is not None], factor)
+                return factor
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
-            return
+            return None
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
@@ -208,6 +219,19 @@ class GradientSyncMixin:
             )
         replica_grads = [p.grad._local_tensor for p in agree_grad_presence(replica_params, replica_group)]
         reduce_grads_bucketed(replica_grads, op=dist.ReduceOp.AVG, group=replica_group, fp32=fp32)
+        return None
+
+    def _is_expert_divide_foldable(self) -> bool:
+        """Whether the single-group expert divide can ride the optimizer's deferred grad scale: that sweep issues no
+        collective and creates no gradient, so the clip's optimizer check holds across it, and a power-of-two divisor
+        scales the norm, the clip and the update exactly."""
+        ep_cfg = self._ep_config
+        if ep_cfg is None or not ep_cfg.runs_post_backward_sweep or ep_cfg.sweep_reduces_across_replicas:
+            return False
+        if self.parallelism_config.is_tp_mode:
+            return False
+        divisor = _expert_divisor(ep_cfg)
+        return divisor > 1 and divisor & (divisor - 1) == 0
 
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated

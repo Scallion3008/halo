@@ -87,13 +87,12 @@ def _install_sweep_divisor_probe(trainer, ep_config, verdict: dict) -> None:
     expert_ids = trainer._get_sharded_expert_param_ids()
     divisor = ep_config.stage_world_size // ep_config.expert_tp_size
 
-    def probed() -> None:
+    def probed(fold_divide_into=None) -> float | None:
         if "sweep_divisor" in verdict:  # First optimizer step only.
-            original()
-            return
+            return original(fold_divide_into)
         named = [(n, p) for n, p in trainer._top_level_model().named_parameters() if id(p) in expert_ids]
         before = [(n, p, p.grad.detach().clone()) for n, p in named if p.grad is not None]
-        original()
+        factor = original(fold_divide_into)
         diffs, scale = [], 0.0
         for name, param, pre in before:
             expected = pre.float()
@@ -108,6 +107,7 @@ def _install_sweep_divisor_probe(trainer, ep_config, verdict: dict) -> None:
         verdict["sweep_pre_image_nonzero"] = scale > 0.0
         verdict["sweep_divisor"] = scale > 0.0 and worst <= SWEEP_DIVISOR_REL_TOL * scale
         log(f"  Sweep divisor (/{divisor}): worst|Δ|={worst:.3e} vs scale={scale:.3e}")
+        return factor
 
     trainer._run_deferred_grad_sweep = probed
 

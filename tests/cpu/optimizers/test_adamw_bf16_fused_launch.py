@@ -434,6 +434,55 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
             ]
 
 
+@pytest.mark.parametrize("with_scale", [True, False], ids=["clip_scale", "factor_only"])
+def test_a_deferred_factor_launches_its_tensors_apart_at_the_factored_scale(monkeypatch, capability, with_scale):
+    """A launch reads one scale, so tensors owing a factor go out on their own at scale x factor, the full launch sent
+    mid-step included."""
+    capability((9, 0))
+    launches = []
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, index, _, __, scale, ___, table_size: launches.append(([u.param for u in updates], scale)),
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    count = _MAX_TENSORS_PER_LAUNCH + 6
+    params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(count)]
+    plain = {0, count // 2, count - 1}
+    owing = [p for i, p in enumerate(params) if i not in plain]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    for p in params:
+        p.grad = torch.randn(32).bfloat16()
+    scale = torch.tensor(0.3) if with_scale else None
+    if scale is not None:
+        optimizer.defer_grad_scale(scale)
+    optimizer.defer_grad_factor(owing, 0.5)
+    optimizer.step()
+
+    assert [len(members) for members, _ in launches] == [
+        _MAX_TENSORS_PER_LAUNCH,
+        len(owing) - _MAX_TENSORS_PER_LAUNCH,
+        3,
+    ]
+    factored = torch.tensor(0.5) if scale is None else scale * 0.5
+    owing_ids = {id(p) for p in owing}
+    for members, launched in launches:
+        want = factored if id(members[0]) in owing_ids else scale
+        assert all((id(p) in owing_ids) == (id(members[0]) in owing_ids) for p in members), "a launch mixed scales"
+        assert launched is None if want is None else torch.equal(launched, want)
+    assert optimizer._grad_factors == {}, "a factor holds for one step only"
+
+
+def test_a_deferred_factor_is_a_power_of_two_and_dies_with_the_grads():
+    p = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    optimizer = AdamWBF16([("w", p)], lr=1e-2)
+    with pytest.raises(ValueError, match="power of two"):
+        optimizer.defer_grad_factor([p], 1.0 / 3.0)
+    optimizer.defer_grad_factor([p], 0.25)
+    optimizer.zero_grad()
+    assert optimizer._grad_factors == {}, "a factor deferred for discarded grads must not reach the next step"
+
+
 @pytest.mark.parametrize("deferred", [False, True], ids=["plain", "clip_and_guard"])
 def test_a_changing_set_of_gradients_compiles_one_variant_per_specialization(monkeypatch, capability, deferred):
     """An EP rank whose local experts get no tokens holds no gradient, so the count moves per step. Run on sm_103;

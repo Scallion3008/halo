@@ -296,6 +296,12 @@ Hybrid sync, with one EP group:
   after accumulating earlier still gets it; a bank with no accumulated gradient keeps `grad=None` and the
   optimizer skips it (`EPConfig.runs_post_backward_sweep`, off only without peers or under
   `fsdp_shard_ep1_experts`).
+  With one EP group, no TP, clipping on and AdamWBF16 taking the clip's scale, a power-of-two divisor
+  is not a pass over the gradients: the sweep hands it to the optimizer as a per-tensor factor
+  (`defer_grad_factor`), the clip scales the expert norm by the factor's square, and the step scales
+  each expert gradient by the clip coefficient times the factor. A power of two scales every rounding
+  exactly, so the norm, the weights and both moments match the in-place divide bit for bit. Until the
+  step, the expert gradients stay undivided.
 
 More than one EP group registers no hooks at all. The cross-replica `all_reduce(SUM)` those
 topologies need cannot ride a post-accumulate hook: it fires only where a gradient accumulated, so a
