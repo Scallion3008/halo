@@ -13,6 +13,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import (
     run_with_side_stream,
     wait_side_stream_in_backward,
 )
+from halo.kernels.scalar_mul import fused_residual_add_scalar_mul, warm_scalar_mul_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.moe.family_specs import GEMMA4
 
@@ -69,15 +70,17 @@ def _build_gemma4_decoder_layer_forward(original_forward):
         hidden_states = residual + hidden_states
 
         residual = hidden_states
+        # Run router and pre-norm before launching dense_mlp on the side stream so dense_mlp overlaps DeepEP
+        # dispatch and post-dispatch sorting rather than finishing while the router is still running.
+        hidden_states_flat = residual.reshape(-1, residual.shape[-1])
+        _, top_k_weights, top_k_index = self.router(hidden_states_flat)
+        moe_input = self.pre_feedforward_layernorm_2(hidden_states_flat)
 
         def dense_mlp(x_side: torch.Tensor) -> torch.Tensor:
             return self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(x_side)))
 
         def routed_moe() -> torch.Tensor:
-            hidden_states_flat = residual.reshape(-1, residual.shape[-1])
-            _, top_k_weights, top_k_index = self.router(hidden_states_flat)
-            hidden_states_2 = self.pre_feedforward_layernorm_2(hidden_states_flat)
-            hidden_states_2 = self.experts(hidden_states_2, top_k_index, top_k_weights)
+            hidden_states_2 = self.experts(moe_input, top_k_index, top_k_weights)
             hidden_states_2 = hidden_states_2.reshape(residual.shape)
             return self.post_feedforward_layernorm_2(hidden_states_2)
 
@@ -85,19 +88,17 @@ def _build_gemma4_decoder_layer_forward(original_forward):
         hidden_states = hidden_states_1 + hidden_states_2
 
         hidden_states = self.post_feedforward_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
 
         if self.hidden_size_per_layer_input:
+            hidden_states = residual + hidden_states
             residual = hidden_states
             hidden_states = self.per_layer_input_gate(hidden_states)
             hidden_states = self.act_fn(hidden_states)
             hidden_states = hidden_states * per_layer_input
             hidden_states = self.per_layer_projection(hidden_states)
             hidden_states = self.post_per_layer_input_norm(hidden_states)
-            hidden_states = residual + hidden_states
 
-        hidden_states *= self.layer_scalar
-        return hidden_states
+        return fused_residual_add_scalar_mul(residual, hidden_states, self.layer_scalar)
 
     setattr(_gemma4_decoder_layer_forward, _PATCHED_ATTR, True)
     return _gemma4_decoder_layer_forward
@@ -130,6 +131,18 @@ class EPGemma4MoELayer(EPMoELayerBase):
         """No-op for routing (passed in by the sibling ``Gemma4TextRouter``); installs the decoder-layer overlap
         patch once."""
         install_gemma4_decoder_overlap()
+
+    def _warm_expert_kernels(self, device: torch.device, dtype: torch.dtype, hidden: int, top_k: int) -> None:
+        was_warmed = self._expert_kernels_warmed
+        super()._warm_expert_kernels(device, dtype, hidden, top_k)
+        if not was_warmed and self._expert_kernels_warmed:
+            with (
+                torch.inference_mode(False),
+                torch.enable_grad(),
+                torch.autograd.graph.saved_tensors_hooks(lambda t: t, lambda t: t),
+            ):
+                for scalar_dtype in dict.fromkeys((dtype, torch.float32)):
+                    warm_scalar_mul_kernels(device, dtype, scalar_dtype)
 
     def forward(  # type: ignore[override]
         self,

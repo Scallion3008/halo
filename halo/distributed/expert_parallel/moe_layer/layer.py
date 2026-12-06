@@ -24,6 +24,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -96,6 +97,89 @@ class _SideStreamJoin(torch.autograd.Function):
         return grad_output, None, None
 
 
+class _EagerSideStreamJoin(torch.autograd.Function):
+    """Join ``side_out`` onto ``current_stream`` in forward; in backward launch ``side_fn``'s backward on
+    ``side_stream`` first, before returning ``grad_main`` so the side branch runs concurrently with ``main_fn``'s
+    backward instead of waiting behind its higher ``sequence_nr``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        main_out: torch.Tensor,
+        side_out_detached: torch.Tensor,
+        box: dict[str, torch.Tensor | None],
+        side_stream: torch.cuda.Stream,
+        current_stream: torch.cuda.Stream,
+    ):
+        current_stream.wait_stream(side_stream)
+        side_out_detached.record_stream(current_stream)
+        ctx.side_stream = side_stream
+        ctx.current_stream = current_stream
+        ctx.box = box
+        return main_out.view_as(main_out), side_out_detached.view_as(side_out_detached)
+
+    @staticmethod
+    def backward(ctx, grad_main: torch.Tensor | None, grad_side: torch.Tensor | None):
+        side = ctx.side_stream
+        current = ctx.current_stream
+        box = ctx.box
+        side_out_graph = box.pop("side_out_graph", None)
+        detached_x = box.pop("detached_x", None)
+        if grad_side is not None and side_out_graph is not None:
+            side.wait_stream(current)
+            grad_side.record_stream(side)
+            with torch.cuda.stream(side):
+                torch.autograd.backward(side_out_graph, grad_side)
+            if detached_x is not None:
+                box["side_grad"] = detached_x.grad
+                detached_x.grad = None
+            torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+        return grad_main, None, None, None, None
+
+
+class _DetachedSideStreamJoin(torch.autograd.Function):
+    """Fallback join when ``main_out`` carries no gradient: runs ``side_fn``'s backward on ``side_stream`` and
+    returns ``detached_x.grad`` directly to ``x`` without needing a downstream consumer on ``current_stream``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        side_out_detached: torch.Tensor,
+        box: dict[str, torch.Tensor | None],
+        side_stream: torch.cuda.Stream,
+        current_stream: torch.cuda.Stream,
+    ):
+        del x
+        current_stream.wait_stream(side_stream)
+        side_out_detached.record_stream(current_stream)
+        ctx.side_stream = side_stream
+        ctx.current_stream = current_stream
+        ctx.box = box
+        return side_out_detached.view_as(side_out_detached)
+
+    @staticmethod
+    def backward(ctx, grad_side: torch.Tensor | None):
+        side = ctx.side_stream
+        current = ctx.current_stream
+        box = ctx.box
+        side_out_graph = box.pop("side_out_graph", None)
+        detached_x = box.pop("detached_x", None)
+        grad_x = None
+        if grad_side is not None and side_out_graph is not None:
+            side.wait_stream(current)
+            grad_side.record_stream(side)
+            with torch.cuda.stream(side):
+                torch.autograd.backward(side_out_graph, grad_side)
+            if detached_x is not None and detached_x.grad is not None:
+                current.wait_stream(side)
+                detached_x.grad.record_stream(current)
+                grad_x = detached_x.grad
+                detached_x.grad = None
+            torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+        return grad_x, None, None, None, None
+
+
 class _SideStreamBackwardWait(torch.autograd.Function):
     """Identity in forward; in backward, make the current stream wait on ``side_stream`` before an enclosing FSDP2
     post-backward hook reshards or launches ``reduce_scatter``."""
@@ -117,6 +201,7 @@ def run_with_side_stream(
     main_fn: Callable[[], torch.Tensor],
     device: torch.device | int,
     *extra_side_inputs: torch.Tensor,
+    eager_side_backward: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Run ``side_fn(x_side, *extra_side)`` on a per-device side stream concurrently with ``main_fn()`` on the current
     stream in both forward and backward, returning ``(main_out, side_out)``. Falls back sequentially off CUDA."""
@@ -124,6 +209,38 @@ def run_with_side_stream(
         return main_fn(), side_fn(x, *extra_side_inputs)
     side = _side_stream_for(device)
     current = torch.cuda.current_stream(device)
+    scope = active_recompute_scope()
+    if (
+        eager_side_backward
+        and torch.is_grad_enabled()
+        and x.requires_grad
+        and not extra_side_inputs
+        and (scope is None or scope.is_recompute)
+    ):
+        side.wait_stream(current)
+        x.record_stream(side)
+        detached_x = x.detach().requires_grad_(True)
+        with torch.cuda.stream(side):
+            side_out_graph = side_fn(detached_x)
+        main_out = main_fn()
+        if not side_out_graph.requires_grad:
+            current.wait_stream(side)
+            side_out_graph.record_stream(current)
+            return main_out, side_out_graph
+        box = {"side_out_graph": side_out_graph, "detached_x": detached_x}
+        if main_out.requires_grad:
+
+            def _add_side_grad(grad: torch.Tensor) -> torch.Tensor:
+                side_grad = box.pop("side_grad", None)
+                if side_grad is None:
+                    return grad
+                current.wait_stream(side)
+                side_grad.record_stream(current)
+                return grad + side_grad
+
+            x.register_hook(_add_side_grad)
+            return _EagerSideStreamJoin.apply(main_out, side_out_graph.detach(), box, side, current)
+        return main_out, _DetachedSideStreamJoin.apply(x, side_out_graph.detach(), box, side, current)
     # Applied on ``current`` so ``_SideStreamFork.backward`` runs on ``current`` and joins ``side`` back to it.
     forked = _SideStreamFork.apply(side, current, x, *extra_side_inputs)
     with torch.cuda.stream(side):
@@ -429,6 +546,7 @@ class EPMoELayerBase(
                 lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
                 flat.device,
                 *side_inputs[1:],
+                eager_side_backward=not (self.ep_config.uses_backward_grad_hooks and self.ep_config.has_grad_sync_peers),
             )
             return routed + shared
 

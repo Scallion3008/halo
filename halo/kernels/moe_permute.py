@@ -13,8 +13,48 @@ _GATHER_MIN_BLOCK_H = 256
 _GATHER_MAX_BLOCK_H = 1024
 _BWD_MIN_BLOCK_H = 1024
 _BWD_MAX_BLOCK_H = 4096
+# Multi-row Triton gather tile: 8 rows x 512 cols x 2 warps issues 128-bit vector loads/stores and keeps src in L2.
+_ROW_GATHER_ROWS = 8
+_ROW_GATHER_BLOCK_H = 512
+_ROW_GATHER_NUM_WARPS = 2
+# Below this output element count ATen index_select's lower launch latency matches or beats Triton.
+_TRITON_GATHER_MIN_ELEMENTS = 32_000_000
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+
+
+# ``n_out`` and ``src_row_stride`` vary per dispatch / wire padding; one binary per alignment class serves all.
+@triton.jit(do_not_specialize=["n_out", "src_row_stride"])
+def _gather_rows_kernel(
+    src_ptr,
+    idx_ptr,
+    out_ptr,
+    n_out,
+    hidden,
+    src_row_stride,
+    ROWS: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    ALIGNED_8: tl.constexpr,
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    col0 = tl.program_id(1) * BLOCK_H
+    if ALIGNED_8:
+        cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_H), 8), 8)
+    else:
+        cols = col0 + tl.arange(0, BLOCK_H)
+    col_mask = cols < hidden
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        if row < n_out:
+            src_row = tl.load(idx_ptr + row).to(tl.int64)
+            if ALIGNED_8:
+                src_base = src_ptr + tl.multiple_of(src_row * src_row_stride, 8)
+                out_base = out_ptr + tl.multiple_of(row * hidden, 8)
+            else:
+                src_base = src_ptr + src_row * src_row_stride
+                out_base = out_ptr + row * hidden
+            vals = tl.load(src_base + cols, mask=col_mask, eviction_policy="evict_last")
+            tl.store(out_base + cols, vals, mask=col_mask, eviction_policy="evict_first")
 
 
 # ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
@@ -29,25 +69,58 @@ def _gather_reduce_kernel(
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    ALIGNED_8: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    cols = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    col_mask = cols < hidden
-    acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-    for k in tl.static_range(TOP_K):
-        src_row = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
-        # CTA-uniform scalar check: skips masked vector loads and FMAs on sentinel slots (~6.5/8 at EP8).
-        if src_row < n_src:
-            vals = tl.load(
-                src_ptr + src_row * hidden + cols,
-                mask=col_mask,
-                other=0.0,
-                eviction_policy="evict_first",
-            ).to(tl.float32)
-            if HAS_WEIGHT:
-                vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
-            acc += vals
-    tl.store(out_ptr + row * hidden + cols, acc, mask=col_mask)
+    out_base = out_ptr + (tl.multiple_of(row * hidden, 8) if ALIGNED_8 else row * hidden)
+    for col0 in range(0, hidden, BLOCK_H):
+        if ALIGNED_8:
+            cols = tl.max_contiguous(tl.multiple_of(col0 + tl.arange(0, BLOCK_H), 8), 8)
+        else:
+            cols = col0 + tl.arange(0, BLOCK_H)
+        col_mask = cols < hidden
+        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
+        # Unroll pairs to keep two source rows in flight while preserving sequential fp32 accumulation order.
+        for k in tl.static_range(0, TOP_K - 1, 2):
+            r0 = tl.load(inv_map_ptr + row * TOP_K + k).to(tl.int64)
+            r1 = tl.load(inv_map_ptr + row * TOP_K + k + 1).to(tl.int64)
+            v0_valid = r0 < n_src
+            v1_valid = r1 < n_src
+            if v0_valid and v1_valid:
+                b0 = src_ptr + (tl.multiple_of(r0 * hidden, 8) if ALIGNED_8 else r0 * hidden)
+                b1 = src_ptr + (tl.multiple_of(r1 * hidden, 8) if ALIGNED_8 else r1 * hidden)
+                v0 = tl.load(b0 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                v1 = tl.load(b1 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if HAS_WEIGHT:
+                    w0 = tl.load(weight_ptr + r0).to(tl.float32)
+                    w1 = tl.load(weight_ptr + r1).to(tl.float32)
+                    acc += v0 * w0
+                    acc += v1 * w1
+                else:
+                    acc += v0
+                    acc += v1
+            else:
+                if v0_valid:
+                    b0 = src_ptr + (tl.multiple_of(r0 * hidden, 8) if ALIGNED_8 else r0 * hidden)
+                    v0 = tl.load(b0 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                    if HAS_WEIGHT:
+                        v0 = v0 * tl.load(weight_ptr + r0).to(tl.float32)
+                    acc += v0
+                if v1_valid:
+                    b1 = src_ptr + (tl.multiple_of(r1 * hidden, 8) if ALIGNED_8 else r1 * hidden)
+                    v1 = tl.load(b1 + cols, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                    if HAS_WEIGHT:
+                        v1 = v1 * tl.load(weight_ptr + r1).to(tl.float32)
+                    acc += v1
+        if TOP_K % 2 == 1:
+            rl = tl.load(inv_map_ptr + row * TOP_K + (TOP_K - 1)).to(tl.int64)
+            if rl < n_src:
+                bl = src_ptr + (tl.multiple_of(rl * hidden, 8) if ALIGNED_8 else rl * hidden)
+                vl = tl.load(bl + cols, mask=col_mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                if HAS_WEIGHT:
+                    vl = vl * tl.load(weight_ptr + rl).to(tl.float32)
+                acc += vl
+        tl.store(out_base + cols, acc, mask=col_mask)
 
 
 # ``weight_grad`` is a runtime branch, so the one binary the EP warm-up compiles serves both cases.
@@ -118,6 +191,48 @@ def build_inv_map(sorted_token_idx: torch.Tensor, recv_N: int, width: int) -> to
     return inv_map
 
 
+def _gather_rows_triton(src: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """Gather rows ``src[idx]`` with the multi-row Triton kernel; handles row-strided ``src`` in place."""
+    n_out = idx.shape[0]
+    hidden = src.shape[-1]
+    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
+    if n_out == 0:
+        return out
+    if src.stride(-1) != 1:
+        src = src.contiguous()
+    if not idx.is_contiguous():
+        idx = idx.contiguous()
+    src_row_stride = src.stride(0)
+    grid = (triton.cdiv(n_out, _ROW_GATHER_ROWS), triton.cdiv(hidden, _ROW_GATHER_BLOCK_H))
+    _gather_rows_kernel[grid](
+        src,
+        idx,
+        out,
+        n_out,
+        hidden,
+        src_row_stride,
+        ROWS=_ROW_GATHER_ROWS,
+        BLOCK_H=_ROW_GATHER_BLOCK_H,
+        ALIGNED_8=(hidden % 8 == 0 and src_row_stride % 8 == 0),
+        num_warps=_ROW_GATHER_NUM_WARPS,
+    )
+    return out
+
+
+def gather_rows(src: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """``src.index_select(0, idx)`` through the multi-row Triton gather on large CUDA shapes (avoiding a contiguous
+    copy on DeepEP's row-strided transport buffer), falling back to ``index_select`` off CUDA or on small shapes."""
+    if (
+        src.is_cuda
+        and src.ndim == 2
+        and src.stride(-1) == 1
+        and idx.shape[0] * src.shape[-1] >= _TRITON_GATHER_MIN_ELEMENTS
+        and not torch.compiler.is_compiling()
+    ):
+        return _gather_rows_triton(src, idx)
+    return src.index_select(0, idx)
+
+
 def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
@@ -125,20 +240,24 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
     if n_out == 0:
         return out
-    src = src.contiguous()
+    if not src.is_contiguous():
+        src = src.contiguous()
+    if not inv_map.is_contiguous():
+        inv_map = inv_map.contiguous()
+    weight_arg = src if weight is None else (weight if weight.is_contiguous() else weight.contiguous())
     block_h = min(_GATHER_MAX_BLOCK_H, max(_GATHER_MIN_BLOCK_H, triton.next_power_of_2(hidden)))
-    num_warps = 8 if block_h >= 1024 else 4
-    grid = (n_out, triton.cdiv(hidden, block_h))
-    _gather_reduce_kernel[grid](
+    num_warps = 4 if block_h >= 1024 else 2
+    _gather_reduce_kernel[(n_out,)](
         src,
-        weight.contiguous() if weight is not None else src,
-        inv_map.contiguous(),
+        weight_arg,
+        inv_map,
         out,
         src.shape[0],
         hidden,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         BLOCK_H=block_h,
+        ALIGNED_8=(hidden % 8 == 0),
         num_warps=num_warps,
     )
     return out
@@ -165,7 +284,7 @@ class MoEGatherPermute(torch.autograd.Function):
     @staticmethod
     def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        return tokens.index_select(0, sorted_token_idx)
+        return gather_rows(tokens, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
@@ -255,6 +374,8 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    if device.type == "cuda":
+        _gather_rows_triton(tokens.detach(), sorted_token_idx)
     _warm_index_select(hidden, device, dtype)
 
 
