@@ -20,6 +20,14 @@ _MAX_HEAD_DIM = 1024
 _VEC_ALIGN = 8
 # 1 warp/CTA -> 64 CTAs/SM saturates Blackwell's 64-warp/SM scheduler while keeping dw_partial L2-resident.
 _BWD_CTAS_PER_SM = 64
+_BWD_MIN_TOKENS_PER_CTA = 8
+# Tiled 2D forward (BLOCK_T=16, 4 warps -> 4 rows/warp pure warp-shuffle reduction, contiguous BHSD writes) for D<=256.
+_FWD_TILED_MAX_HEAD_DIM = 256
+_FWD_TILED_BLOCK_T = 16
+_FWD_TILED_NUM_WARPS = 4
+# 1D chunked forward (hoisted weights, zero 2D register pressure) for D>256 (e.g. D=512 k_eq_v global layers).
+_FWD_1D_CTAS_PER_SM = 16
+_FWD_1D_MAX_CHUNK_T = 32
 
 
 def fused_qk_norm_rope_enabled() -> bool:
@@ -134,6 +142,19 @@ def can_use_fused_qkv_norm_rope(
     return v is None or (v.is_cuda and v.ndim == 4 and v.shape == k.shape and v.dtype == k.dtype)
 
 
+def _fwd_1d_chunk_and_grid(n_tokens: int, total_h: int, device_index: int) -> tuple[int, int]:
+    num_sms = _sm_count(device_index)
+    target_p_tok = max(1, (num_sms * _FWD_1D_CTAS_PER_SM) // total_h)
+    chunk_t = min(_FWD_1D_MAX_CHUNK_T, max(1, triton.cdiv(n_tokens, target_p_tok)))
+    return chunk_t, triton.cdiv(n_tokens, chunk_t)
+
+
+def _bwd_p_tok(n_tokens: int, total_h: int, device_index: int) -> int:
+    num_sms = _sm_count(device_index)
+    max_ctas_t = max(1, (num_sms * _BWD_CTAS_PER_SM) // total_h)
+    return min(triton.cdiv(n_tokens, _BWD_MIN_TOKENS_PER_CTA), max_ctas_t)
+
+
 def _num_warps_for_head_dim(head_dim: int) -> int:
     # 1 warp for D <= 512 keeps reductions pure warp-shuffle (no shared-memory barriers) with 64-128b vector loads.
     return 1 if head_dim <= 512 else 2
@@ -142,6 +163,148 @@ def _num_warps_for_head_dim(head_dim: int) -> int:
 @triton.jit(
     do_not_specialize=[
         "seq_len",
+        "n_tokens",
+        "n_q_heads",
+        "n_kv_heads",
+        "eps",
+    ]
+)
+def _qkv_norm_rope_fwd_tiled_kernel(
+    q_ptr,
+    k_ptr,
+    v_ptr,
+    qw_ptr,
+    kw_ptr,
+    cos_ptr,
+    sin_ptr,
+    oq_ptr,
+    ok_ptr,
+    ov_ptr,
+    rq_ptr,
+    rk_ptr,
+    rv_ptr,
+    seq_len,
+    n_tokens,
+    n_q_heads,
+    n_kv_heads,
+    eps,
+    q_sb,
+    q_ss,
+    q_sh,
+    k_sb,
+    k_ss,
+    k_sh,
+    v_sb,
+    v_ss,
+    v_sh,
+    oq_sb,
+    oq_sh,
+    oq_ss,
+    ok_sb,
+    ok_sh,
+    ok_ss,
+    ov_sb,
+    ov_sh,
+    ov_ss,
+    cos_sb,
+    cos_ss,
+    sin_sb,
+    sin_ss,
+    HAS_KV: tl.constexpr,
+    K_EQ_V: tl.constexpr,
+    STORE_RSTD: tl.constexpr,
+    HALF_DIM: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+):
+    pid_t = tl.program_id(0).to(tl.int64)
+    pid_h = tl.program_id(1).to(tl.int64)
+    t_offs = pid_t * BLOCK_T + tl.arange(0, BLOCK_T).to(tl.int64)
+    t_mask = t_offs < n_tokens
+    b = t_offs // seq_len
+    s = t_offs - b * seq_len
+    d_offs = tl.max_contiguous(tl.arange(0, HALF_DIM), HALF_DIM)
+    mask2d = t_mask[:, None]
+    inv_d = 1.0 / HEAD_DIM
+
+    if pid_h < n_q_heads:
+        h = pid_h
+        w1 = tl.load(qw_ptr + d_offs).to(tl.float32)[None, :]
+        w2 = tl.load(qw_ptr + HALF_DIM + d_offs).to(tl.float32)[None, :]
+        cos_base = (b * cos_sb + s * cos_ss)[:, None]
+        sin_base = (b * sin_sb + s * sin_ss)[:, None]
+        x_base = (b * q_sb + s * q_ss + h * q_sh)[:, None]
+        y_base = (b * oq_sb + s * oq_ss + h * oq_sh)[:, None]
+        c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        x1 = tl.load(q_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        x2 = tl.load(q_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
+        rstd = tl.rsqrt(mean_sq + eps)
+        if STORE_RSTD:
+            tl.store(rq_ptr + t_offs * n_q_heads + h, rstd, mask=t_mask)
+        rstd2d = rstd[:, None]
+        z1 = x1 * rstd2d * w1
+        z2 = x2 * rstd2d * w2
+        y1 = z1 * c1 - z2 * s1
+        y2 = z2 * c2 + z1 * s2
+        tl.store(oq_ptr + y_base + d_offs[None, :], y1.to(oq_ptr.dtype.element_ty), mask=mask2d)
+        tl.store(oq_ptr + y_base + HALF_DIM + d_offs[None, :], y2.to(oq_ptr.dtype.element_ty), mask=mask2d)
+    elif HAS_KV:
+        rem = pid_h - n_q_heads
+        if rem < n_kv_heads:
+            h = rem
+            w1 = tl.load(kw_ptr + d_offs).to(tl.float32)[None, :]
+            w2 = tl.load(kw_ptr + HALF_DIM + d_offs).to(tl.float32)[None, :]
+            cos_base = (b * cos_sb + s * cos_ss)[:, None]
+            sin_base = (b * sin_sb + s * sin_ss)[:, None]
+            x_base = (b * k_sb + s * k_ss + h * k_sh)[:, None]
+            y_base = (b * ok_sb + s * ok_ss + h * ok_sh)[:, None]
+            c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            x1 = tl.load(k_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            x2 = tl.load(k_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
+            rstd = tl.rsqrt(mean_sq + eps)
+            if STORE_RSTD:
+                tl.store(rk_ptr + t_offs * n_kv_heads + h, rstd, mask=t_mask)
+            rstd2d = rstd[:, None]
+            xh1 = x1 * rstd2d
+            xh2 = x2 * rstd2d
+            z1 = xh1 * w1
+            z2 = xh2 * w2
+            y1 = z1 * c1 - z2 * s1
+            y2 = z2 * c2 + z1 * s2
+            tl.store(ok_ptr + y_base + d_offs[None, :], y1.to(ok_ptr.dtype.element_ty), mask=mask2d)
+            tl.store(ok_ptr + y_base + HALF_DIM + d_offs[None, :], y2.to(ok_ptr.dtype.element_ty), mask=mask2d)
+            if K_EQ_V:
+                ov_base = (b * ov_sb + s * ov_ss + h * ov_sh)[:, None]
+                tl.store(ov_ptr + ov_base + d_offs[None, :], xh1.to(ov_ptr.dtype.element_ty), mask=mask2d)
+                tl.store(ov_ptr + ov_base + HALF_DIM + d_offs[None, :], xh2.to(ov_ptr.dtype.element_ty), mask=mask2d)
+        elif not K_EQ_V:
+            h = rem - n_kv_heads
+            x_base = (b * v_sb + s * v_ss + h * v_sh)[:, None]
+            y_base = (b * ov_sb + s * ov_ss + h * ov_sh)[:, None]
+            x1 = tl.load(v_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            x2 = tl.load(v_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
+            rstd = tl.rsqrt(mean_sq + eps)
+            if STORE_RSTD:
+                tl.store(rv_ptr + t_offs * n_kv_heads + h, rstd, mask=t_mask)
+            rstd2d = rstd[:, None]
+            tl.store(ov_ptr + y_base + d_offs[None, :], (x1 * rstd2d).to(ov_ptr.dtype.element_ty), mask=mask2d)
+            tl.store(ov_ptr + y_base + HALF_DIM + d_offs[None, :], (x2 * rstd2d).to(ov_ptr.dtype.element_ty), mask=mask2d)
+
+
+@triton.jit(
+    do_not_specialize=[
+        "seq_len",
+        "n_tokens",
+        "chunk_t",
         "n_q_heads",
         "n_kv_heads",
         "eps",
@@ -184,6 +347,8 @@ def _qkv_norm_rope_fwd_kernel(
     rk_ptr,
     rv_ptr,
     seq_len,
+    n_tokens,
+    chunk_t,
     n_q_heads,
     n_kv_heads,
     eps,
@@ -216,51 +381,25 @@ def _qkv_norm_rope_fwd_kernel(
     HEAD_DIM: tl.constexpr,
     ALIGNED: tl.constexpr,
 ):
-    bs = tl.program_id(0).to(tl.int64)
+    pid_t = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
-    b = bs // seq_len
-    s = bs - b * seq_len
+    t_start = pid_t * chunk_t
+    t_end = tl.minimum(t_start + chunk_t, n_tokens)
 
     offs = tl.max_contiguous(tl.arange(0, HALF_DIM), HALF_DIM)
     inv_d = 1.0 / HEAD_DIM
 
     if pid_h < n_q_heads:
         h = pid_h
-        cos_base = b * cos_sb + s * cos_ss
-        sin_base = b * sin_sb + s * sin_ss
-        x_base = b * q_sb + s * q_ss + h * q_sh
-        y_base = b * oq_sb + s * oq_ss + h * oq_sh
-        if ALIGNED:
-            cos_base = tl.multiple_of(cos_base, 8)
-            sin_base = tl.multiple_of(sin_base, 8)
-            x_base = tl.multiple_of(x_base, 8)
-            y_base = tl.multiple_of(y_base, 8)
-        c1 = tl.load(cos_ptr + cos_base + offs).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base + HALF_DIM + offs).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_base + offs).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_base + HALF_DIM + offs).to(tl.float32)
         w1 = tl.load(qw_ptr + offs).to(tl.float32)
         w2 = tl.load(qw_ptr + HALF_DIM + offs).to(tl.float32)
-        x1 = tl.load(q_ptr + x_base + offs).to(tl.float32)
-        x2 = tl.load(q_ptr + x_base + HALF_DIM + offs).to(tl.float32)
-        mean_sq = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) * inv_d
-        rstd = tl.rsqrt(mean_sq + eps)
-        if STORE_RSTD:
-            tl.store(rq_ptr + bs * n_q_heads + h, rstd)
-        z1 = x1 * rstd * w1
-        z2 = x2 * rstd * w2
-        y1 = z1 * c1 - z2 * s1
-        y2 = z2 * c2 + z1 * s2
-        tl.store(oq_ptr + y_base + offs, y1.to(oq_ptr.dtype.element_ty))
-        tl.store(oq_ptr + y_base + HALF_DIM + offs, y2.to(oq_ptr.dtype.element_ty))
-    elif HAS_KV:
-        rem = pid_h - n_q_heads
-        if rem < n_kv_heads:
-            h = rem
+        for bs in range(t_start, t_end):
+            b = bs // seq_len
+            s = bs - b * seq_len
             cos_base = b * cos_sb + s * cos_ss
             sin_base = b * sin_sb + s * sin_ss
-            x_base = b * k_sb + s * k_ss + h * k_sh
-            y_base = b * ok_sb + s * ok_ss + h * ok_sh
+            x_base = b * q_sb + s * q_ss + h * q_sh
+            y_base = b * oq_sb + s * oq_ss + h * oq_sh
             if ALIGNED:
                 cos_base = tl.multiple_of(cos_base, 8)
                 sin_base = tl.multiple_of(sin_base, 8)
@@ -270,43 +409,78 @@ def _qkv_norm_rope_fwd_kernel(
             c2 = tl.load(cos_ptr + cos_base + HALF_DIM + offs).to(tl.float32)
             s1 = tl.load(sin_ptr + sin_base + offs).to(tl.float32)
             s2 = tl.load(sin_ptr + sin_base + HALF_DIM + offs).to(tl.float32)
-            w1 = tl.load(kw_ptr + offs).to(tl.float32)
-            w2 = tl.load(kw_ptr + HALF_DIM + offs).to(tl.float32)
-            x1 = tl.load(k_ptr + x_base + offs).to(tl.float32)
-            x2 = tl.load(k_ptr + x_base + HALF_DIM + offs).to(tl.float32)
+            x1 = tl.load(q_ptr + x_base + offs).to(tl.float32)
+            x2 = tl.load(q_ptr + x_base + HALF_DIM + offs).to(tl.float32)
             mean_sq = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) * inv_d
             rstd = tl.rsqrt(mean_sq + eps)
             if STORE_RSTD:
-                tl.store(rk_ptr + bs * n_kv_heads + h, rstd)
-            xh1 = x1 * rstd
-            xh2 = x2 * rstd
-            z1 = xh1 * w1
-            z2 = xh2 * w2
+                tl.store(rq_ptr + bs * n_q_heads + h, rstd)
+            z1 = x1 * rstd * w1
+            z2 = x2 * rstd * w2
             y1 = z1 * c1 - z2 * s1
             y2 = z2 * c2 + z1 * s2
-            tl.store(ok_ptr + y_base + offs, y1.to(ok_ptr.dtype.element_ty))
-            tl.store(ok_ptr + y_base + HALF_DIM + offs, y2.to(ok_ptr.dtype.element_ty))
-            if K_EQ_V:
-                ov_base = b * ov_sb + s * ov_ss + h * ov_sh
+            tl.store(oq_ptr + y_base + offs, y1.to(oq_ptr.dtype.element_ty))
+            tl.store(oq_ptr + y_base + HALF_DIM + offs, y2.to(oq_ptr.dtype.element_ty))
+    elif HAS_KV:
+        rem = pid_h - n_q_heads
+        if rem < n_kv_heads:
+            h = rem
+            w1 = tl.load(kw_ptr + offs).to(tl.float32)
+            w2 = tl.load(kw_ptr + HALF_DIM + offs).to(tl.float32)
+            for bs in range(t_start, t_end):
+                b = bs // seq_len
+                s = bs - b * seq_len
+                cos_base = b * cos_sb + s * cos_ss
+                sin_base = b * sin_sb + s * sin_ss
+                x_base = b * k_sb + s * k_ss + h * k_sh
+                y_base = b * ok_sb + s * ok_ss + h * ok_sh
                 if ALIGNED:
-                    ov_base = tl.multiple_of(ov_base, 8)
-                tl.store(ov_ptr + ov_base + offs, xh1.to(ov_ptr.dtype.element_ty))
-                tl.store(ov_ptr + ov_base + HALF_DIM + offs, xh2.to(ov_ptr.dtype.element_ty))
+                    cos_base = tl.multiple_of(cos_base, 8)
+                    sin_base = tl.multiple_of(sin_base, 8)
+                    x_base = tl.multiple_of(x_base, 8)
+                    y_base = tl.multiple_of(y_base, 8)
+                c1 = tl.load(cos_ptr + cos_base + offs).to(tl.float32)
+                c2 = tl.load(cos_ptr + cos_base + HALF_DIM + offs).to(tl.float32)
+                s1 = tl.load(sin_ptr + sin_base + offs).to(tl.float32)
+                s2 = tl.load(sin_ptr + sin_base + HALF_DIM + offs).to(tl.float32)
+                x1 = tl.load(k_ptr + x_base + offs).to(tl.float32)
+                x2 = tl.load(k_ptr + x_base + HALF_DIM + offs).to(tl.float32)
+                mean_sq = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) * inv_d
+                rstd = tl.rsqrt(mean_sq + eps)
+                if STORE_RSTD:
+                    tl.store(rk_ptr + bs * n_kv_heads + h, rstd)
+                xh1 = x1 * rstd
+                xh2 = x2 * rstd
+                z1 = xh1 * w1
+                z2 = xh2 * w2
+                y1 = z1 * c1 - z2 * s1
+                y2 = z2 * c2 + z1 * s2
+                tl.store(ok_ptr + y_base + offs, y1.to(ok_ptr.dtype.element_ty))
+                tl.store(ok_ptr + y_base + HALF_DIM + offs, y2.to(ok_ptr.dtype.element_ty))
+                if K_EQ_V:
+                    ov_base = b * ov_sb + s * ov_ss + h * ov_sh
+                    if ALIGNED:
+                        ov_base = tl.multiple_of(ov_base, 8)
+                    tl.store(ov_ptr + ov_base + offs, xh1.to(ov_ptr.dtype.element_ty))
+                    tl.store(ov_ptr + ov_base + HALF_DIM + offs, xh2.to(ov_ptr.dtype.element_ty))
         elif not K_EQ_V:
             h = rem - n_kv_heads
-            x_base = b * v_sb + s * v_ss + h * v_sh
-            y_base = b * ov_sb + s * ov_ss + h * ov_sh
-            if ALIGNED:
-                x_base = tl.multiple_of(x_base, 8)
-                y_base = tl.multiple_of(y_base, 8)
-            x1 = tl.load(v_ptr + x_base + offs).to(tl.float32)
-            x2 = tl.load(v_ptr + x_base + HALF_DIM + offs).to(tl.float32)
-            mean_sq = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) * inv_d
-            rstd = tl.rsqrt(mean_sq + eps)
-            if STORE_RSTD:
-                tl.store(rv_ptr + bs * n_kv_heads + h, rstd)
-            tl.store(ov_ptr + y_base + offs, (x1 * rstd).to(ov_ptr.dtype.element_ty))
-            tl.store(ov_ptr + y_base + HALF_DIM + offs, (x2 * rstd).to(ov_ptr.dtype.element_ty))
+            for bs in range(t_start, t_end):
+                b = bs // seq_len
+                s = bs - b * seq_len
+                x_base = b * v_sb + s * v_ss + h * v_sh
+                y_base = b * ov_sb + s * ov_ss + h * ov_sh
+                if ALIGNED:
+                    x_base = tl.multiple_of(x_base, 8)
+                    y_base = tl.multiple_of(y_base, 8)
+                x1 = tl.load(v_ptr + x_base + offs).to(tl.float32)
+                x2 = tl.load(v_ptr + x_base + HALF_DIM + offs).to(tl.float32)
+                mean_sq = (tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) * inv_d
+                rstd = tl.rsqrt(mean_sq + eps)
+                if STORE_RSTD:
+                    tl.store(rv_ptr + bs * n_kv_heads + h, rstd)
+                tl.store(ov_ptr + y_base + offs, (x1 * rstd).to(ov_ptr.dtype.element_ty))
+                tl.store(ov_ptr + y_base + HALF_DIM + offs, (x2 * rstd).to(ov_ptr.dtype.element_ty))
 
 
 @triton.jit(
@@ -588,22 +762,41 @@ class _FusedNormRoPE(torch.autograd.Function):
         if n_tokens > 0 and hq > 0:
             cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
             sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
-            aligned = _is_vec_aligned(q_in, oq, cos_in, sin_in)
-            _qkv_norm_rope_fwd_kernel[(n_tokens, hq)](
-                q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
-                oq, oq, oq, rq, rq, rq,
-                s, hq, 0, eps,
-                q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                0, 0, 0,
-                0, 0, 0,
-                oq.stride(0), oq.stride(1), oq.stride(2),
-                0, 0, 0,
-                0, 0, 0,
-                cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                HAS_KV=False, K_EQ_V=False, STORE_RSTD=need_grad,
-                HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-                num_warps=_num_warps_for_head_dim(d),
-            )  # fmt: skip
+            if d <= _FWD_TILED_MAX_HEAD_DIM:
+                _qkv_norm_rope_fwd_tiled_kernel[(triton.cdiv(n_tokens, _FWD_TILED_BLOCK_T), hq)](
+                    q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
+                    oq, oq, oq, rq, rq, rq,
+                    s, n_tokens, hq, 0, eps,
+                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
+                    0, 0, 0,
+                    0, 0, 0,
+                    oq.stride(0), oq.stride(1), oq.stride(2),
+                    0, 0, 0,
+                    0, 0, 0,
+                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
+                    HAS_KV=False, K_EQ_V=False, STORE_RSTD=need_grad,
+                    HALF_DIM=d // 2, HEAD_DIM=d, BLOCK_T=_FWD_TILED_BLOCK_T,
+                    num_warps=_FWD_TILED_NUM_WARPS,
+                )  # fmt: skip
+            else:
+                aligned = _is_vec_aligned(q_in, oq, cos_in, sin_in)
+                dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, hq, dev_idx)
+                _qkv_norm_rope_fwd_kernel[(grid_t, hq)](
+                    q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
+                    oq, oq, oq, rq, rq, rq,
+                    s, n_tokens, chunk_t, hq, 0, eps,
+                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
+                    0, 0, 0,
+                    0, 0, 0,
+                    oq.stride(0), oq.stride(1), oq.stride(2),
+                    0, 0, 0,
+                    0, 0, 0,
+                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
+                    HAS_KV=False, K_EQ_V=False, STORE_RSTD=need_grad,
+                    HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
+                    num_warps=_num_warps_for_head_dim(d),
+                )  # fmt: skip
         if need_grad:
             ctx.set_materialize_grads(False)
             ctx.save_for_backward(q_in, qw_in, cos_in, sin_in, rq)
@@ -624,8 +817,8 @@ class _FusedNormRoPE(torch.autograd.Function):
             return dxq, dwq, None, None, None
         dq_in = _ensure_unit_last_stride(grad_q)
         dxq = torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype) if needs_dxq else q_in
-        num_sms = _sm_count(q_in.device.index or torch.cuda.current_device())
-        p_tok = min(n_tokens, max(1, (num_sms * _BWD_CTAS_PER_SM) // hq))
+        dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+        p_tok = _bwd_p_tok(n_tokens, hq, dev_idx)
         dwq_p = torch.empty((hq * p_tok, d), device=q_in.device, dtype=torch.float32) if needs_dwq else dxq
         cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
         sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
@@ -698,22 +891,41 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
         if n_tokens > 0 and total_h > 0:
             cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
             sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
-            aligned = _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
-            _qkv_norm_rope_fwd_kernel[(n_tokens, total_h)](
-                q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
-                oq, ok, ov, rq, rk, rv,
-                s, hq, hkv, eps,
-                q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                k_in.stride(0), k_in.stride(1), k_in.stride(2),
-                v_in.stride(0), v_in.stride(1), v_in.stride(2),
-                oq.stride(0), oq.stride(1), oq.stride(2),
-                ok.stride(0), ok.stride(1), ok.stride(2),
-                ov.stride(0), ov.stride(1), ov.stride(2),
-                cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                HAS_KV=True, K_EQ_V=k_eq_v, STORE_RSTD=need_grad,
-                HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-                num_warps=_num_warps_for_head_dim(d),
-            )  # fmt: skip
+            if d <= _FWD_TILED_MAX_HEAD_DIM:
+                _qkv_norm_rope_fwd_tiled_kernel[(triton.cdiv(n_tokens, _FWD_TILED_BLOCK_T), total_h)](
+                    q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                    oq, ok, ov, rq, rk, rv,
+                    s, n_tokens, hq, hkv, eps,
+                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
+                    k_in.stride(0), k_in.stride(1), k_in.stride(2),
+                    v_in.stride(0), v_in.stride(1), v_in.stride(2),
+                    oq.stride(0), oq.stride(1), oq.stride(2),
+                    ok.stride(0), ok.stride(1), ok.stride(2),
+                    ov.stride(0), ov.stride(1), ov.stride(2),
+                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
+                    HAS_KV=True, K_EQ_V=k_eq_v, STORE_RSTD=need_grad,
+                    HALF_DIM=d // 2, HEAD_DIM=d, BLOCK_T=_FWD_TILED_BLOCK_T,
+                    num_warps=_FWD_TILED_NUM_WARPS,
+                )  # fmt: skip
+            else:
+                aligned = _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
+                dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, dev_idx)
+                _qkv_norm_rope_fwd_kernel[(grid_t, total_h)](
+                    q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                    oq, ok, ov, rq, rk, rv,
+                    s, n_tokens, chunk_t, hq, hkv, eps,
+                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
+                    k_in.stride(0), k_in.stride(1), k_in.stride(2),
+                    v_in.stride(0), v_in.stride(1), v_in.stride(2),
+                    oq.stride(0), oq.stride(1), oq.stride(2),
+                    ok.stride(0), ok.stride(1), ok.stride(2),
+                    ov.stride(0), ov.stride(1), ov.stride(2),
+                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
+                    HAS_KV=True, K_EQ_V=k_eq_v, STORE_RSTD=need_grad,
+                    HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
+                    num_warps=_num_warps_for_head_dim(d),
+                )  # fmt: skip
         if need_grad:
             ctx.set_materialize_grads(False)
             ctx.save_for_backward(
@@ -779,8 +991,8 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
         )
 
         total_h = hq + hkv + (0 if k_eq_v else hkv)
-        num_sms = _sm_count(q_in.device.index or torch.cuda.current_device())
-        p_tok = min(n_tokens, max(1, (num_sms * _BWD_CTAS_PER_SM) // total_h))
+        dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+        p_tok = _bwd_p_tok(n_tokens, total_h, dev_idx)
 
         dxq = torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype) if needs_dxq else q_in
         dxk = torch.empty(k_in.shape, device=k_in.device, dtype=k_in.dtype) if needs_dxk else k_in

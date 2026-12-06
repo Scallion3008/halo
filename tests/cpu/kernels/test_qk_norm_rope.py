@@ -13,6 +13,8 @@ from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4RMSNorm, Gemma4TextAttention
 
 from halo.kernels.qk_norm_rope import (
+    _bwd_p_tok,
+    _fwd_1d_chunk_and_grid,
     can_use_fused_norm_rope,
     can_use_fused_qkv_norm_rope,
     eager_norm_rope,
@@ -191,6 +193,18 @@ def test_router_scale_fusion_formula_matches_unfused_in_fp32():
     torch.testing.assert_close(y_got, y_ref, rtol=1e-6, atol=1e-6)
     torch.testing.assert_close(x_got.grad, x_ref.grad, rtol=1e-5, atol=1e-5)
     torch.testing.assert_close(s_got.grad, s_ref.grad, rtol=1e-5, atol=1e-5)
+
+
+def test_fwd_1d_chunk_and_bwd_p_tok_cover_all_tokens(monkeypatch):
+    monkeypatch.setattr("halo.kernels.qk_norm_rope._sm_count", lambda _dev: 148)
+    for n_tokens in (1, 17, 1024, 16384, 32768):
+        for total_h in (16, 18, 32):
+            chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, 0)
+            assert 1 <= chunk_t <= 32
+            assert grid_t >= 1 and grid_t * chunk_t >= n_tokens
+            assert (grid_t - 1) * chunk_t < n_tokens
+            p_tok = _bwd_p_tok(n_tokens, total_h, 0)
+            assert 1 <= p_tok <= n_tokens
 
 
 if __name__ == "__main__":
