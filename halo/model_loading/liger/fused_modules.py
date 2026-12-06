@@ -14,6 +14,7 @@ from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.fused_rms_norm import (
+    fused_add_rms_norm,
     fused_rms_norm,
     should_use_fused_rms_norm,
     warm_model_rms_norm_kernels,
@@ -21,6 +22,7 @@ from halo.kernels.fused_rms_norm import (
 from halo.kernels.rotary import resolve_fused_rope
 from halo.model_loading.liger.cross_entropy import build_composite_lce_forward, build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.model_loading.liger.residual_norm import apply_nemotron_residual_norm_fusion
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 
@@ -82,12 +84,25 @@ def _norm_epsilon(module: nn.Module) -> float:
     return eps
 
 
-def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+def native_rms_norm_forward(
+    self,
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """``x * rsqrt(mean(x²) + eps) * w`` through the high-occupancy Blackwell Triton kernel on CUDA
-    (``HALO_BLACKWELL_RMS_NORM``) and torch's ``F.rms_norm`` on CPU or when disabled. Gemma mode multiplies
+    (``HALO_BLACKWELL_RMS_NORM``) and torch's ``F.rms_norm`` on CPU or when disabled. When ``residual`` is supplied,
+    fuses ``updated = residual + hidden_states`` with the norm and returns ``(normed, updated)``. Gemma mode multiplies
     the weight in fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
     eps = _norm_epsilon(self)
+    if residual is not None:
+        return fused_add_rms_norm(
+            hidden_states,
+            residual,
+            weight,
+            eps=eps,
+            casting_mode=self.native_rms_casting_mode,
+        )
     if should_use_fused_rms_norm(hidden_states, weight):
         return fused_rms_norm(
             hidden_states,
@@ -221,6 +236,8 @@ def apply_fused_modules(
             if getattr(original, _PATCHED_MARKER, None) != "gated_rms_norm":
                 setattr(module, name, _fused_gated_rms_norm_class(original))
         patched.append(f"RMSNorm({', '.join(spec.rms_norm + spec.gated_rms_norm)})")
+        if "nemotron_h" in spec.model_types and apply_nemotron_residual_norm_fusion(module):
+            patched.append("ResidualRMSNorm(NemotronHModel)")
 
     if _glu_flag_on(flags) and spec.glu_mlp:
         for name in spec.glu_mlp:
