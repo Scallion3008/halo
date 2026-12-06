@@ -649,9 +649,10 @@ class EPMoELayerBase(
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
-        backend = self.dispatcher.backend
-        if backend is not None and getattr(backend, "_needs_pad", False):
-            _warm_strided_add(self.hidden_dim, backend._padded_hidden, flat.device, input_dtype)
+        backend = getattr(self.dispatcher, "backend", None)
+        padded_hidden = getattr(backend, "padded_hidden", None)
+        if padded_hidden is not None:
+            _warm_strided_add(self.hidden_dim, padded_hidden, flat.device, input_dtype)
 
         self._record_expert_load(experts)
 
@@ -678,12 +679,16 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
-            side = self._pending_combine_side_stream
-            if side is not None:
-                # Gate ``side`` after expert compute and before ``combine`` waits on DeepEP so ``side_fn`` starts right
-                # alongside ``combine_impl`` even when ``CUDA_DEVICE_MAX_CONNECTIONS > 1``.
-                side.wait_stream(torch.cuda.current_stream(output.device))
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            try:
+                side = getattr(self, "_pending_combine_side_stream", None)
+                if side is not None:
+                    # Gate ``side`` after expert compute and before ``combine`` waits on DeepEP so ``side_fn`` starts right
+                    # alongside ``combine_impl`` even when ``CUDA_DEVICE_MAX_CONNECTIONS > 1``.
+                    side.wait_stream(torch.cuda.current_stream(output.device))
+                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+            finally:
+                if backend is not None:
+                    backend.clear_pending_zero_padded()
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

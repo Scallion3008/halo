@@ -5,10 +5,15 @@ Kernels walk sentinel-padded ``inv_map`` instead of materializing ``[recv_N, top
 slots, token-less rows and empty dispatch.
 """
 
+from unittest.mock import patch
+
 import torch
 
+from halo.distributed.expert_parallel.deepep import backends as backends_mod
+from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.kernels import moe_permute
 from halo.kernels.moe_permute import (
+    MoEGatherPermute,
     MoEWeightedUnpermute,
     build_inv_map,
     gather_reduce_rows,
@@ -237,7 +242,7 @@ def test_gather_rows_one_compile_serves_aligned_strides_and_counts():
     kernel.device_caches.clear()
     reduce_kernel.device_caches.clear()
 
-    warm_permute_kernels(16, 2688, 6, torch.device("cuda"), torch.bfloat16)
+    warm_permute_kernels(16, 2688, 6, torch.device("cuda"), torch.bfloat16, 2816)
     warm_rows = len(kernel.device_caches[torch.cuda.current_device()][0])
     warm_reduce = len(reduce_kernel.device_caches[torch.cuda.current_device()][0])
 
@@ -248,7 +253,93 @@ def test_gather_rows_one_compile_serves_aligned_strides_and_counts():
     assert len(kernel.device_caches[torch.cuda.current_device()][0]) == warm_rows, (
         "gather_rows compiled a new binary past warm_permute_kernels"
     )
-    assert len(reduce_kernel.device_caches[torch.cuda.current_device()][0]) == warm_reduce
+    # Padded and unpadded gather_reduce_rows across row counts must compile zero new binaries past warm_permute_kernels.
+    generator = torch.Generator(device="cuda").manual_seed(42)
+    for n_tokens in (1, 17, 131):
+        _, inv_map = _routing(n_tokens, 6, n_tokens * 2, generator)
+        src = torch.randn(n_tokens * 2, 2688, device="cuda", dtype=torch.bfloat16)
+        w = torch.rand(n_tokens * 2, device="cuda", dtype=torch.bfloat16)
+        gather_reduce_rows(src, inv_map, out_padded_hidden=2816)
+        gather_reduce_rows(src, inv_map, w, out_padded_hidden=2816)
+        gather_reduce_rows(src, inv_map)
+        gather_reduce_rows(src, inv_map, w)
+    assert len(reduce_kernel.device_caches[torch.cuda.current_device()][0]) == warm_reduce, (
+        "padded gather_reduce_rows compiled a new binary past warm_permute_kernels"
+    )
+
+
+def test_gather_reduce_fused_zero_pad_and_backend_handoff():
+    """Fused zero-pad in ``_gather_reduce_kernel`` matches unpadded values bit-for-bit, writes exact zeros in trailing
+    columns across N_TILES 1..4 / tile-crossing / 2D / unaligned / weighted (including w=inf) / empty cases, and safely
+    hands off to ``_ElasticBackend._pad_or_reuse`` while rejecting arbitrary strided views with NaN/Inf garbage."""
+    generator = torch.Generator(device="cuda").manual_seed(99)
+    cases = (
+        (65, 6, 2688, 2816, 0.25),  # Nemotron Lightning (N_TILES=3, pad fits in last tile)
+        (49, 4, 2880, 3072, 0.5),  # GptOss (N_TILES=3, pad ends at 3072)
+        (33, 4, 2048, 2304, 0.5),  # Crosses from 2 tiles into 3rd (2D fallback)
+        (41, 4, 100, 256, 0.8),  # Unaligned hidden -> aligned pad
+        (29, 4, 5120, 5376, 0.5),  # 2D (>4096)
+    )
+    for n_tokens, top_k, hidden, padded, fill in cases:
+        n_sorted = int(n_tokens * top_k * fill)
+        _, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
+        src = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
+        w = torch.rand(n_sorted, generator=generator, device="cuda", dtype=torch.bfloat16)
+        for weight in (None, w):
+            bufs: list[torch.Tensor] = []
+            out = gather_reduce_rows(src, inv_map, weight, out_padded_hidden=padded, on_padded_buf=bufs.append)
+            ref = gather_reduce_rows(src, inv_map, weight)
+            assert out.shape == (n_tokens, hidden) and out.stride() == (padded, 1)
+            assert len(bufs) == 1 and bufs[0].shape == (n_tokens, padded)
+            assert torch.equal(out, ref), (hidden, padded, weight is not None)
+            assert torch.count_nonzero(bufs[0][:, hidden:]) == 0, (hidden, padded, weight is not None)
+
+    # Non-finite weight must NOT contaminate trailing pad columns (0.0 * inf -> NaN guard).
+    _, inv_map = _routing(16, 6, 32, generator)
+    src = torch.randn(32, 2688, device="cuda", dtype=torch.bfloat16)
+    w_inf = torch.full((32,), float("inf"), device="cuda", dtype=torch.bfloat16)
+    bufs = []
+    gather_reduce_rows(src, inv_map, w_inf, out_padded_hidden=2816, on_padded_buf=bufs.append)
+    assert torch.isfinite(bufs[0][:, 2688:]).all() and torch.count_nonzero(bufs[0][:, 2688:]) == 0
+
+    # End-to-end autograd backward handoff (MoEGatherPermute -> Dispatch.backward -> _ElasticBackend._pad_or_reuse).
+    # In real training, recv_x is a non-leaf output of DeepEPDispatchFunction (not a leaf AccumulateGrad target).
+    class _StubDispatcher:
+        hidden_dim = 2688
+
+    backend = _ElasticBackend(_StubDispatcher())
+    seen_reused: list[torch.Tensor] = []
+
+    class _FakeDispatch(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x.view_as(x)
+
+        @staticmethod
+        def backward(ctx, grad_recv_x):
+            assert grad_recv_x.stride() == (2816, 1)
+            with patch.object(backends_mod, "pad_hidden_dim", side_effect=AssertionError("must reuse zero-padded grad")):
+                reused = backend._pad_or_reuse(grad_recv_x)
+            assert reused.shape == (32, 2816) and reused.data_ptr() == grad_recv_x.data_ptr()
+            assert torch.count_nonzero(reused[:, 2688:]) == 0
+            seen_reused.append(reused)
+            return reused[:, :2688]
+
+    token_idx, inv_map = _routing(32, 6, 48, generator)
+    tokens = torch.randn(32, 2688, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    recv_x = _FakeDispatch.apply(tokens)
+    sorted_tok = MoEGatherPermute.apply(recv_x, token_idx, inv_map, backend.padded_hidden, backend.record_zero_padded)
+    sorted_tok.backward(torch.randn_like(sorted_tok))
+    assert len(seen_reused) == 1 and tokens.grad is not None
+
+    # Unrelated strided view with NaN/Inf in trailing columns must take pad_hidden_dim and zero trailing cols.
+    garbage = torch.randn(32, 2816, device="cuda", dtype=torch.bfloat16)
+    garbage[:, 2688:] = float("nan")
+    garbage[0, 2688] = float("inf")
+    cleaned = backend._pad_or_reuse(garbage[:, :2688])
+    assert cleaned.data_ptr() != garbage.data_ptr()
+    assert torch.equal(cleaned[:, :2688], garbage[:, :2688])
+    assert torch.isfinite(cleaned[:, 2688:]).all() and torch.count_nonzero(cleaned[:, 2688:]) == 0
 
 
 @gpu_test_main(exact_world_size=1, prefix="moe_permute", partial_state=False)
@@ -282,6 +373,11 @@ def run(ctx) -> dict:
         checks,
         "gather_rows_one_compile_serves_aligned_strides_and_counts",
         test_gather_rows_one_compile_serves_aligned_strides_and_counts,
+    )
+    record_check(
+        checks,
+        "gather_reduce_fused_zero_pad_and_backend_handoff",
+        test_gather_reduce_fused_zero_pad_and_backend_handoff,
     )
     return {"checks": checks}
 

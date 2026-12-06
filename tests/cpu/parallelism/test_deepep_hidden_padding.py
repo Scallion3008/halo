@@ -4,11 +4,15 @@ pads to 3072; the EP correctness tests all run models whose hidden divides 256."
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
+from halo.distributed.expert_parallel.deepep import backends as backends_mod
 from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend
 from halo.distributed.expert_parallel.deepep.capacity import DEEPEP_HIDDEN_ALIGN
+from halo.kernels.moe_permute import build_inv_map, gather_reduce_rows
 
 # The first pads (GptOss), the rest already conform.
 GPTOSS_HIDDEN = 2880
@@ -105,6 +109,71 @@ def test_the_round_trip_holds_for_the_shapes_a_dispatch_produces(shape):
     back = backend._slice(backend._pad(tokens))
     assert back.shape == tokens.shape
     assert torch.equal(back, tokens)
+
+
+def test_pad_or_reuse_skips_pad_only_for_recorded_zero_padded_buffers():
+    """Fused zero-pad handoff from ``gather_reduce_rows`` avoids a pad copy, while arbitrary strided views carrying
+    non-zero/NaN trailing garbage, offset slices, and second reads always take ``pad_hidden_dim``."""
+    hidden = 2688
+    backend = _backend(hidden)
+    assert backend.padded_hidden == 2816
+    assert _backend(256).padded_hidden is None
+
+    torch.manual_seed(1)
+    n_out, top_k = 7, 4
+    idx = torch.tensor([0, 0, 2, 5, 5, 5], dtype=torch.long)
+    inv_map = build_inv_map(idx, n_out, top_k)
+    src = torch.randn(idx.numel(), hidden, dtype=torch.bfloat16)
+
+    recorded: list[torch.Tensor] = []
+    out = gather_reduce_rows(
+        src,
+        inv_map,
+        out_padded_hidden=backend.padded_hidden,
+        on_padded_buf=lambda buf: (recorded.append(buf), backend.record_zero_padded(buf)),
+    )
+    assert len(recorded) == 1
+    assert out.shape == (n_out, hidden)
+    assert out.stride() == (2816, 1)
+
+    with patch.object(backends_mod, "pad_hidden_dim", side_effect=AssertionError("must not copy")) as _mock:
+        reused = backend._pad_or_reuse(out)
+    assert reused is recorded[0]
+    assert reused.shape == (n_out, 2816)
+    assert torch.equal(reused[:, :hidden], out)
+    assert torch.count_nonzero(reused[:, hidden:]) == 0
+
+    # Single-use pop: a second call must not reuse without a fresh handoff.
+    second = backend._pad_or_reuse(out)
+    assert second.data_ptr() != reused.data_ptr()
+    assert torch.equal(second[:, :hidden], out)
+    assert torch.count_nonzero(second[:, hidden:]) == 0
+
+    # Arbitrary strided view with NaN/Inf/garbage in trailing columns must NEVER bypass pad_hidden_dim.
+    wide_garbage = torch.randn(n_out, 2816, dtype=torch.bfloat16)
+    wide_garbage[:, hidden:] = float("nan")
+    wide_garbage[0, hidden] = float("inf")
+    garbage_view = wide_garbage[:, :hidden]
+    assert garbage_view.stride() == (2816, 1) and garbage_view.storage_offset() == 0
+    # Even if a different zero-padded buffer is pending, provenance mismatch forces pad_hidden_dim.
+    backend.record_zero_padded(recorded[0])
+    padded = backend._pad_or_reuse(garbage_view)
+    assert padded.data_ptr() != wide_garbage.data_ptr()
+    assert torch.equal(padded[:, :hidden], garbage_view)
+    assert torch.count_nonzero(padded[:, hidden:]) == 0
+    assert torch.isfinite(padded[:, hidden:]).all()
+
+    # Offset slice (storage_offset != 0) and explicit clear also fall back to pad_hidden_dim.
+    backend.record_zero_padded(recorded[0])
+    offset_padded = backend._pad_or_reuse(out[1:])
+    assert offset_padded.shape == (n_out - 1, 2816)
+    assert torch.equal(offset_padded[:, :hidden], out[1:])
+    assert torch.count_nonzero(offset_padded[:, hidden:]) == 0
+
+    backend.record_zero_padded(recorded[0])
+    backend.clear_pending_zero_padded()
+    cleared_padded = backend._pad_or_reuse(out)
+    assert cleared_padded.data_ptr() != recorded[0].data_ptr()
 
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@ reference, in float64, forward and backward. CPU pins the eager forms."""
 import pytest
 import torch
 
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map
+from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from tests.common.ep_stubs import StubEPLayerBase
 
 
@@ -194,6 +194,20 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+
+
+def test_gather_reduce_rows_out_padded_hidden_cpu():
+    sorted_token_idx, inv_map = _make_routing(16, 4, seed=21)
+    n_sorted, hidden, padded = sorted_token_idx.numel(), 10, 16
+    src = torch.randn(n_sorted, hidden, dtype=torch.float64)
+    w = torch.rand(n_sorted, dtype=torch.float64)
+    bufs: list[torch.Tensor] = []
+    out = gather_reduce_rows(src, inv_map, w, out_padded_hidden=padded, on_padded_buf=bufs.append)
+    ref = gather_reduce_rows(src, inv_map, w)
+    assert out.shape == (16, hidden) and out.stride() == (padded, 1)
+    assert len(bufs) == 1 and bufs[0].shape == (16, padded)
+    assert torch.equal(out, ref)
+    assert torch.count_nonzero(bufs[0][:, hidden:]) == 0
 
 
 if __name__ == "__main__":

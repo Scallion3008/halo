@@ -328,6 +328,7 @@ class DeepEPBackend(ABC):
     def __init__(self, dispatcher: DeepEPDispatcher):
         self._d = dispatcher
         self._arena: _Arena | None = None
+        self._pending_zero_padded: torch.Tensor | None = None
 
     @property
     def buffer(self):
@@ -337,6 +338,20 @@ class DeepEPBackend(ABC):
     def accepts_strided_input(self) -> bool:
         """Whether the backend reads 2D row-strided inputs (``stride(-1) == 1``) without a leading copy."""
         return False
+
+    @property
+    def padded_hidden(self) -> int | None:
+        """Wire width when hidden padding is active on this backend, else ``None``."""
+        return None
+
+    def record_zero_padded(self, buf: torch.Tensor) -> None:
+        """Register a backing ``[N, padded_hidden]`` buffer whose trailing pad columns are already zero."""
+        if self.padded_hidden is not None:
+            self._pending_zero_padded = buf
+
+    def clear_pending_zero_padded(self) -> None:
+        """Drop any unconsumed zero-padded buffer handoff."""
+        self._pending_zero_padded = None
 
     @abstractmethod
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
@@ -360,6 +375,7 @@ class DeepEPBackend(ABC):
         """A combine's backward, a dispatch reusing the routing layout ``handle`` carries → ``grad_x``."""
 
     def destroy(self, *, free_buffer: bool) -> None:
+        self._pending_zero_padded = None
         arena, self._arena = self._arena, None
         if arena is not None:
             arena.release(free_buffer=free_buffer)
@@ -381,6 +397,10 @@ class _ElasticBackend(DeepEPBackend):
     @property
     def accepts_strided_input(self) -> bool:
         return self._needs_pad
+
+    @property
+    def padded_hidden(self) -> int | None:
+        return self._padded_hidden if self._needs_pad else None
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
@@ -491,13 +511,16 @@ class _ElasticBackend(DeepEPBackend):
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
         grad_x, grad_w, _ = self.buffer.combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._pad_or_reuse(grad_recv_x),
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
         )
         return self._unpad(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+            self._pad_or_reuse(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(combined_x)
 
@@ -507,6 +530,34 @@ class _ElasticBackend(DeepEPBackend):
             self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
         )
         return self._slice(grad_x)
+
+    def _try_unwrap_zero_padded(self, t: torch.Tensor) -> torch.Tensor | None:
+        """Return the backing ``[N, _padded_hidden]`` buffer only when ``t`` is an exact leading-column view of the
+        zero-padded tensor just handed off by ``gather_reduce_rows``; always clears the handoff slot."""
+        buf, self._pending_zero_padded = self._pending_zero_padded, None
+        if (
+            buf is not None
+            and t.ndim == 2
+            and t.shape[0] > 0
+            and t.device == buf.device
+            and t.dtype == buf.dtype
+            and t.shape == (buf.shape[0], self._d.hidden_dim)
+            and buf.shape[1] == self._padded_hidden
+            and t.stride() == (self._padded_hidden, 1)
+            and t.storage_offset() == 0
+            and t.data_ptr() == buf.data_ptr()
+            and t.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
+        ):
+            return buf
+        return None
+
+    def _pad_or_reuse(self, t: torch.Tensor) -> torch.Tensor:
+        if not self._needs_pad:
+            return t
+        buf = self._try_unwrap_zero_padded(t)
+        if buf is not None:
+            return buf
+        return pad_hidden_dim(t, self._padded_hidden)
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""

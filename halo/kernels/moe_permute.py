@@ -3,6 +3,8 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import triton
 import triton.language as tl
@@ -22,8 +24,9 @@ _BWD_MAX_BLOCK_H = 4096
 _SMALL_INDEX_ROWS = 16
 
 
-# ``n_src`` (the dispatch's sorted-row count) changes every step; see ``fused_glu._glu_fwd_kernel``.
-@triton.jit(do_not_specialize=["n_src"])
+# ``n_src`` (the dispatch's sorted-row count) changes every step and ``out_stride`` varies between contiguous and
+# DeepEP-padded outputs; unspecialized, one binary serves both when alignment and tile count match.
+@triton.jit(do_not_specialize=["n_src", "out_stride"])
 def _gather_reduce_kernel(
     src_ptr,
     weight_ptr,
@@ -31,16 +34,20 @@ def _gather_reduce_kernel(
     out_ptr,
     n_src,
     hidden,
+    out_stride,
     TOP_K: tl.constexpr,
     HAS_WEIGHT: tl.constexpr,
     ALIGNED_H: tl.constexpr,
+    ALIGNED_OUT: tl.constexpr,
     BLOCK_H: tl.constexpr,
     N_TILES: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     h_i64 = hidden.to(tl.int64)
     h_units = h_i64 // 8
-    out_off = (row * h_units) * 8 if ALIGNED_H else row * h_i64
+    os_i64 = out_stride.to(tl.int64)
+    os_units = os_i64 // 8
+    out_off = (row * os_units) * 8 if ALIGNED_OUT else row * os_i64
     op = out_ptr + out_off
     inv_base = inv_map_ptr + row * TOP_K
     out_dtype = out_ptr.dtype.element_ty
@@ -48,8 +55,11 @@ def _gather_reduce_kernel(
     if N_TILES == 0:
         col_start = tl.program_id(1) * BLOCK_H
         cols = col_start + tl.arange(0, BLOCK_H)
-        acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
-        if col_start + BLOCK_H <= hidden:
+        if col_start >= hidden:
+            out_mask = cols < out_stride
+            tl.store(op + cols, tl.zeros((BLOCK_H,), dtype=out_dtype), mask=out_mask, eviction_policy="evict_first")
+        elif col_start + BLOCK_H <= hidden:
+            acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
             for k in tl.static_range(TOP_K):
                 src_row = tl.load(inv_base + k).to(tl.int64)
                 # CTA-uniform scalar check: skips vector loads and FMAs on sentinel slots (~4.7/6 at EP8).
@@ -61,37 +71,43 @@ def _gather_reduce_kernel(
                     acc += vals
             tl.store(op + cols, acc.to(out_dtype), eviction_policy="evict_first")
         else:
-            col_mask = cols < hidden
+            in_mask = cols < hidden
+            out_mask = cols < out_stride
+            acc = tl.zeros((BLOCK_H,), dtype=tl.float32)
             for k in tl.static_range(TOP_K):
                 src_row = tl.load(inv_base + k).to(tl.int64)
                 if src_row < n_src:
                     src_off = (src_row * h_units) * 8 if ALIGNED_H else src_row * h_i64
                     vals = tl.load(
-                        (src_ptr + src_off) + cols, mask=col_mask, other=0.0, eviction_policy="evict_first"
+                        (src_ptr + src_off) + cols, mask=in_mask, other=0.0, eviction_policy="evict_first"
                     ).to(tl.float32)
                     if HAS_WEIGHT:
                         vals = vals * tl.load(weight_ptr + src_row).to(tl.float32)
                     acc += vals
-            tl.store(op + cols, acc.to(out_dtype), mask=col_mask, eviction_policy="evict_first")
+            acc = tl.where(in_mask, acc, 0.0)
+            tl.store(op + cols, acc.to(out_dtype), mask=out_mask, eviction_policy="evict_first")
     elif N_TILES == 1:
         c0 = tl.arange(0, BLOCK_H)
-        m0 = c0 < hidden
+        m0_in = c0 < hidden
+        m0_out = c0 < out_stride
         acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for k in tl.static_range(TOP_K):
             src_row = tl.load(inv_base + k).to(tl.int64)
             if src_row < n_src:
                 src_off = (src_row * h_units) * 8 if ALIGNED_H else src_row * h_i64
-                v0 = tl.load((src_ptr + src_off) + c0, mask=m0, other=0.0, eviction_policy="evict_first").to(
+                v0 = tl.load((src_ptr + src_off) + c0, mask=m0_in, other=0.0, eviction_policy="evict_first").to(
                     tl.float32
                 )
                 if HAS_WEIGHT:
                     v0 = v0 * tl.load(weight_ptr + src_row).to(tl.float32)
                 acc0 += v0
-        tl.store(op + c0, acc0.to(out_dtype), mask=m0, eviction_policy="evict_first")
+        acc0 = tl.where(m0_in, acc0, 0.0)
+        tl.store(op + c0, acc0.to(out_dtype), mask=m0_out, eviction_policy="evict_first")
     elif N_TILES == 2:
         c0 = tl.arange(0, BLOCK_H)
         c1 = BLOCK_H + tl.arange(0, BLOCK_H)
-        m1 = c1 < hidden
+        m1_in = c1 < hidden
+        m1_out = c1 < out_stride
         acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         for k in tl.static_range(TOP_K):
@@ -99,7 +115,7 @@ def _gather_reduce_kernel(
             if src_row < n_src:
                 sp = src_ptr + ((src_row * h_units) * 8 if ALIGNED_H else src_row * h_i64)
                 v0 = tl.load(sp + c0, eviction_policy="evict_first").to(tl.float32)
-                v1 = tl.load(sp + c1, mask=m1, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                v1 = tl.load(sp + c1, mask=m1_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if HAS_WEIGHT:
                     w = tl.load(weight_ptr + src_row).to(tl.float32)
                     acc0 += v0 * w
@@ -107,13 +123,15 @@ def _gather_reduce_kernel(
                 else:
                     acc0 += v0
                     acc1 += v1
+        acc1 = tl.where(m1_in, acc1, 0.0)
         tl.store(op + c0, acc0.to(out_dtype), eviction_policy="evict_first")
-        tl.store(op + c1, acc1.to(out_dtype), mask=m1, eviction_policy="evict_first")
+        tl.store(op + c1, acc1.to(out_dtype), mask=m1_out, eviction_policy="evict_first")
     elif N_TILES == 3:
         c0 = tl.arange(0, BLOCK_H)
         c1 = BLOCK_H + tl.arange(0, BLOCK_H)
         c2 = 2 * BLOCK_H + tl.arange(0, BLOCK_H)
-        m2 = c2 < hidden
+        m2_in = c2 < hidden
+        m2_out = c2 < out_stride
         acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -123,7 +141,7 @@ def _gather_reduce_kernel(
                 sp = src_ptr + ((src_row * h_units) * 8 if ALIGNED_H else src_row * h_i64)
                 v0 = tl.load(sp + c0, eviction_policy="evict_first").to(tl.float32)
                 v1 = tl.load(sp + c1, eviction_policy="evict_first").to(tl.float32)
-                v2 = tl.load(sp + c2, mask=m2, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                v2 = tl.load(sp + c2, mask=m2_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if HAS_WEIGHT:
                     w = tl.load(weight_ptr + src_row).to(tl.float32)
                     acc0 += v0 * w
@@ -133,15 +151,17 @@ def _gather_reduce_kernel(
                     acc0 += v0
                     acc1 += v1
                     acc2 += v2
+        acc2 = tl.where(m2_in, acc2, 0.0)
         tl.store(op + c0, acc0.to(out_dtype), eviction_policy="evict_first")
         tl.store(op + c1, acc1.to(out_dtype), eviction_policy="evict_first")
-        tl.store(op + c2, acc2.to(out_dtype), mask=m2, eviction_policy="evict_first")
+        tl.store(op + c2, acc2.to(out_dtype), mask=m2_out, eviction_policy="evict_first")
     else:
         c0 = tl.arange(0, BLOCK_H)
         c1 = BLOCK_H + tl.arange(0, BLOCK_H)
         c2 = 2 * BLOCK_H + tl.arange(0, BLOCK_H)
         c3 = 3 * BLOCK_H + tl.arange(0, BLOCK_H)
-        m3 = c3 < hidden
+        m3_in = c3 < hidden
+        m3_out = c3 < out_stride
         acc0 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         acc1 = tl.zeros((BLOCK_H,), dtype=tl.float32)
         acc2 = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -153,7 +173,7 @@ def _gather_reduce_kernel(
                 v0 = tl.load(sp + c0, eviction_policy="evict_first").to(tl.float32)
                 v1 = tl.load(sp + c1, eviction_policy="evict_first").to(tl.float32)
                 v2 = tl.load(sp + c2, eviction_policy="evict_first").to(tl.float32)
-                v3 = tl.load(sp + c3, mask=m3, other=0.0, eviction_policy="evict_first").to(tl.float32)
+                v3 = tl.load(sp + c3, mask=m3_in, other=0.0, eviction_policy="evict_first").to(tl.float32)
                 if HAS_WEIGHT:
                     w = tl.load(weight_ptr + src_row).to(tl.float32)
                     acc0 += v0 * w
@@ -165,10 +185,11 @@ def _gather_reduce_kernel(
                     acc1 += v1
                     acc2 += v2
                     acc3 += v3
+        acc3 = tl.where(m3_in, acc3, 0.0)
         tl.store(op + c0, acc0.to(out_dtype), eviction_policy="evict_first")
         tl.store(op + c1, acc1.to(out_dtype), eviction_policy="evict_first")
         tl.store(op + c2, acc2.to(out_dtype), eviction_policy="evict_first")
-        tl.store(op + c3, acc3.to(out_dtype), mask=m3, eviction_policy="evict_first")
+        tl.store(op + c3, acc3.to(out_dtype), mask=m3_out, eviction_policy="evict_first")
 
 
 # ``row_stride`` varies between contiguous tokens and DeepEP-padded gradient views; unspecialized, one binary serves both.
@@ -314,30 +335,61 @@ def _gather_tile_config(hidden: int) -> tuple[int, int, int]:
     return block_h, (n_tiles if n_tiles <= _GATHER_MAX_REG_TILES else 0), num_warps
 
 
-def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None) -> torch.Tensor:
+def _gather_reduce_tile_config(hidden: int, out_stride: int) -> tuple[int, int, int]:
+    """Tile config for :func:`_gather_reduce_kernel`. Falls back to the 2D grid when ``out_stride`` crosses into a
+    tile beyond ``hidden`` so the 1D register-tiled paths keep unmasked interior loads; 8 warps on multi-tile 1D rows
+    cuts per-thread fp32 accumulator register pressure and raises occupancy."""
+    block_h, n_tiles_arg, num_warps = _gather_tile_config(out_stride)
+    if n_tiles_arg > 1 and (n_tiles_arg - 1) * block_h >= hidden:
+        n_tiles_arg = 0
+    if n_tiles_arg >= 2 and block_h >= _GATHER_MAX_BLOCK_H:
+        num_warps = 8
+    return block_h, n_tiles_arg, num_warps
+
+
+def _gather_reduce(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None,
+    *,
+    out_padded_hidden: int | None = None,
+    on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+) -> torch.Tensor:
     """``out[r] = sum_k w[j] * src[j]`` over ``j = inv_map[r, k] < len(src)``; ``w = 1`` without a weight."""
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
-    out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
+    out_stride = hidden if out_padded_hidden is None else out_padded_hidden
+    if out_stride < hidden:
+        raise ValueError(f"out_padded_hidden ({out_stride}) must be >= hidden ({hidden}).")
+    buf = torch.empty((n_out, out_stride), device=src.device, dtype=src.dtype)
+    out = buf[:, :hidden] if out_stride > hidden else buf
     if n_out == 0 or hidden == 0:
+        if out_stride > hidden and n_out > 0:
+            buf[:, hidden:].zero_()
+        if out_stride > hidden and on_padded_buf is not None:
+            on_padded_buf(buf)
         return out
     src = src.contiguous()
-    block_h, n_tiles_arg, num_warps = _gather_tile_config(hidden)
-    grid = (n_out,) if n_tiles_arg > 0 else (n_out, triton.cdiv(hidden, block_h))
+    block_h, n_tiles_arg, num_warps = _gather_reduce_tile_config(hidden, out_stride)
+    grid = (n_out,) if n_tiles_arg > 0 else (n_out, triton.cdiv(out_stride, block_h))
     _gather_reduce_kernel[grid](
         src,
         weight.contiguous() if weight is not None else src,
         inv_map.contiguous(),
-        out,
+        buf,
         src.shape[0],
         hidden,
+        out_stride,
         TOP_K=top_k,
         HAS_WEIGHT=weight is not None,
         ALIGNED_H=(hidden % _GATHER_ALIGN_ELEMS == 0),
+        ALIGNED_OUT=(out_stride % _GATHER_ALIGN_ELEMS == 0),
         BLOCK_H=block_h,
         N_TILES=n_tiles_arg,
         num_warps=num_warps,
     )
+    if out_stride > hidden and on_padded_buf is not None:
+        on_padded_buf(buf)
     return out
 
 
@@ -378,25 +430,63 @@ def padded_gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch
     return torch.cat([src, pad], 0)[inv_map].sum(dim=1)
 
 
-def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tensor | None = None) -> torch.Tensor:
-    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``."""
+def gather_reduce_rows(
+    src: torch.Tensor,
+    inv_map: torch.Tensor,
+    weight: torch.Tensor | None = None,
+    *,
+    out_padded_hidden: int | None = None,
+    on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+) -> torch.Tensor:
+    """Sum each output row's ``top_k`` source rows (optionally weighted) through ``inv_map``. When
+    ``out_padded_hidden`` exceeds ``src.shape[-1]``, zero-pads trailing columns in the same pass, hands the backing
+    ``[n_out, out_padded_hidden]`` buffer to ``on_padded_buf`` if given, and returns its ``[:, :hidden]`` view."""
     if src.is_cuda:
-        return _gather_reduce(src, inv_map, weight)
-    return padded_gather_reduce(src, inv_map, weight)
+        return _gather_reduce(
+            src, inv_map, weight, out_padded_hidden=out_padded_hidden, on_padded_buf=on_padded_buf
+        )
+    hidden = src.shape[-1]
+    out_stride = hidden if out_padded_hidden is None else out_padded_hidden
+    if out_stride < hidden:
+        raise ValueError(f"out_padded_hidden ({out_stride}) must be >= hidden ({hidden}).")
+    reduced = padded_gather_reduce(src, inv_map, weight)
+    if out_stride == hidden:
+        return reduced
+    buf = torch.empty((reduced.shape[0], out_stride), device=reduced.device, dtype=reduced.dtype)
+    buf[:, :hidden].copy_(reduced)
+    buf[:, hidden:].zero_()
+    if on_padded_buf is not None:
+        on_padded_buf(buf)
+    return buf[:, :hidden]
 
 
 class MoEGatherPermute(torch.autograd.Function):
     """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
-    def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
+    def forward(
+        ctx,
+        tokens: torch.Tensor,
+        sorted_token_idx: torch.Tensor,
+        inv_map: torch.Tensor,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+    ):
         ctx.save_for_backward(inv_map)
+        ctx.out_padded_hidden = out_padded_hidden
+        ctx.on_padded_buf = on_padded_buf
         return gather_rows(tokens, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted, inv_map), None, None
+        grad_tokens = gather_reduce_rows(
+            grad_sorted,
+            inv_map,
+            out_padded_hidden=ctx.out_padded_hidden,
+            on_padded_buf=ctx.on_padded_buf,
+        )
+        return (grad_tokens, *(None,) * (len(ctx.needs_input_grad) - 1))
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
@@ -405,24 +495,35 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
-    def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
+    def forward(
+        ctx,
+        expert_out,
+        weights,
+        sorted_token_idx,
+        inv_map,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
+    ):
         # The backward kernel indexes both by row with unit strides.
         expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
-        return gather_reduce_rows(expert_out, inv_map, weights)
+        return gather_reduce_rows(
+            expert_out, inv_map, weights, out_padded_hidden=out_padded_hidden, on_padded_buf=on_padded_buf
+        )
 
     @staticmethod
     def backward(ctx, grad_out):
         expert_out, weights, sorted_token_idx = ctx.saved_tensors
+        extra_nones = (None,) * (len(ctx.needs_input_grad) - 2)
         if not grad_out.is_cuda:
             gathered = grad_out.index_select(0, sorted_token_idx)
             grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
-                return grad_expert, None, None, None
+                return (grad_expert, None, *extra_nones)
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
-            return grad_expert, grad_weights.to(weights.dtype), None, None
+            return (grad_expert, grad_weights.to(weights.dtype), *extra_nones)
         # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
         n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
@@ -447,7 +548,7 @@ class MoEWeightedUnpermute(torch.autograd.Function):
                 SINGLE_TILE=hidden <= block_h,
                 num_warps=8,
             )
-        return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
+        return (grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, *extra_nones)
 
 
 class MoEExpertBiasGather(torch.autograd.Function):
@@ -469,7 +570,14 @@ class MoEExpertBiasGather(torch.autograd.Function):
         return onehot @ grad_out, None
 
 
-def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:
+def warm_permute_kernels(
+    num_tokens: int,
+    hidden: int,
+    top_k: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    out_padded_hidden: int | None = None,
+) -> None:
     """Call with grad enabled. The operands are zeros, drawn from no generator, so a call inside a recompute region
     leaves the RNG where the recompute expects it; the kernels compile on shape and dtype alone."""
     sorted_token_idx = torch.arange(num_tokens, device=device).repeat_interleave(top_k)
@@ -481,6 +589,9 @@ def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch
     permuted = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
     unpermuted = MoEWeightedUnpermute.apply(expert_out, weights, sorted_token_idx, inv_map)
     torch.autograd.grad(permuted.sum() + unpermuted.sum(), (tokens, expert_out, weights))
+    if out_padded_hidden is not None and out_padded_hidden > hidden:
+        gather_reduce_rows(expert_out.detach(), inv_map, out_padded_hidden=out_padded_hidden)
+        gather_reduce_rows(expert_out.detach(), inv_map, weights.detach(), out_padded_hidden=out_padded_hidden)
     if hidden % _GATHER_ALIGN_ELEMS == 0:
         gather_rows(torch.zeros((num_tokens, hidden + 1), device=device, dtype=dtype)[:, :hidden], sorted_token_idx)
     _warm_index_select(hidden, device, dtype)

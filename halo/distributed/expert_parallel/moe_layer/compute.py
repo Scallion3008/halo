@@ -42,6 +42,7 @@ from halo.kernels.moe_permute import (
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.expert_layout import ExpertLayoutKind
 from halo.runtime.ranks import is_global_main_process
 
@@ -70,6 +71,8 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
         inv_map: torch.Tensor,
         offs: torch.Tensor,
         combine: GluCombine,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         packed = up_or_none is None
         if gate_or_gate_up.stride(-1) != 1:
@@ -89,7 +92,9 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
 
         glu_out = glu_forward(gate, up, combine)
         expert_out = F.grouped_mm(glu_out, down_w, offs=offs)
-        out = gather_reduce_rows(expert_out, inv_map, weights)
+        out = gather_reduce_rows(
+            expert_out, inv_map, weights, out_padded_hidden=out_padded_hidden, on_padded_buf=on_padded_buf
+        )
 
         needs_gate = ctx.needs_input_grad[0]
         needs_up = (not packed) and ctx.needs_input_grad[1]
@@ -124,6 +129,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
         needs_weights = ctx.needs_input_grad[3]
 
         n_sorted = sorted_token_idx.shape[0]
+        extra_nones = (None,) * (len(ctx.needs_input_grad) - 4)
         if n_sorted == 0:
             grad_gate = (
                 torch.empty(ctx.gate_shape, device=grad_out.device, dtype=ctx.gate_dtype) if needs_gate else None
@@ -135,7 +141,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
             grad_weights = (
                 torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
             )
-            return grad_gate, grad_up, grad_down_w, grad_weights, None, None, None, None
+            return (grad_gate, grad_up, grad_down_w, grad_weights, *extra_nones)
 
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
@@ -153,7 +159,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
                 h = glu_forward(gate, up, ctx.combine)
                 h_weighted = h * weights.unsqueeze(-1).to(h.dtype)
                 grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs)
-            return None, None, grad_down_w, None, None, None, None, None
+            return (None, None, grad_down_w, None, *extra_nones)
 
         u = F.grouped_mm(g_raw, down_w.transpose(-2, -1), offs=offs)
 
@@ -184,7 +190,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
             needs_h_weighted=needs_down_w,
         )
         grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs) if needs_down_w else None
-        return grad_gate, grad_up, grad_down_w, grad_weights, None, None, None, None
+        return (grad_gate, grad_up, grad_down_w, grad_weights, *extra_nones)
 
 
 class _FusedRelu2DownUnpermute(torch.autograd.Function):
@@ -201,6 +207,8 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
         sorted_token_idx: torch.Tensor,
         inv_map: torch.Tensor,
         offs: torch.Tensor,
+        out_padded_hidden: int | None = None,
+        on_padded_buf: Callable[[torch.Tensor], None] | None = None,
     ) -> torch.Tensor:
         if up_out.stride(-1) != 1:
             up_out = up_out.contiguous()
@@ -210,7 +218,9 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
 
         relu2_out = relu2_forward(up_out)
         expert_out = F.grouped_mm(relu2_out, down_w, offs=offs)
-        out = gather_reduce_rows(expert_out, inv_map, weights)
+        out = gather_reduce_rows(
+            expert_out, inv_map, weights, out_padded_hidden=out_padded_hidden, on_padded_buf=on_padded_buf
+        )
 
         needs_up = ctx.needs_input_grad[0]
         needs_down_w = ctx.needs_input_grad[1]
@@ -237,6 +247,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
         needs_weights = ctx.needs_input_grad[2]
 
         n_sorted = sorted_token_idx.shape[0]
+        extra_nones = (None,) * (len(ctx.needs_input_grad) - 3)
         if n_sorted == 0:
             grad_up = torch.empty(ctx.up_shape, device=grad_out.device, dtype=ctx.up_dtype) if needs_up else None
             grad_down_w = (
@@ -245,7 +256,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
             grad_weights = (
                 torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
             )
-            return grad_up, grad_down_w, grad_weights, None, None, None
+            return (grad_up, grad_down_w, grad_weights, *extra_nones)
 
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
@@ -257,7 +268,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
                 h = relu2_forward(up_out)
                 h_weighted = h * weights.unsqueeze(-1).to(h.dtype)
                 grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs)
-            return None, grad_down_w, None, None, None, None
+            return (None, grad_down_w, None, *extra_nones)
 
         u = F.grouped_mm(g_raw, down_w.transpose(-2, -1), offs=offs)
         # ``u`` is a fresh backward-only buffer; overwriting it in place for ``dup`` drops one [n_sorted, mid] allocation.
@@ -278,7 +289,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
         )
         del u
         grad_down_w = F.grouped_mm(h_weighted.transpose(-2, -1), g_raw, offs=offs) if needs_down_w else None
-        return dup, grad_down_w, grad_weights, None, None, None
+        return (dup, grad_down_w, grad_weights, *extra_nones)
 
 
 class EPExpertComputeMixin:
@@ -424,7 +435,11 @@ class EPExpertComputeMixin:
                 if grouped:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
-                    warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    padded, _ = self._wire_pad_target()
+                    if padded is not None:
+                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype, padded)
+                    else:
+                        warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
                     self._warm_fused_down_unpermute(device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
@@ -529,6 +544,22 @@ class EPExpertComputeMixin:
             self._expert_adapters_enabled and "down_proj" in self._expert_lora_attrs
         )
 
+    def _wire_pad_target(self) -> tuple[int | None, Callable[[torch.Tensor], None] | None]:
+        """``(padded_hidden, record_fn)`` when this layer's DeepEP backend pads the wire, else ``(None, None)``."""
+        backend = getattr(getattr(self, "dispatcher", None), "backend", None)
+        padded = getattr(backend, "padded_hidden", None)
+        if padded is None:
+            return None, None
+        return padded, backend.record_zero_padded
+
+    def _combine_pad_target(self) -> tuple[int | None, Callable[[torch.Tensor], None] | None]:
+        """Skip pre-padding forward combine outputs during GC recompute, where ``ReplayCombineFunction`` never runs
+        DeepEP combine."""
+        scope = active_recompute_scope()
+        if scope is not None and scope.is_recompute:
+            return None, None
+        return self._wire_pad_target()
+
     @staticmethod
     def _should_recompute_sorted_tokens(tokens: torch.Tensor, n_sorted: int, needs_weight_grad: bool) -> bool:
         """Trade one backward ``index_select`` for saving ``[recv_N, H]`` instead of ``[n_sorted, H]`` when
@@ -560,6 +591,16 @@ class EPExpertComputeMixin:
         with torch.amp.autocast("cuda", dtype=output_dtype):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
+        fwd_pad, fwd_record = self._combine_pad_target()
+        if fwd_pad is not None:
+            return MoEWeightedUnpermute.apply(
+                expert_out.to(output_dtype).contiguous(),
+                sorted_weights.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                fwd_pad,
+                fwd_record,
+            )
         return MoEWeightedUnpermute.apply(
             expert_out.to(output_dtype).contiguous(), sorted_weights.to(output_dtype), sorted_token_idx, inv_map
         )
@@ -581,6 +622,8 @@ class EPExpertComputeMixin:
         )
         n_sorted = sorted_token_idx.shape[0]
         x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
+        bwd_pad, bwd_record = self._wire_pad_target() if x_tokens is tokens else (None, None)
+        fwd_pad, fwd_record = self._combine_pad_target()
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             if self._stores_fused_glu:
@@ -589,10 +632,20 @@ class EPExpertComputeMixin:
                 ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.gate_up_proj.requires_grad)
                 if can_recompute:
                     gate_up = gather_grouped_mm(
-                        x_tokens, self.gate_up_proj.to(output_dtype), sorted_token_idx, inv_map, offs=offs
+                        x_tokens,
+                        self.gate_up_proj.to(output_dtype),
+                        sorted_token_idx,
+                        inv_map,
+                        offs=offs,
+                        out_padded_hidden=bwd_pad,
+                        on_padded_buf=bwd_record,
                     )
                 else:
-                    sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    sorted_tokens = (
+                        MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                        if bwd_pad is not None
+                        else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    )
                     gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
                 gate_arg, up_arg = gate_up, None
             else:
@@ -610,9 +663,15 @@ class EPExpertComputeMixin:
                         sorted_token_idx,
                         inv_map,
                         offs=offs,
+                        out_padded_hidden=bwd_pad,
+                        on_padded_buf=bwd_record,
                     )
                 else:
-                    sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    sorted_tokens = (
+                        MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                        if bwd_pad is not None
+                        else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                    )
                     gate_arg = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype)
                     up_arg = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
 
@@ -625,6 +684,8 @@ class EPExpertComputeMixin:
             inv_map,
             offs,
             self._fused_glu_mul,
+            fwd_pad,
+            fwd_record,
         )
 
     def _compute_experts_grouped_fused_relu2(
@@ -644,6 +705,8 @@ class EPExpertComputeMixin:
         )
         n_sorted = sorted_token_idx.shape[0]
         x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
+        bwd_pad, bwd_record = self._wire_pad_target() if x_tokens is tokens else (None, None)
+        fwd_pad, fwd_record = self._combine_pad_target()
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
             can_recompute = not (
@@ -651,10 +714,20 @@ class EPExpertComputeMixin:
             ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.up_proj.requires_grad)
             if can_recompute:
                 up_out = gather_grouped_mm(
-                    x_tokens, self.up_proj.to(output_dtype), sorted_token_idx, inv_map, offs=offs
+                    x_tokens,
+                    self.up_proj.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                    offs=offs,
+                    out_padded_hidden=bwd_pad,
+                    on_padded_buf=bwd_record,
                 )
             else:
-                sorted_tokens = MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                sorted_tokens = (
+                    MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                    if bwd_pad is not None
+                    else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                )
                 up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
 
         return _FusedRelu2DownUnpermute.apply(
@@ -664,6 +737,8 @@ class EPExpertComputeMixin:
             sorted_token_idx,
             inv_map,
             offs,
+            fwd_pad,
+            fwd_record,
         )
 
     def _grouped_expert_ffn(
@@ -702,7 +777,12 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        bwd_pad, bwd_record = self._wire_pad_target()
+        sorted_tokens = (
+            MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+            if bwd_pad is not None
+            else MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+        )
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(
