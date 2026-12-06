@@ -3,17 +3,150 @@ EP/TP/FSDP/PP shards, and the primitives every clip path shares."""
 
 from __future__ import annotations
 
+import array
 import math
+from collections import defaultdict, deque
 from collections.abc import Callable
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+import triton
+import triton.language as tl
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+_NORM_BLOCK_SIZE = tl.constexpr(4096)
+_NORM_BLOCKS_PER_PROGRAM = 32
+_NORM_PER_PROGRAM = _NORM_BLOCK_SIZE.value * _NORM_BLOCKS_PER_PROGRAM
+_NORM_MAX_TENSORS_PER_LAUNCH = 256
+_NORM_NUM_WARPS = 8
+_NORM_INDEX_ROWS = 3
+_NORM_MIN_TRITON_NUMEL = 65536
+_NORM_MAX_STAGING_BYTES = 256 * 1024
+_NORM_ALIGN_BYTES = tl.constexpr(16)
+_NORM_TRITON_DTYPES = frozenset({torch.bfloat16, torch.float32})
+
+_norm_staging_slots: dict[tuple[torch.device, int], deque[tuple[torch.Tensor, memoryview, torch.cuda.Event]]] = {}
+
+
+@triton.constexpr_function
+def _norm_halvings(size: int) -> int:
+    return size.bit_length() - 1
+
+
+@triton.jit(do_not_specialize=["num_tensors"])
+def _multi_tensor_norm_sq_kernel(
+    base_ptr,
+    index_table,
+    out_partials,
+    num_tensors,
+    ALIGNED: tl.constexpr,
+    TABLE_SIZE: tl.constexpr,
+    BLOCKS_PER_PROGRAM: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Squared L2 norm across up to ``TABLE_SIZE`` contiguous tensors of one dtype in one launch. ``num_tensors`` is
+    unspecialized so varying active-grad counts never recompile mid-run."""
+    pid = tl.program_id(0)
+    tensor = 0
+    for level in tl.static_range(_norm_halvings(TABLE_SIZE)):
+        probe = tl.minimum(tensor + (TABLE_SIZE >> (level + 1)), num_tensors - 1)
+        tensor = tl.where(tl.load(index_table + probe) <= pid, probe, tensor)
+    first_prog = tl.load(index_table + tensor)
+    n_elements = tl.load(index_table + num_tensors + tensor)
+    elem_off = tl.load(index_table + 2 * num_tensors + tensor)
+    if ALIGNED:
+        n_elements = tl.multiple_of(n_elements, _NORM_ALIGN_BYTES // base_ptr.dtype.element_ty.itemsize)
+        elem_off = tl.multiple_of(elem_off, _NORM_ALIGN_BYTES // base_ptr.dtype.element_ty.itemsize)
+    first_block = (pid - first_prog) * BLOCKS_PER_PROGRAM
+    end_block = tl.minimum(first_block + BLOCKS_PER_PROGRAM, tl.cdiv(n_elements, BLOCK_SIZE))
+    acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+    for block in range(first_block, end_block):
+        offsets = block.to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        mask = offsets < n_elements
+        vals = tl.load(base_ptr + elem_off + offsets, mask=mask, other=0.0).to(tl.float32)
+        acc = tl.fma(vals, vals, acc)
+    tl.store(out_partials + pid, tl.sum(acc, axis=0))
+
+
+def _stage_norm_index_table(
+    tensors: list[torch.Tensor], device: torch.device
+) -> tuple[torch.Tensor, int]:
+    """Pack ``(first_program, numel, elem_offset)`` into pinned memory and copy asynchronously to ``device``."""
+    count = len(tensors)
+    base_ptr = tensors[0].data_ptr()
+    elem_size = tensors[0].element_size()
+    first_programs = array.array("q")
+    numels = array.array("q")
+    elem_offs = array.array("q")
+    num_programs = 0
+    for tensor in tensors:
+        n = tensor.numel()
+        first_programs.append(num_programs)
+        numels.append(n)
+        elem_offs.append((tensor.data_ptr() - base_ptr) // elem_size)
+        num_programs += (n + _NORM_PER_PROGRAM - 1) // _NORM_PER_PROGRAM
+
+    total_bytes = _NORM_INDEX_ROWS * count * 8
+    slot_bytes = _NORM_INDEX_ROWS * _NORM_MAX_TENSORS_PER_LAUNCH * 8
+    key = (device, slot_bytes)
+    pool = _norm_staging_slots.get(key)
+    if pool is None:
+        pool = deque()
+        _norm_staging_slots[key] = pool
+
+    slot = None
+    if pool and pool[0][2].query():
+        slot = pool.popleft()
+    elif len(pool) < max(1, _NORM_MAX_STAGING_BYTES // slot_bytes):
+        host_buf = torch.empty(slot_bytes, dtype=torch.uint8, pin_memory=True)
+        slot = (host_buf, memoryview(host_buf.numpy()), torch.cuda.Event())
+
+    if slot is not None:
+        host_buf, host_mv, copy_event = slot
+        idx_view = host_mv[:total_bytes].cast("q")
+        idx_view[0:count] = first_programs
+        idx_view[count : 2 * count] = numels
+        idx_view[2 * count : 3 * count] = elem_offs
+        dev_buf = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        dev_buf.copy_(host_buf[:total_bytes], non_blocking=True)
+        copy_event.record(torch.cuda.current_stream(device))
+        pool.append(slot)
+    else:
+        host_buf = torch.empty(total_bytes, dtype=torch.uint8, pin_memory=True)
+        idx_view = memoryview(host_buf.numpy()).cast("q")
+        idx_view[0:count] = first_programs
+        idx_view[count : 2 * count] = numels
+        idx_view[2 * count : 3 * count] = elem_offs
+        dev_buf = torch.empty(total_bytes, dtype=torch.uint8, device=device)
+        dev_buf.copy_(host_buf, non_blocking=True)
+
+    return dev_buf.view(torch.int64), num_programs
+
+
+def _triton_norm_sq_chunk(tensors: list[torch.Tensor], device: torch.device) -> torch.Tensor:
+    align_bytes = _NORM_ALIGN_BYTES.value
+    elem_size = tensors[0].element_size()
+    vec = align_bytes // elem_size
+    aligned = all((t.data_ptr() % align_bytes == 0) and (t.numel() % vec == 0) for t in tensors)
+    index_table, num_programs = _stage_norm_index_table(tensors, device)
+    partials = torch.empty(num_programs, dtype=torch.float32, device=device)
+    _multi_tensor_norm_sq_kernel[(num_programs,)](
+        tensors[0],
+        index_table,
+        partials,
+        len(tensors),
+        ALIGNED=aligned,
+        TABLE_SIZE=_NORM_MAX_TENSORS_PER_LAUNCH,
+        BLOCKS_PER_PROGRAM=_NORM_BLOCKS_PER_PROGRAM,
+        BLOCK_SIZE=_NORM_BLOCK_SIZE,
+        num_warps=_NORM_NUM_WARPS,
+    )
+    return partials.sum()
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -50,8 +183,40 @@ def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     empty list returns a zero, since every caller reduces the result across ranks."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
-    return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
+
+    by_group: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
+    fallback: list[torch.Tensor] = []
+    for shard in shards:
+        if shard.device.type == "cuda" and shard.dtype in _NORM_TRITON_DTYPES and shard.is_contiguous() and shard.numel():
+            by_group[(shard.device, shard.dtype)].append(shard)
+        else:
+            fallback.append(shard)
+
+    parts: list[torch.Tensor] = []
+    for (group_device, _dtype), group in by_group.items():
+        if sum(t.numel() for t in group) < _NORM_MIN_TRITON_NUMEL:
+            fallback.extend(group)
+            continue
+        for start in range(0, len(group), _NORM_MAX_TENSORS_PER_LAUNCH):
+            chunk = group[start : start + _NORM_MAX_TENSORS_PER_LAUNCH]
+            base_ptr = chunk[0].data_ptr()
+            elem_size = chunk[0].element_size()
+            aligned = [t for t in chunk if (t.data_ptr() - base_ptr) % elem_size == 0]
+            if len(aligned) != len(chunk):
+                fallback.extend(t for t in chunk if (t.data_ptr() - base_ptr) % elem_size != 0)
+            if aligned:
+                parts.append(_triton_norm_sq_chunk(aligned, group_device).to(device))
+
+    if fallback:
+        norms = torch._foreach_norm(fallback, dtype=torch.float32)
+        parts.append(torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device))
+
+    if not parts:
+        return torch.zeros((), device=device, dtype=torch.float32)
+    total = parts[0]
+    for part in parts[1:]:
+        total = total + part
+    return total
 
 
 def clip_coefficient(max_norm: float | torch.Tensor, total_norm: torch.Tensor) -> torch.Tensor:
@@ -67,6 +232,21 @@ def scale_shards_to_max_norm_(
     the same reason."""
     if shards:
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
+
+
+def _active_deferred_expert_grad_scale(trainer) -> float | None:
+    """The pending ``1 / dp_size`` factor deferred onto the optimizer for this step's expert gradients, or ``None``
+    when expert gradients were scaled in place."""
+    pending = getattr(trainer, "_deferred_expert_grad_scale", None)
+    if pending is None:
+        return None
+    state, step, optimizer, scale = pending
+    if getattr(trainer, "state", None) is not state or state.global_step != step:
+        return None
+    has_deferred = getattr(optimizer, "has_deferred_param_grad_scale", None)
+    if has_deferred is None or not has_deferred():
+        return None
+    return scale
 
 
 def _same_rank_group(a: dist.ProcessGroup | None, b: dist.ProcessGroup | None) -> bool:
@@ -109,7 +289,11 @@ class GradientClippingMixin:
 
         def sync(params: list) -> None:
             # Before the norm, so the clip runs on fully-synced grads and matches on every rank.
-            self._run_deferred_grad_sweep()
+            self._allow_deferred_expert_scale = True
+            try:
+                self._run_deferred_grad_sweep()
+            finally:
+                self._allow_deferred_expert_scale = False
             # EP+TP: TP-average replicated grads first, else norms / the shared expert drift across the TP axis.
             if self.parallelism_config.is_tp_mode:
                 self._sync_tp_replicated_grads(self._non_expert_params(params))
@@ -182,6 +366,8 @@ class GradientClippingMixin:
         # The EP config holds the expert groups; a dense TP run has none and no expert bucket.
         ep_cfg = self._ep_config
         expert_norm_sq = norm_sq["expert"] if ep_cfg is not None else None
+        if expert_norm_sq is not None and (deferred_scale := _active_deferred_expert_grad_scale(self)) is not None:
+            expert_norm_sq = expert_norm_sq * (deferred_scale * deferred_scale)
         if ep_cfg is not None and ep_cfg.expert_tp_size > 1 and ep_cfg.expert_tp_group is not None:
             dist.all_reduce(expert_norm_sq, op=dist.ReduceOp.SUM, group=ep_cfg.expert_tp_group)
 
