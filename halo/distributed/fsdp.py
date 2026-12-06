@@ -3,6 +3,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 
 import functools
 import logging
+import os
 from collections.abc import Sequence
 
 import torch
@@ -24,6 +25,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -48,6 +50,10 @@ logger = logging.getLogger(__name__)
 LAYERS_PER_UNIT = 2
 # Forward kwargs that route into media towers; refused when those towers sit in separate FSDP2 groups.
 _MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos", "input_features")
+# NCCL before 2.32.6 permutes small NVLS AllGather/ReduceScatter blocks when visible GPUs are out of PCI order
+# (NVIDIA/nccl#1906). Groups above this element count (512 KB in bf16) sit well past the tiny-message NVLS path.
+_NCCL_NVLS_PCI_FIX_VERSION = (2, 32, 6)
+_NVLS_SMALL_GROUP_NUMEL = 262_144
 
 
 class IdentityParamSet:
@@ -338,6 +344,53 @@ def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
             fsdp_param.to_accumulated_grad_if_needed()
 
 
+def _has_out_of_order_cuda_pci_devices() -> bool:
+    """Whether visible CUDA devices are not in ascending physical PCI bus order."""
+    if not torch.cuda.is_available():
+        return False
+    count = torch.cuda.device_count()
+    if count <= 1:
+        return False
+    pci_ids: list[tuple[int, int, int]] = []
+    try:
+        for index in range(count):
+            props = torch.cuda.get_device_properties(index)
+            pci_ids.append((props.pci_domain_id, props.pci_bus_id, props.pci_device_id))
+    except AttributeError:
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+        parts = [part.strip() for part in visible.split(",") if part.strip()]
+        if len(parts) > 1 and all(part.isdigit() for part in parts):
+            indices = [int(part) for part in parts]
+            return indices != sorted(indices)
+        return False
+    return pci_ids != sorted(pci_ids)
+
+
+def _nccl_nvls_reorders_small_groups() -> bool:
+    """Whether NCCL may hit NVIDIA/nccl#1906 on tiny NVLS AllGather/ReduceScatter groups."""
+    if not torch.cuda.is_available():
+        return False
+    if os.environ.get("NCCL_NVLS_ENABLE") == "0":
+        return False
+    nccl_version = torch.cuda.nccl.version()
+    if nccl_version >= _NCCL_NVLS_PCI_FIX_VERSION:
+        return False
+    return _has_out_of_order_cuda_pci_devices()
+
+
+def _install_layer_unit_prefetch(trunk_unit_heads: Sequence[nn.Module], *, reshard_after_forward: bool) -> bool:
+    """Wire 1-unit explicit forward prefetch (and backward prefetch under ZeRO-3) across consecutive decoder units."""
+    if not env_flag("HALO_FSDP_PREFETCH", True) or len(trunk_unit_heads) <= 1:
+        return False
+    if not all(isinstance(head, FSDPModule) for head in trunk_unit_heads):
+        return False
+    for index in range(len(trunk_unit_heads) - 1):
+        trunk_unit_heads[index].set_modules_to_forward_prefetch([trunk_unit_heads[index + 1]])
+        if reshard_after_forward:
+            trunk_unit_heads[index + 1].set_modules_to_backward_prefetch([trunk_unit_heads[index]])
+    return True
+
+
 def _agree_grad_presence_before_reducing(module: nn.Module) -> None:
     """On a composite's embedding and root groups, the ones holding what only an image row reaches."""
     group = module._get_fsdp_state()._fsdp_param_group if isinstance(module, FSDPModule) else None
@@ -404,8 +457,10 @@ def apply_fsdp2_per_layer(
     sharded = 0
     split_off: list[str] = []
     media_names = media_module_names(model)
+    fold_embed_backbone = False
+    backbone_remaining: list[nn.Parameter] = []
     if separate_media_groups and media_names:
-        isolated_media: list[str] = []
+        candidate_media: list[tuple[str, nn.Module]] = []
         for name in media_names:
             media_mod = model.get_submodule(name)
             if media_mod is model or media_mod is embed_backbone:
@@ -413,6 +468,56 @@ def apply_fsdp2_per_layer(
             media_left_out = _left_out((media_mod,), root_reserved)
             if not any(param not in media_left_out for param in media_mod.parameters()):
                 continue
+            candidate_media.append((name, media_mod))
+
+        if candidate_media:
+            layer_param_ids = (
+                {id(param) for layer in layers for param in layer.parameters()} if layers is not None else set()
+            )
+            media_param_ids = {id(param) for _name, media_mod in candidate_media for param in media_mod.parameters()}
+            backbone_remaining = [
+                param
+                for param in embed_backbone.parameters()
+                if param not in ignored_params
+                and param not in root_reserved
+                and id(param) not in layer_param_ids
+                and id(param) not in media_param_ids
+            ]
+            backbone_remaining_ids = {id(param) for param in backbone_remaining}
+            root_only = [
+                param
+                for param in model.parameters()
+                if param not in ignored_params
+                and id(param) not in backbone_remaining_ids
+                and (param in root_reserved or (id(param) not in layer_param_ids and id(param) not in media_param_ids))
+            ]
+            backbone_trainable_dtypes = {param.dtype for param in backbone_remaining if param.requires_grad}
+            root_trainable_dtypes = {param.dtype for param in root_only if param.requires_grad}
+            # When tied embeddings live in root_reserved and media towers are isolated, embed_backbone often holds only
+            # 1D final norm weight(s); bundling them into root eliminates a tiny shard group (and NVIDIA/nccl#1906).
+            fold_embed_backbone = (
+                model is not embed_backbone
+                and layers is not None
+                and all(param.ndim < 2 for param in backbone_remaining)
+                and len(backbone_trainable_dtypes | root_trainable_dtypes) <= 1
+            )
+            backbone_numel = sum(param.numel() for param in backbone_remaining)
+            if (
+                not fold_embed_backbone
+                and 0 < backbone_numel < _NVLS_SMALL_GROUP_NUMEL
+                and _nccl_nvls_reorders_small_groups()
+            ):
+                if is_global_main_process():
+                    logger.warning(
+                        f"    - Disabling separate_media_groups: visible CUDA devices are out of PCI order on "
+                        f"NCCL < {'.'.join(map(str, _NCCL_NVLS_PCI_FIX_VERSION))} with NVLS enabled (NVIDIA/nccl#1906) "
+                        f"and isolating media would leave a {backbone_numel}-element backbone group."
+                    )
+                candidate_media = []
+
+        isolated_media: list[str] = []
+        for name, media_mod in candidate_media:
+            media_left_out = _left_out((media_mod,), root_reserved)
             media_splits = _uniform_dtype_split(media_mod, media_left_out)
             for sub in media_splits:
                 _shard(sub, reserved=root_reserved)
@@ -438,9 +543,11 @@ def apply_fsdp2_per_layer(
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        trunk_unit_count = len(units)
         if head is not None:
             units.append([len(trunk)])
-        for unit in units:
+        trunk_unit_heads: list[nn.Module] = []
+        for unit_index, unit in enumerate(units):
             unit_layers = [layers[index] for index in unit]
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
@@ -452,9 +559,19 @@ def apply_fsdp2_per_layer(
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
+            if unit_index < trunk_unit_count:
+                trunk_unit_heads.append(unit_layers[0])
             sharded += 1 + sum(len(splits[index]) for index in unit)
-        _shard(embed_backbone, reserved=root_reserved)
-        sharded += 1
+        if all(layer_calls.get(id(layer), 1) == 1 for layer in trunk):
+            _install_layer_unit_prefetch(trunk_unit_heads, reshard_after_forward=reshard_after_forward)
+        if not fold_embed_backbone:
+            _shard(embed_backbone, reserved=root_reserved)
+            sharded += 1
+        elif is_global_main_process():
+            logger.info(
+                f"    - Bundled {len(backbone_remaining)} 1D backbone parameter(s) into the root FSDP2 group "
+                f"(avoiding a small standalone backbone shard group)"
+            )
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -674,11 +791,11 @@ def fsdp2_param_groups(model: nn.Module) -> list[FSDPParamGroup]:
 def _holds_unsharded_grad(group: FSDPParamGroup) -> bool:
     """Whether a parameter of ``group`` holds a gradient FSDP2 has not reduce-scattered onto its shard: autograd's
     on the unsharded parameter, or the accumulator a ``set_requires_gradient_sync(False)`` microstep keeps."""
-    return any(
-        hasattr(fsdp_param, "_unsharded_param")
-        and (fsdp_param.unsharded_param.grad is not None or fsdp_param.unsharded_accumulated_grad is not None)
-        for fsdp_param in group.fsdp_params
-    )
+    for fsdp_param in group.fsdp_params:
+        unsharded = getattr(fsdp_param, "_unsharded_param", None)
+        if unsharded is not None and (unsharded.grad is not None or fsdp_param.unsharded_accumulated_grad is not None):
+            return True
+    return False
 
 
 def complete_fsdp2_post_backward(groups: list[FSDPParamGroup]) -> int:

@@ -661,6 +661,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
+        self._param_grad_scales: list[tuple[frozenset[int] | set[int], float]] = []
+        self._scalar_cache: dict[tuple[torch.device, float], Tensor] = {}
         self._param_meta: dict[Tensor, _ParamMeta] = {}
         self._staging_pool = _StagingPool()
 
@@ -670,9 +672,17 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         bit for bit and bf16 rounding absorbs the coefficient's last-bit run-to-run noise as the in-place clip does."""
         self._grad_scale = scale.detach().to(dtype=torch.float32).reshape(())
 
+    def defer_param_grad_scale(self, param_ids: frozenset[int] | set[int], scale: float) -> None:
+        """Multiply gradients of parameters in ``param_ids`` by ``scale`` once inside the next :meth:`step`,
+        composing with any global :meth:`defer_grad_scale` coefficient."""
+        factor = float(scale)
+        if param_ids and factor != 1.0:
+            self._param_grad_scales.append((param_ids, factor))
+
     def zero_grad(self, set_to_none: bool = True) -> None:
         # A scale deferred for gradients that are being discarded must not reach the next step's.
         self._grad_scale = None
+        self._param_grad_scales.clear()
         super().zero_grad(set_to_none=set_to_none)
 
     @torch.no_grad()
@@ -683,9 +693,13 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 loss = closure()
 
         grad_scale, self._grad_scale = self._grad_scale, None
+        param_scales, self._param_grad_scales = self._param_grad_scales, []
         skip = self._take_step_skip(self.param_groups)
         # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
+        pending_scales: dict[tuple, Tensor | None] = {}
+        subset_scale_cache: dict[tuple[tuple[int, ...], torch.device], Tensor] = {}
+        scalar_cache = self._scalar_cache
         fused_params: list[Tensor] = []
         state_map = self.state
         use_triton = self._use_triton
@@ -693,6 +707,34 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         staging = self._staging_pool
         step_mix_by_step: dict[int, int] = {}
         cap_by_device: dict[torch.device, int] = {}
+        single_subset = param_scales[0] if len(param_scales) == 1 else None
+
+        def _scale_for_param(param: Tensor, device: torch.device) -> tuple[tuple[int, ...], Tensor | None]:
+            if not param_scales:
+                return (), grad_scale
+            if single_subset is not None:
+                ids0, factor = single_subset
+                if id(param) not in ids0:
+                    return (), grad_scale
+                slot: tuple[int, ...] = (0,)
+            else:
+                slot = tuple(i for i, (ids, _f) in enumerate(param_scales) if id(param) in ids)
+                if not slot:
+                    return (), grad_scale
+                factor = math.prod(param_scales[i][1] for i in slot)
+            cache_key = (slot, device)
+            resolved = subset_scale_cache.get(cache_key)
+            if resolved is None:
+                if grad_scale is not None:
+                    base = grad_scale if grad_scale.device == device else grad_scale.to(device)
+                    resolved = base * factor
+                else:
+                    resolved = scalar_cache.get((device, factor))
+                    if resolved is None:
+                        resolved = torch.tensor(factor, dtype=torch.float32, device=device)
+                        scalar_cache[(device, factor)] = resolved
+                subset_scale_cache[cache_key] = resolved
+            return slot, resolved
 
         for group in self.param_groups:
             beta1, beta2 = group["betas"]
@@ -786,19 +828,23 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         step_mix_by_step[step] = step_mix
                     seed = sr_seed_from_mix(step_mix, meta.param_index)
 
+                    scale_slot, p_scale = _scale_for_param(p, meta.device)
+                    launch_key = (scale_slot, group_key) if scale_slot else group_key
                     update = _FusedUpdate(p, (local_p, local_grad, local_ea, local_easq), hparams, seed, divisible)
-                    launch = pending[group_key]
+                    launch = pending[launch_key]
+                    pending_scales[launch_key] = p_scale
                     launch.append(update)
                     cap = cap_by_device.get(meta.device)
                     if cap is None:
                         cap = _tensors_per_launch(meta.device)
                         cap_by_device[meta.device] = cap
                     if len(launch) == cap:
-                        _fused_adam_bf16_step(launch, grad_scale, skip, staging)
+                        _fused_adam_bf16_step(launch, p_scale, skip, staging)
                         launch.clear()
                     continue
 
                 step_size, bc2_sqrt = hparams[2], hparams[3]
+                _, p_scale = _scale_for_param(p, p.device)
                 if p.dtype == torch.bfloat16:
                     _eager_adam_bf16_step(
                         p,
@@ -812,7 +858,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                         beta1,
                         beta2,
                         sr_seed_pair(_SR_KEY, step, sr_param_index(name)),
-                        grad_scale,
+                        p_scale,
                         skip,
                     )
                     continue
@@ -822,7 +868,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 p_data = to_local(p).detach()
                 exp_avg = to_local(state["exp_avg"])
                 exp_avg_sq = to_local(state["exp_avg_sq"])
-                grad_fp32 = _scaled_grad(to_local(grad), grad_scale).float()
+                grad_fp32 = _scaled_grad(to_local(grad), p_scale).float()
                 ea_decay, easq_decay, p_decay, denom_eps = beta1, beta2, wd_factor, eps
                 if skip is not None:
                     if p_data.dtype not in flagged_operands:
@@ -839,9 +885,9 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                 denom = (exp_avg_sq.sqrt() / bc2_sqrt).add_(denom_eps)
                 p_data.addcdiv_(exp_avg, denom, value=-step_size)
 
-        for launch in pending.values():
+        for launch_key, launch in pending.items():
             if launch:
-                _fused_adam_bf16_step(launch, grad_scale, skip, staging)
+                _fused_adam_bf16_step(launch, pending_scales[launch_key], skip, staging)
         if fused_params:
             torch.autograd.graph.increment_version(fused_params)
         return loss

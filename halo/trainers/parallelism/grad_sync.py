@@ -59,6 +59,19 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
+def _expert_scale_deferring_optimizer(trainer, expert_params: list[nn.Parameter]):
+    """Return the unwrapped optimizer when it supports per-subset deferred grad scaling (AdamWBF16) and owns every
+    expert parameter holding a gradient; else ``None``."""
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
+        return None
+    opt_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    if all(id(p) in opt_ids for p in expert_params if p.grad is not None):
+        return optimizer
+    return None
+
+
 class GradientSyncMixin(ParameterMemoMixin):
     # Set by the mode ladder over a quantized base: FSDP2 cannot shard it, so the trainer's own sweep is the sync.
     _qlora_grad_sync: bool = False
@@ -127,7 +140,11 @@ class GradientSyncMixin(ParameterMemoMixin):
             # Gated on whether the sweep ran this step, never on max_grad_norm: at max_grad_norm == 0
             # transformers still calls _get_grad_norm -> the clip, which already swept.
             if not same_optimizer_step(getattr(self, "_deferred_sweep_last_step", None), self.state):
-                self._run_deferred_grad_sweep()
+                self._allow_deferred_expert_divide = True
+                try:
+                    self._run_deferred_grad_sweep()
+                finally:
+                    self._allow_deferred_expert_divide = False
 
         register_grad_sync_step_hook(
             self, "_tp_grad_sync_hook_registered", lambda: self.parallelism_config.is_tp_mode, sync_tp_replicated
@@ -170,20 +187,37 @@ class GradientSyncMixin(ParameterMemoMixin):
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
-        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
-        replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
         expert_divisor = ep_cfg.stage_world_size // ep_cfg.expert_tp_size
         fp32 = ep_cfg.fp32_grad_reduce
 
         if not ep_cfg.sweep_reduces_across_replicas:
             # One EP group, its router averaged by the in-backward hook: the combine already summed every rank's
-            # tokens, so the experts take only the divide, with no collective. Per-tensor div_, whose CUDA kernel
-            # multiplies by the reciprocal unlike _foreach_div_'s true divide, is the rounding single-group expert
-            # grads train with.
+            # tokens, so the experts take only the divide, with no collective. When called from the clip or step
+            # pre-hook under AdamWBF16, fuse 1 / expert_divisor into the optimizer's deferred scale read pass to avoid
+            # an extra HBM sweep across all expert grads.
+            if expert_divisor == 1:
+                return
+            clip_params = getattr(self, "_clip_step_params", None)
+            if clip_params is not None:
+                expert_ids = self._get_sharded_expert_param_ids()
+                expert_params = [param for param in clip_params if id(param) in expert_ids]
+            else:
+                expert_params, _world_params, _replica_params = self._classify_deferred_params(ep_cfg)
+            if getattr(self, "_allow_deferred_expert_divide", False):
+                deferred = _expert_scale_deferring_optimizer(self, expert_params)
+                if deferred is not None:
+                    deferred.defer_param_grad_scale(self._get_sharded_expert_param_ids(), 1.0 / expert_divisor)
+                    self._deferred_expert_divisor = (self.state, self.state.global_step, expert_divisor)
+                    return
+            # Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike _foreach_div_'s true divide, is
+            # the rounding single-group expert grads train with.
             for grad in (param.grad for param in expert_params if param.grad is not None):
                 grad.div_(expert_divisor)
             return
+
+        expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
+        replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
 
         if replica_group is not None:
             expert_grads = [p.grad for p in agree_grad_presence(expert_params, replica_group)]
