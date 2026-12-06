@@ -94,6 +94,7 @@ def run(ctx):
     checks: dict[str, bool] = {}
     cases = [
         ("lightning_bf16_gated", (1, 4096, 4096), 512, torch.bfloat16, True, _BF16_REL),
+        ("lightning_bf16_large_batch", (12, 4096, 4096), 512, torch.bfloat16, True, _BF16_REL),
         ("supervl_bf16_gated", (1, 2048, 8192), 1024, torch.bfloat16, True, _BF16_REL),
         ("lightning_fp32_gated", (1, 1024, 4096), 512, torch.float32, True, _FP32_REL),
         ("lightning_bf16_nogate", (1, 2048, 4096), 512, torch.bfloat16, False, _BF16_REL),

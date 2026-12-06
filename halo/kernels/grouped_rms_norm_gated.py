@@ -11,8 +11,10 @@ from torch.autograd.function import once_differentiable
 
 # Fits Nemotron-H's group sizes (512 on Lightning, 1024 on Super VL) in a single register load.
 _MAX_SINGLE_PASS_GROUP = 2048
-# Row stripes per group in backward: 64 * 8 groups = 512 CTAs (>3x Blackwell SM count) with a tiny partial buffer.
-_BWD_ROW_STRIPES = 64
+# Scale backward row stripes with token count so large batches saturate Blackwell's 148 SMs (~8192 CTAs at 8 groups)
+# while keeping small batches at >=32 rows per stripe to avoid reduction overhead.
+_BWD_MAX_ROW_STRIPES = 1024
+_BWD_MIN_ROWS_PER_STRIPE = 32
 
 
 @triton.jit(do_not_specialize=["n_rows", "n_groups", "group_size", "stride_xr", "stride_gr", "stride_or"])
@@ -104,8 +106,11 @@ def _grouped_rms_norm_gated_bwd_kernel(
     w = tl.load(w_ptr + col_offset, mask=mask, other=0.0).to(tl.float32)
     dw_acc = tl.zeros((BLOCK_G,), dtype=tl.float32)
 
-    row = stripe
-    while row < n_rows:
+    rows_per_stripe = (n_rows + n_stripes - 1) // n_stripes
+    row_start = stripe * rows_per_stripe
+    row_end = tl.minimum(row_start + rows_per_stripe, n_rows)
+
+    for row in range(row_start, row_end):
         dy = tl.load(dy_ptr + row * stride_dyr + col_offset, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + row * stride_xr + col_offset, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row * n_groups + group)
@@ -132,8 +137,6 @@ def _grouped_rms_norm_gated_bwd_kernel(
             tl.store(dgate_ptr + row * stride_dgr + col_offset, dg.to(dgate_ptr.dtype.element_ty), mask=mask)
         else:
             tl.store(dx_ptr + row * stride_dxr + col_offset, dz.to(dx_dtype), mask=mask)
-
-        row += n_stripes
 
     hidden_size = n_groups * group_size
     tl.store(dw_part_ptr + stripe * hidden_size + col_offset, dw_acc, mask=mask)
@@ -238,7 +241,7 @@ class _GroupedRMSNormGatedFunction(torch.autograd.Function):
             gate_2d = x_2d
             dgate = dx
 
-        n_stripes = min(n_rows, _BWD_ROW_STRIPES)
+        n_stripes = min(n_rows, _BWD_MAX_ROW_STRIPES, max(1, n_rows // _BWD_MIN_ROWS_PER_STRIPE))
         dw_part = torch.empty((n_stripes, hidden_size), device=x_2d.device, dtype=torch.float32)
 
         block_g = triton.next_power_of_2(group_size)
