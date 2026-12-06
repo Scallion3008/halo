@@ -562,11 +562,11 @@ class EPExpertComputeMixin:
 
     @staticmethod
     def _should_recompute_sorted_tokens(tokens: torch.Tensor, n_sorted: int, needs_weight_grad: bool) -> bool:
-        """Trade one backward ``index_select`` for saving ``[recv_N, H]`` instead of ``[n_sorted, H]`` when
-        ``sorted_tokens`` is both large and substantially expanded over ``tokens``."""
+        """Trade one backward ``gather_rows`` for saving ``[recv_N, H]`` instead of ``[n_sorted, H]`` when
+        ``sorted_tokens`` is both large and expanded over ``tokens`` (above ~1.05x, matching wire-pad break-even)."""
         if not (needs_weight_grad and torch.is_grad_enabled()):
             return False
-        if tokens.shape[0] * 4 >= n_sorted * 3:
+        if tokens.shape[0] * 20 >= n_sorted * 19:
             return False
         return n_sorted * tokens.shape[-1] * tokens.element_size() >= _RECOMPUTE_SORTED_MIN_BYTES
 

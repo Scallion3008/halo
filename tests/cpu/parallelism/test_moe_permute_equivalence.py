@@ -4,6 +4,10 @@ reference, in float64, forward and backward. CPU pins the eager forms."""
 import pytest
 import torch
 
+from halo.distributed.expert_parallel.moe_layer.compute import (
+    _RECOMPUTE_SORTED_MIN_BYTES,
+    EPExpertComputeMixin,
+)
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from tests.common.ep_stubs import StubEPLayerBase
 
@@ -194,6 +198,27 @@ def test_the_grouped_path_permutes_atomic_free_at_every_top_k_and_ep_size(monkey
         0, rows, tokens[rows] * scale[eids, None] * weights[rows, slots, None]
     )
     _eq(out, expected, f"top_k={top_k} ep_size={ep_size} scatter-back")
+
+
+def test_should_recompute_sorted_tokens_threshold_covers_ep8_expansion_and_guards_small_batches():
+    """Recompute triggers for large buffers expanded past ~1.05x (all Nemotron EP8 layers at 16384x2 / 4096x12),
+    while skipping small batches (4096x1), non-expanding top-1 routing, frozen weights, and no_grad."""
+    hidden = 2688
+    # Large Nemotron EP8 shapes: 16384x2 (n_sorted ~196k, recv_N ~148k, ratio ~1.33) and low-expansion layer (~1.15).
+    big_recv = torch.empty((148_000, hidden), dtype=torch.bfloat16, device="meta")
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 196_608, True) is True
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 170_000, True) is True
+    # Near-1:1 / top-1 routing (<= 1.05x expansion) stays off.
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 148_000, True) is False
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 155_000, True) is False
+    # Frozen weight or no_grad stays off.
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 196_608, False) is False
+    with torch.no_grad():
+        assert EPExpertComputeMixin._should_recompute_sorted_tokens(big_recv, 196_608, True) is False
+    # Small batch (4096x1 Nemotron: n_sorted=24576 -> 132 MiB < _RECOMPUTE_SORTED_MIN_BYTES) stays off.
+    small_recv = torch.empty((18_000, hidden), dtype=torch.bfloat16, device="meta")
+    assert 24_576 * hidden * 2 < _RECOMPUTE_SORTED_MIN_BYTES
+    assert EPExpertComputeMixin._should_recompute_sorted_tokens(small_recv, 24_576, True) is False
 
 
 def test_gather_reduce_rows_out_padded_hidden_cpu():
