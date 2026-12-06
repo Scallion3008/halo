@@ -26,7 +26,7 @@ from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import expert_load_token_weights
 from halo.models.moe.config_fields import require_router_aux_loss_coef
 from halo.models.mtp.acceptance import MTP_ACCEPTANCE_GREEDY, MTP_ACCEPTANCE_TV, MTP_SCORED_POSITIONS, MTP_TOP1
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
@@ -276,19 +276,45 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._drain_loss_metrics()
         super().log(logs, start_time)
 
-    def _drain_log_metrics_and_token_counts(self) -> bool:
-        return self._drain_loss_metrics(include_token_counts=True)
+    def _pre_drain_log_metrics(self, tr_loss: torch.Tensor) -> float | None:
+        """COLLECTIVE outside PP. Reduce ``tr_loss`` in the same all-reduce and host readback as loss metrics and
+        token counts, avoiding HF's separate ``nested_gather(tr_loss).mean().item()``."""
+        if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS or not self.model.training:
+            return None
+        if not (hasattr(self, "state") and self.state.global_step != 0):
+            return None
+        _, tr_loss_sum = self._drain_loss_metrics(include_token_counts=True, tr_loss=tr_loss)
+        if tr_loss_sum is None:
+            return None
+        self._pre_drained_log_step = (self.state, self.state.global_step)
+        return float(tr_loss_sum / get_global_world_size())
 
-    def _drain_loss_metrics(self, *, include_token_counts: bool = False) -> bool:
+    def _drain_log_metrics_and_token_counts(self) -> bool:
+        pre = getattr(self, "_pre_drained_log_step", None)
+        if pre is not None and pre[0] is self.state and pre[1] == self.state.global_step:
+            self._pre_drained_log_step = None
+            return True
+        drained, _ = self._drain_loss_metrics(include_token_counts=True)
+        return drained
+
+    def _drain_loss_metrics(
+        self, *, include_token_counts: bool = False, tr_loss: torch.Tensor | None = None
+    ) -> tuple[bool, float | None]:
         """COLLECTIVE outside PP. A window with no loss forward anywhere emits nothing rather than a 0.0 accuracy. PP
         records nothing here, so it skips the flush, as does a subclass with :attr:`RECORDS_LOSS_METRICS` off. Returns
-        whether token counts were drained in the same reduce."""
+        ``(token_counts_drained, reduced_tr_loss_sum)``."""
         if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS:
-            return False
+            return False, None
         mode = "train" if self.model.training else "eval"
+        tr_loss_sum: float | None = None
         if include_token_counts:
-            world, counts = self._loss_metrics[mode].flush_with_sums(pending_token_counts(self))
-            apply_drained_token_counts(self, *counts)
+            extras = pending_token_counts(self)
+            if tr_loss is not None:
+                extras.append(tr_loss)
+            world, reduced = self._loss_metrics[mode].flush_with_sums(extras)
+            apply_drained_token_counts(self, *reduced[:3])
+            if tr_loss is not None:
+                tr_loss_sum = reduced[3]
         else:
             world = self._loss_metrics[mode].flush()
         if world:
@@ -298,7 +324,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._metrics[mode]["num_attended_tokens_seen"] = [self._total_train_tokens]
             for key, value in world.items():
                 self._metrics[mode][key].append(value)
-        return include_token_counts
+        return include_token_counts, tr_loss_sum
 
     @cached_property
     def _forward_accepts_skip_logits(self) -> bool:

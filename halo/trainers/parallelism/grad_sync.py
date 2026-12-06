@@ -26,6 +26,29 @@ from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
 logger = logging.getLogger(__name__)
 
 
+def _defer_expert_grad_divide(trainer, expert_params: list[nn.Parameter], divisor: int) -> bool:
+    """Defer ``1 / divisor`` on ``expert_params`` to an optimizer supporting ``defer_param_grad_scale`` when
+    ``divisor`` is a power of two (exact IEEE-754 reciprocal, bitwise identical to ``_foreach_mul_``)."""
+    if not getattr(trainer, "_allow_deferred_expert_scale", False):
+        return False
+    if divisor <= 1 or (divisor & (divisor - 1)) != 0:
+        return False
+    optimizer = getattr(trainer, "optimizer", None)
+    optimizer = getattr(optimizer, "optimizer", optimizer)
+    if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
+        return False
+    expert_with_grad = {id(p) for p in expert_params if p.grad is not None}
+    if not expert_with_grad:
+        return True
+    stepped = {id(p) for group in optimizer.param_groups for p in group["params"]}
+    if not expert_with_grad <= stepped:
+        return False
+    scale = 1.0 / divisor
+    optimizer.defer_param_grad_scale(expert_with_grad, scale)
+    trainer._deferred_expert_grad_scale = (trainer.state, trainer.state.global_step, optimizer, scale)
+    return True
+
+
 def _divide_grads_in_place(grads: list[torch.Tensor], divisor: int) -> None:
     """Divide ``grads`` by ``divisor`` in place with per-tensor ``div_`` rounding. For power-of-two divisors,
     ``1.0 / divisor`` is exact in IEEE-754 so ``_foreach_mul_`` is bitwise identical to per-tensor ``div_`` in one
@@ -166,7 +189,11 @@ class GradientSyncMixin:
             # Gated on whether the sweep ran this step, never on max_grad_norm: at max_grad_norm == 0
             # transformers still calls _get_grad_norm -> the clip, which already swept.
             if not same_optimizer_step(getattr(self, "_deferred_sweep_last_step", None), self.state):
-                self._run_deferred_grad_sweep()
+                self._allow_deferred_expert_scale = True
+                try:
+                    self._run_deferred_grad_sweep()
+                finally:
+                    self._allow_deferred_expert_scale = False
 
         register_grad_sync_step_hook(
             self, "_tp_grad_sync_hook_registered", lambda: self.parallelism_config.is_tp_mode, sync_tp_replicated
@@ -210,6 +237,7 @@ class GradientSyncMixin:
                 f"_run_deferred_grad_sweep ran twice at global_step={self.state.global_step}: the expert "
                 f"SUM/world_size leg is not idempotent — a second pass halves every expert gradient."
             )
+        self._deferred_expert_grad_scale = None
         expert_params, world_params, replica_params = self._classify_deferred_params(ep_cfg)
         replica_group = ep_cfg.expert_replica_group  # None ⇔ one EP group per rank block (R==1)
         # ETP partners slice one expert and share a batch, so the DP divisor drops the ETP factor.
@@ -221,7 +249,7 @@ class GradientSyncMixin:
             # with no collective. When the trainer detached per-param router hooks, the replicated EP params reduce
             # here in pipelined async buckets using SUM/stage_world_size to match ``build_dp_average_grad_hook``.
             expert_grads = [param.grad for param in expert_params if param.grad is not None]
-            if expert_grads:
+            if expert_grads and not _defer_expert_grad_divide(self, expert_params, expert_divisor):
                 _divide_grads_in_place(expert_grads, expert_divisor)
             if getattr(ep_cfg, "sweep_reduces_replicated_grads", False) and world_params:
                 replicated_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
@@ -243,8 +271,8 @@ class GradientSyncMixin:
             # R==1: the combine already summed every replica, so only the storage-dtype divide remains,
             # and with no collective an expert this rank never touched keeps grad None.
             expert_grads = [p.grad for p in expert_params if p.grad is not None]
-            if expert_grads:
-                torch._foreach_div_(expert_grads, expert_divisor)
+            if expert_grads and not _defer_expert_grad_divide(self, expert_params, expert_divisor):
+                _divide_grads_in_place(expert_grads, expert_divisor)
         # DP-scope AVG, not data_parallel_size: the per-rank loss is mean-normalized.
         world_grads = [p.grad for p in agree_grad_presence(world_params, ep_cfg.dp_scope_group)]
         reduce_grads_bucketed(world_grads, op=dist.ReduceOp.AVG, group=ep_cfg.dp_scope_group, fp32=fp32)

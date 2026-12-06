@@ -306,6 +306,7 @@ class DistributedTrainerMixin(
         self._param_id_caches = {}
         self._window_modules = []
         self._window_end_armed = True
+        self._train_mode_verified_model = None
         self._warned_empty_labels = False
         self._memory_margin_checked = False
 
@@ -625,6 +626,26 @@ class DistributedTrainerMixin(
         all-reduce; returns ``True`` when token counts were already drained."""
         return False
 
+    def _skip_redundant_model_train(self, model: nn.Module) -> bool:
+        """HF's ``Trainer.training_step`` calls ``model.train()`` on every micro-batch, recursively walking every
+        submodule (~1.5 ms/step on large MoE models) even when the model is already in training mode."""
+        if (
+            getattr(self, "_train_mode_verified_model", None) is model
+            and model.training
+            and "train" not in vars(model)
+        ):
+            original_train = type(model).train
+
+            def _fast_train(mode: bool = True):
+                if mode and model.training:
+                    return model
+                self._train_mode_verified_model = None
+                return original_train(model, mode)
+
+            model.__dict__["train"] = _fast_train
+            return True
+        return False
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
@@ -638,8 +659,11 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        fast_train_installed = self._skip_redundant_model_train(model)
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
+            if not fast_train_installed and model.training:
+                self._train_mode_verified_model = model
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
@@ -649,6 +673,9 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        finally:
+            if fast_train_installed:
+                model.__dict__.pop("train", None)
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
@@ -672,6 +699,7 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        self._train_mode_verified_model = None
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
