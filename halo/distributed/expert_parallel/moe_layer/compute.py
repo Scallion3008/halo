@@ -38,6 +38,7 @@ from halo.kernels.moe_permute import (
     MoEGatherPermute,
     MoEWeightedUnpermute,
     gather_reduce_rows,
+    gather_rows,
     warm_permute_kernels,
 )
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
@@ -138,7 +139,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
 
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        g_raw = materialize_grouped_mm_grad(grad_out.index_select(0, sorted_token_idx))
+        g_raw = materialize_grouped_mm_grad(gather_rows(grad_out, sorted_token_idx))
 
         if ctx.packed:
             width = gate_or_gate_up.shape[-1] // 2
@@ -248,7 +249,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
 
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        g_raw = materialize_grouped_mm_grad(grad_out.index_select(0, sorted_token_idx))
+        g_raw = materialize_grouped_mm_grad(gather_rows(grad_out, sorted_token_idx))
 
         if not (needs_up or needs_weights):
             grad_down_w = None

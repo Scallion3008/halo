@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
-from halo.kernels.moe_permute import gather_reduce_rows
+from halo.kernels.moe_permute import gather_reduce_rows, gather_rows
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -69,7 +69,7 @@ class _GatherGroupedMMFunction(Function):
     def forward(ctx, tokens, weight, sorted_token_idx, inv_map, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        sorted_tokens = tokens.index_select(0, sorted_token_idx)
+        sorted_tokens = gather_rows(tokens, sorted_token_idx)
         out = F.grouped_mm(sorted_tokens, weight, offs=offs)
         needs_tokens, needs_weight = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         ctx.save_for_backward(
@@ -92,7 +92,7 @@ class _GatherGroupedMMFunction(Function):
             grad_tokens = gather_reduce_rows(grad_sorted, inv_map)
         grad_weight = None
         if needs_weight:
-            sorted_tokens = tokens.index_select(0, sorted_token_idx)
+            sorted_tokens = gather_rows(tokens, sorted_token_idx)
             grad_weight = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_output, offs=offs)
         return grad_tokens, grad_weight, None, None, None
 
@@ -106,7 +106,7 @@ class _GatherDualGroupedMMFunction(Function):
     def forward(ctx, tokens, gate_weight, up_weight, sorted_token_idx, inv_map, offs):
         if offs is not None:
             offs = offs.to(torch.int32)
-        sorted_tokens = tokens.index_select(0, sorted_token_idx)
+        sorted_tokens = gather_rows(tokens, sorted_token_idx)
         gate = F.grouped_mm(sorted_tokens, gate_weight, offs=offs)
         up = F.grouped_mm(sorted_tokens, up_weight, offs=offs)
         needs_tokens = ctx.needs_input_grad[0]
@@ -142,7 +142,7 @@ class _GatherDualGroupedMMFunction(Function):
         grad_gate_w = None
         grad_up_w = None
         if (needs_gate_w and grad_gate is not None) or (needs_up_w and grad_up is not None):
-            sorted_tokens = tokens.index_select(0, sorted_token_idx)
+            sorted_tokens = gather_rows(tokens, sorted_token_idx)
             if needs_gate_w and grad_gate is not None:
                 grad_gate_w = F.grouped_mm(sorted_tokens.transpose(-2, -1), grad_gate, offs=offs)
             if needs_up_w and grad_up is not None:
