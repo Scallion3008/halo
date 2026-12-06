@@ -114,3 +114,6 @@ keys/
 
 # Halo Competition: raw agent sessions stay out of git; the manifest says where the redacted archive goes
 /trajectories/
+
+# Local GPU profiling artifacts (nsys/ncu/PyTorch profiler reports and snapshots)
+/profiling-results/gpu/gemma4-b300-round3/
