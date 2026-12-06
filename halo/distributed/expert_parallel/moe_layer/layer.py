@@ -195,9 +195,42 @@ class _SideStreamBackwardWait(torch.autograd.Function):
         return grad_output, None
 
 
+class _TwoPhaseSideHandle:
+    """Deferred phase-2 handle returned by a two-phase ``side_fn`` in :func:`run_with_side_stream`: phase 1 runs on
+    ``side`` beside DeepEP dispatch; ``launch_phase2(ev)`` runs phase 2 on ``side`` after DeepEP combine is enqueued on
+    ``current`` (waiting only on the pre-combine event ``ev``, so combine acquires its SMs first without starvation)."""
+
+    __slots__ = ("_phase2_fn", "_side", "_current", "out")
+
+    def __init__(self, phase2_fn: Callable[[], torch.Tensor], side: torch.cuda.Stream, current: torch.cuda.Stream):
+        self._phase2_fn = phase2_fn
+        self._side = side
+        self._current = current
+        self.out: torch.Tensor | None = None
+
+    def launch_phase2(self, ready_event: torch.cuda.Event | None = None) -> None:
+        if self.out is not None:
+            return
+        if ready_event is not None:
+            self._side.wait_event(ready_event)
+        else:
+            self._side.wait_stream(self._current)
+        with torch.cuda.stream(self._side):
+            self.out = self._phase2_fn()
+
+
+def _resolve_two_phase_side_output(side_out: torch.Tensor | _TwoPhaseSideHandle) -> torch.Tensor:
+    if isinstance(side_out, _TwoPhaseSideHandle):
+        if side_out.out is None:
+            side_out.launch_phase2()
+        assert side_out.out is not None
+        return side_out.out
+    return side_out
+
+
 def run_with_side_stream(
     x: torch.Tensor,
-    side_fn: Callable[..., torch.Tensor],
+    side_fn: Callable[..., torch.Tensor | _TwoPhaseSideHandle],
     main_fn: Callable[[], torch.Tensor],
     device: torch.device | int,
     *extra_side_inputs: torch.Tensor,
@@ -206,7 +239,7 @@ def run_with_side_stream(
     """Run ``side_fn(x_side, *extra_side)`` on a per-device side stream concurrently with ``main_fn()`` on the current
     stream in both forward and backward, returning ``(main_out, side_out)``. Falls back sequentially off CUDA."""
     if not x.is_cuda:
-        return main_fn(), side_fn(x, *extra_side_inputs)
+        return main_fn(), _resolve_two_phase_side_output(side_fn(x, *extra_side_inputs))
     side = _side_stream_for(device)
     current = torch.cuda.current_stream(device)
     scope = active_recompute_scope()
@@ -221,8 +254,9 @@ def run_with_side_stream(
         x.record_stream(side)
         detached_x = x.detach().requires_grad_(True)
         with torch.cuda.stream(side):
-            side_out_graph = side_fn(detached_x)
+            side_out_raw = side_fn(detached_x)
         main_out = main_fn()
+        side_out_graph = _resolve_two_phase_side_output(side_out_raw)
         if not side_out_graph.requires_grad:
             current.wait_stream(side)
             side_out_graph.record_stream(current)
@@ -244,8 +278,9 @@ def run_with_side_stream(
     # Applied on ``current`` so ``_SideStreamFork.backward`` runs on ``current`` and joins ``side`` back to it.
     forked = _SideStreamFork.apply(side, current, x, *extra_side_inputs)
     with torch.cuda.stream(side):
-        side_out = side_fn(*forked)
+        side_out_raw = side_fn(*forked)
     main_out = main_fn()
+    side_out = _resolve_two_phase_side_output(side_out_raw)
     # Applied on ``side`` so ``_SideStreamJoin.backward`` is tagged with ``side``: autograd syncs ``current`` ->
     # ``side`` right after the downstream add's backward, before ``main_fn``'s backward launches on ``current``.
     with torch.cuda.stream(side):
@@ -295,6 +330,8 @@ class EPMoELayerBase(
     # probe, the fp32 upcast and the grad-sync hook cannot point at different modules. ``None``: the router is external
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
+    _allow_shared_overlap: bool = True
+    _pending_after_combine: Callable[[torch.cuda.Event | None], None] | None = None
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
@@ -429,6 +466,7 @@ class EPMoELayerBase(
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
         # Cleared when activation offloading is active, whose saved-tensor hooks assume the default stream.
         self._allow_shared_overlap: bool = True
+        self._pending_after_combine: Callable[[torch.cuda.Event | None], None] | None = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -554,7 +592,13 @@ class EPMoELayerBase(
         return routed + shared_fn(*side_inputs)
 
     def _dispatch_compute_combine(
-        self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
+        self,
+        flat: torch.Tensor,
+        experts: torch.Tensor,
+        weights: torch.Tensor,
+        input_dtype: torch.dtype,
+        *,
+        after_combine: Callable[[torch.cuda.Event | None], None] | None = None,
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
@@ -586,8 +630,18 @@ class EPMoELayerBase(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
 
+        combine_start_event = None
+        if after_combine is not None and flat.is_cuda:
+            combine_start_event = torch.cuda.Event()
+            combine_start_event.record(torch.cuda.current_stream(flat.device))
+
         with self._perf("ep.combine"):
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+
+        # Launch side-stream phase 2 AFTER DeepEP combine is enqueued on current_stream (waiting only on
+        # combine_start_event) so DeepEP acquires its SMs first without cross-rank NVLink skew.
+        if after_combine is not None:
+            after_combine(combine_start_event)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the

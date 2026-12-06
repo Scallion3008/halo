@@ -10,14 +10,70 @@ from transformers.models.gemma4.modeling_gemma4 import Gemma4TextDecoderLayer
 
 from halo.distributed.expert_parallel.moe_layer.layer import (
     EPMoELayerBase,
+    _side_stream_for,
+    _TwoPhaseSideHandle,
     run_with_side_stream,
     wait_side_stream_in_backward,
+)
+from halo.env import env_flag
+from halo.kernels.rmsnorm import (
+    fused_add_rms_norm,
+    fused_rms_norm_residual_add,
+    warm_blackwell_rmsnorm_kernels,
 )
 from halo.kernels.scalar_mul import fused_residual_add_scalar_mul, warm_scalar_mul_kernels
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.moe.family_specs import GEMMA4
 
 _PATCHED_ATTR = "_halo_ep_overlap_patched"
+_GLU_MUL_ATTR = "_halo_glu_mul"
+
+
+def _has_hooks(module: nn.Module) -> bool:
+    return bool(
+        module._forward_hooks or module._forward_pre_hooks or module._backward_hooks or module._backward_pre_hooks
+    )
+
+
+def _norm_eps(module: nn.Module) -> float:
+    eps = getattr(module, "variance_epsilon", None)
+    return module.eps if eps is None else eps
+
+
+def _can_fuse_gemma_rms_norm(norm: nn.Module, tensor: torch.Tensor) -> bool:
+    return (
+        tensor.is_cuda
+        and getattr(norm, "native_rms_casting_mode", None) == "gemma"
+        and getattr(norm, "with_scale", True)
+        and getattr(norm, "weight", None) is not None
+        and not _has_hooks(norm)
+    )
+
+
+def _can_split_dense_mlp(mlp: nn.Module) -> bool:
+    """Whether ``mlp`` is a standard gated MLP (``down(act(gate(x)) * up(x))``) safe to split across DeepEP dispatch
+    and combine on the side stream."""
+    return (
+        hasattr(mlp, "gate_proj")
+        and hasattr(mlp, "up_proj")
+        and hasattr(mlp, "down_proj")
+        and (getattr(mlp, _GLU_MUL_ATTR, None) is not None or hasattr(mlp, "act_fn"))
+        and not _has_hooks(mlp)
+    )
+
+
+def _dense_mlp_phase1(layer: nn.Module, x_side: torch.Tensor) -> torch.Tensor:
+    """First half of ``dense_mlp`` (``pre_ffn_ln -> gate/up -> glu``), run beside DeepEP dispatch."""
+    x_norm = layer.pre_feedforward_layernorm(x_side)
+    gate = layer.mlp.gate_proj(x_norm)
+    up = layer.mlp.up_proj(x_norm)
+    glu_mul = getattr(layer.mlp, _GLU_MUL_ATTR, None)
+    return glu_mul(gate, up) if glu_mul is not None else layer.mlp.act_fn(gate) * up
+
+
+def _dense_mlp_phase2(layer: nn.Module, mid: torch.Tensor) -> torch.Tensor:
+    """Second half of ``dense_mlp`` (``down_proj -> post_ffn_ln_1``), run beside DeepEP combine."""
+    return layer.post_feedforward_layernorm_1(layer.mlp.down_proj(mid))
 
 
 def _build_gemma4_decoder_layer_forward(original_forward):
@@ -67,8 +123,16 @@ def _build_gemma4_decoder_layer_forward(original_forward):
             **cache_kw,
             **kwargs,
         )
-        hidden_states = self.post_attention_layernorm(hidden_states)
-        hidden_states = residual + hidden_states
+        if _can_fuse_gemma_rms_norm(self.post_attention_layernorm, hidden_states):
+            hidden_states = fused_rms_norm_residual_add(
+                hidden_states,
+                residual,
+                self.post_attention_layernorm.weight,
+                _norm_eps(self.post_attention_layernorm),
+            )
+        else:
+            hidden_states = self.post_attention_layernorm(hidden_states)
+            hidden_states = residual + hidden_states
 
         residual = hidden_states
         # Run router and pre-norm before launching dense_mlp on the side stream so dense_mlp overlaps DeepEP
@@ -77,18 +141,56 @@ def _build_gemma4_decoder_layer_forward(original_forward):
         _, top_k_weights, top_k_index = self.router(hidden_states_flat)
         moe_input = self.pre_feedforward_layernorm_2(hidden_states_flat)
 
-        def dense_mlp(x_side: torch.Tensor) -> torch.Tensor:
-            return self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(x_side)))
+        can_split_mlp = (
+            residual.is_cuda
+            and hidden_states_flat.shape[0] >= 4096
+            and _can_split_dense_mlp(self.mlp)
+            and env_flag("HALO_EP_COMBINE_OVERLAP", default=True)
+        )
+        phase_box: list[_TwoPhaseSideHandle] = []
+
+        if can_split_mlp:
+            side = _side_stream_for(residual.device)
+            current = torch.cuda.current_stream(residual.device)
+
+            def dense_mlp(x_side: torch.Tensor):
+                mid = _dense_mlp_phase1(self, x_side)
+                handle = _TwoPhaseSideHandle(lambda: _dense_mlp_phase2(self, mid), side, current)
+                phase_box.append(handle)
+                return handle
+
+            def _after_combine(ready_event: torch.cuda.Event | None) -> None:
+                if phase_box:
+                    phase_box[-1].launch_phase2(ready_event)
+        else:
+
+            def dense_mlp(x_side: torch.Tensor) -> torch.Tensor:
+                return self.post_feedforward_layernorm_1(self.mlp(self.pre_feedforward_layernorm(x_side)))
+
+            _after_combine = None
 
         def routed_moe() -> torch.Tensor:
-            hidden_states_2 = self.experts(moe_input, top_k_index, top_k_weights)
+            if _after_combine is not None:
+                self.experts._pending_after_combine = _after_combine
+            try:
+                hidden_states_2 = self.experts(moe_input, top_k_index, top_k_weights)
+            finally:
+                if _after_combine is not None:
+                    self.experts._pending_after_combine = None
             hidden_states_2 = hidden_states_2.reshape(residual.shape)
             return self.post_feedforward_layernorm_2(hidden_states_2)
 
         hidden_states_2, hidden_states_1 = run_with_side_stream(residual, dense_mlp, routed_moe, residual.device)
-        hidden_states = hidden_states_1 + hidden_states_2
-
-        hidden_states = self.post_feedforward_layernorm(hidden_states)
+        if _can_fuse_gemma_rms_norm(self.post_feedforward_layernorm, hidden_states_1):
+            hidden_states = fused_add_rms_norm(
+                hidden_states_1,
+                hidden_states_2,
+                self.post_feedforward_layernorm.weight,
+                _norm_eps(self.post_feedforward_layernorm),
+            )
+        else:
+            hidden_states = hidden_states_1 + hidden_states_2
+            hidden_states = self.post_feedforward_layernorm(hidden_states)
 
         if self.hidden_size_per_layer_input:
             hidden_states = residual + hidden_states
@@ -144,6 +246,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
             ):
                 for scalar_dtype in dict.fromkeys((dtype, torch.float32)):
                     warm_scalar_mul_kernels(device, dtype, scalar_dtype)
+                    warm_blackwell_rmsnorm_kernels(device, dtype, scalar_dtype)
 
     def forward(  # type: ignore[override]
         self,
@@ -152,6 +255,12 @@ class EPGemma4MoELayer(EPMoELayerBase):
         top_k_weights: torch.Tensor,
     ) -> torch.Tensor:
         """Match ``Gemma4TextExperts.forward``: tokens are already flat ``[B*S, H]``."""
+        after_combine = self._pending_after_combine
+        self._pending_after_combine = None
         return self._dispatch_compute_combine(
-            hidden_states, top_k_index.long(), top_k_weights.float(), hidden_states.dtype
+            hidden_states,
+            top_k_index.long(),
+            top_k_weights.float(),
+            hidden_states.dtype,
+            after_combine=after_combine,
         )

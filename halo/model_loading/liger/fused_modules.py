@@ -13,10 +13,10 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
-from halo.hardware import is_hopper_gpu
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.kernels.rms_norm import RMS_NORM_DTYPES, RMSNormFunction, supports_rms_norm, warm_rms_norm_kernels
-from halo.kernels.rmsnorm import rms_norm_gemma
+from halo.kernels.rmsnorm import rms_norm_gemma, warm_blackwell_rmsnorm_kernels
 from halo.kernels.rotary import resolve_fused_rope
 from halo.model_loading.liger.cross_entropy import build_composite_lce_forward, build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
@@ -165,6 +165,23 @@ def warm_halo_rms_norm_kernels(model: nn.Module) -> None:
         logger.info(f"Compiled Halo's RMSNorm kernels at {len(layouts)} width(s)")
 
 
+def warm_blackwell_model_rmsnorm_kernels(model: nn.Module) -> None:
+    """Compile Blackwell SM100+ ``N=2816`` RMSNorm and fused residual-add+RMSNorm binaries for Gemma-mode weighted
+    norms on CUDA so no training step or DeepEP barrier compiles them."""
+    layouts = {
+        (module.weight.device, module.weight.dtype)
+        for module in model.modules()
+        if getattr(module, "native_rms_casting_mode", None) == "gemma"
+        and getattr(module, "with_scale", True)
+        and getattr(module, "weight", None) is not None
+        and module.weight.device.type == "cuda"
+        and module.weight.ndim == 1
+        and module.weight.shape[0] == 2816
+    }
+    for device, w_dtype in sorted(layouts, key=str):
+        warm_blackwell_rmsnorm_kernels(device, torch.bfloat16, w_dtype)
+
+
 def _uses_halo_rms_norm(spec: LigerFamilySpec) -> bool:
     """Halo's kernels serve a spec asking for them on Hopper, the one GPU they are tuned and measured on; elsewhere its
     norms take torch's fused kernel, the same function."""
@@ -176,6 +193,8 @@ def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
         register_kernel_warmup(warm_halo_rms_norm_kernels)
         return _halo_rms_norm_class(original)
     if spec.rms_norm_kernel in ("native", "halo"):
+        if spec.rms_norm_casting_mode == "gemma" and is_blackwell_gpu():
+            register_kernel_warmup(warm_blackwell_model_rmsnorm_kernels)
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
@@ -314,6 +333,8 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
                     halo = _uses_halo_rms_norm(spec)
                     if halo:
                         register_kernel_warmup(warm_halo_rms_norm_kernels)
+                    elif spec.rms_norm_casting_mode == "gemma" and is_blackwell_gpu():
+                        register_kernel_warmup(warm_blackwell_model_rmsnorm_kernels)
                     _bind_forward(module, halo_rms_norm_forward if halo else native_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(
