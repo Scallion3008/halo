@@ -1,5 +1,6 @@
 #!/usr/bin/env python
-"""DeepEP's legacy Buffer (V1) and ElasticBuffer (V2) give the same loss and gradients on identical input at EP=2.
+"""DeepEP's legacy Buffer (V1) and ElasticBuffer (V2) give the same loss and gradients on identical input at EP=2, and so
+does ``auto``, which on Hopper takes V1 on ``AUTO_LEGACY_NUM_SMS`` SMs.
 
 Short-sequence guard; long context past the 2³⁰ arena bound is ``test_ep_long_context.py``'s. Single node, since legacy
 is intranode-only.
@@ -8,9 +9,15 @@ is intranode-only.
 import torch
 from transformers import AutoTokenizer
 
-from halo.distributed.expert_parallel.deepep.backends import _ElasticBackend, _LegacyBackend
+from halo.distributed.expert_parallel.deepep.backends import (
+    AUTO_LEGACY_NUM_SMS,
+    _ElasticBackend,
+    _LegacyBackend,
+    deep_ep,
+    resolve_ep_buffer_backend,
+)
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.hardware import supports_grouped_mm
+from halo.hardware import is_hopper_gpu, supports_grouped_mm
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.collectives import barrier
 from tests.common.distributed import ensure_model_downloaded
@@ -65,15 +72,15 @@ def run_backend(backend, tokenizer, local_rank):
     grads = named_grads(model)
     log_all(f"  [{backend}] loss={loss_val:.6f}")
 
-    want = _LegacyBackend if backend == "legacy" else _ElasticBackend
-    backends = [
-        m.dispatcher.backend
-        for _, m in model.named_modules()
-        if hasattr(m, "dispatcher") and m.dispatcher.backend is not None
+    dispatchers = [
+        m.dispatcher for _, m in model.named_modules() if hasattr(m, "dispatcher") and m.dispatcher.backend is not None
     ]
+    backends = [d.backend for d in dispatchers]
+    classes = {"elastic": _ElasticBackend, "legacy": _LegacyBackend}
+    want = {classes[resolve_ep_buffer_backend(d, backend)].__name__ for d in dispatchers}
     seen = {type(b).__name__ for b in backends}
-    backend_ok = seen == {want.__name__}
-    log(f"  [{backend}] dispatcher backends in use: {seen} (expected {want.__name__})")
+    backend_ok = len(want) == 1 and seen == want
+    log(f"  [{backend}] dispatcher backends in use: {seen} (expected {want})")
 
     # Both transports serve every MoE layer from one buffer: V2's arena is ~4 GiB each and V1's ~100 MiB reaches 5.9
     # GiB over 60 layers.
@@ -84,7 +91,15 @@ def run_backend(backend, tokenizer, local_rank):
 
     del model, outputs, loss
     cleanup_memory()
-    return {"loss": loss_val, "grads": grads, "backend_ok": backend_ok, "shared_ok": shared_ok}
+    # DeepEP keeps V1's SM count on its class, so this reads the count the run's V1 buffer was built with.
+    v1_num_sms = deep_ep().Buffer.num_sms
+    return {
+        "loss": loss_val,
+        "grads": grads,
+        "backend_ok": backend_ok,
+        "shared_ok": shared_ok,
+        "v1_num_sms": v1_num_sms,
+    }
 
 
 def run(ctx) -> dict:
@@ -97,8 +112,11 @@ def run(ctx) -> dict:
     barrier()
     v1 = run_backend("legacy", tokenizer, ctx.local_rank)
     barrier()
+    # Last: an auto-chosen V1 pins its SM count on DeepEP's class, which an explicit legacy run after it would inherit.
+    auto = run_backend("auto", tokenizer, ctx.local_rank)
+    barrier()
 
-    for backend, result in (("elastic", v2), ("legacy", v1)):
+    for backend, result in (("elastic", v2), ("legacy", v1), ("auto", auto)):
         for name, grad in result["grads"].values():
             assert grad is not None, f"[{backend}] {name} has no gradient: backward did not reach it"
     expert_name, v1_expert = v1["grads"]["expert"]
@@ -106,11 +124,16 @@ def run(ctx) -> dict:
     expert_cos = cos_sim(v1_expert, v2["grads"]["expert"][1], label=expert_name)
     router_cos = cos_sim(v1_router, v2["grads"]["router"][1], label=router_name)
     loss_diff = abs(v1["loss"] - v2["loss"])
+    auto_expert_cos = cos_sim(auto["grads"]["expert"][1], v2["grads"]["expert"][1], label=f"auto {expert_name}")
+    auto_router_cos = cos_sim(auto["grads"]["router"][1], v2["grads"]["router"][1], label=f"auto {router_name}")
+    auto_loss_diff = abs(auto["loss"] - v2["loss"])
 
     log(f"\n{'=' * 70}\nRESULTS\n{'=' * 70}")
     log(f"  loss:        V2={v2['loss']:.6f}  V1={v1['loss']:.6f}  |Δ|={loss_diff:.2e}")
     log(f"  expert grad cosine: {expert_cos:.6f}  (min {GRAD_COSINE_MIN})")
     log(f"  router grad cosine: {router_cos:.6f}")
+    log(f"  auto against V2: |Δloss|={auto_loss_diff:.2e}, expert {auto_expert_cos:.6f}, router {auto_router_cos:.6f}")
+    log(f"  V1 SM count after the auto run: {auto['v1_num_sms']} (Hopper expects {AUTO_LEGACY_NUM_SMS})")
 
     return {
         "checks": {
@@ -121,6 +144,11 @@ def run(ctx) -> dict:
             "loss_match": loss_diff <= LOSS_ABS_TOL,
             "expert_grad_match": expert_cos >= GRAD_COSINE_MIN,
             "router_grad_match": router_cos >= GRAD_COSINE_MIN,
+            "auto_selected": auto["backend_ok"],
+            "auto_loss_match": auto_loss_diff <= LOSS_ABS_TOL,
+            "auto_expert_grad_match": auto_expert_cos >= GRAD_COSINE_MIN,
+            "auto_router_grad_match": auto_router_cos >= GRAD_COSINE_MIN,
+            "auto_v1_on_its_sm_count": auto["v1_num_sms"] == AUTO_LEGACY_NUM_SMS or not is_hopper_gpu(),
         }
     }
 

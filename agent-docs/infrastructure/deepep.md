@@ -203,11 +203,18 @@ behind one interface (`DeepEPBackend`, built by `build_ep_backend` in
 
 | `ep_buffer_backend` | Buffer | Transport | Dispatch limit | Cross-node |
 |---|---|---|---|---|
-| `elastic` (= `auto`, default) | `deep_ep.ElasticBuffer` (V2) | NCCL Gin across domains; NVLink within one | intranode: no ceiling; cross-node Gin: [~8k tok/rank](#expert-parallelism-over-aws-efa) | **Yes** (AWS EFA) |
+| `elastic` | `deep_ep.ElasticBuffer` (V2) | NCCL Gin across domains; NVLink within one | intranode: no ceiling; cross-node Gin: [~8k tok/rank](#expert-parallelism-over-aws-efa) | **Yes** (AWS EFA) |
 | `legacy` | `deep_ep.Buffer` (V1) | CUDA IPC P2P over NVLink | fixed-size chunked pipeline sized by hidden, streams any length | **No** (rejected at config time) |
 
+`auto`, the default, takes `legacy` for a dispatch group of 2 ranks within one NVLink domain and OS node on Hopper,
+on 96 SMs unless `HALO_DEEPEP_NUM_SMS` pins a count, and `elastic` for every other group
+(`resolve_ep_buffer_backend`). On 2× H200 (gpt-oss-20b `ep2`, the `gpt-oss-20b-sft-ep2` reference row's seven
+points from seq 1k to 8k) V1 on 96 SMs ran 1.4% to 2.9% faster than V2 at every point, 2.3% on the geometric mean.
+V1 on DeepEP's default 20 SMs ran 1% to 1.5% slower than V2, and V2 gained under 0.5% from 44 or 66 SMs. An
+explicit `legacy` keeps DeepEP's 20.
+
 The two are numerically identical (bit-identical loss and matching expert/router gradients on
-gpt-oss-20b `ep2`). Legacy runs 9,826 tok/s/GPU against elastic's 11,896 at `ep8` (gpt-oss-20b, seq 4096, batch 1,
+gpt-oss-20b `ep2`). At `ep8` legacy runs 9,826 tok/s/GPU against elastic's 11,896 at `ep8` (gpt-oss-20b, seq 4096, batch 1,
 GC on, 8× B300, [1.2.0](../optimization/throughput-benchmarks.md#120-against-110));
 `tests/gpu/profiling/bench_ep_buffer_backends.py` A/Bs the two.
 

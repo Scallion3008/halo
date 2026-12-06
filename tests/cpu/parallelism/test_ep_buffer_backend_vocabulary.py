@@ -9,7 +9,7 @@ import pytest
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep import backends as backends_mod
 
-# "auto" is the elastic default.
+# Off Hopper "auto" is elastic; test_ep_buffer_backend_auto.py covers the group it moves to legacy.
 _SELECTED = {
     "auto": backends_mod._ElasticBackend,
     "elastic": backends_mod._ElasticBackend,
@@ -28,6 +28,7 @@ class _Dispatcher:
 @pytest.mark.parametrize("name", get_args(EPBufferBackend))
 def test_the_factory_builds_every_name_in_the_vocabulary(monkeypatch, name):
     monkeypatch.setattr(backends_mod, "get_local_world_size", lambda: 8)
+    monkeypatch.setattr(backends_mod, "is_hopper_gpu", lambda: False)
     assert type(backends_mod.build_ep_backend(_Dispatcher(), name)) is _SELECTED[name]
 
 

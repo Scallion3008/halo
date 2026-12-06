@@ -63,7 +63,7 @@ class ParallelismConfig:
     max_concurrent_loading: int | None = None  # per node; None = half the node width capped at 4, 0 = all
     ep_lazy_loading: bool = True  # every EP path; TP-only MoE ignores it, PP always loads stage-lazily
     frozen_quantized_experts: bool = False  # the release's NVFP4/MXFP8 experts as a frozen base under LoRA
-    ep_buffer_backend: EPBufferBackend = "auto"  # "auto" == "elastic" (DeepEP V2); "legacy" = V1 CUDA-IPC
+    ep_buffer_backend: EPBufferBackend = "auto"  # "elastic" = DeepEP V2, "legacy" = V1 CUDA-IPC, "auto" = per group
 
     # The rows one MoE forward carries per device and the max_length the dispatch-ceiling gate checks;
     # 0 rows = no budget, 0 length = context window.

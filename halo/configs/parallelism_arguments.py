@@ -175,8 +175,9 @@ class ParallelismArguments(ValidatedConfig):
     ep_buffer_backend: EPBufferBackend = field(
         default=ParallelismConfig.ep_buffer_backend,
         metadata={
-            "help": "DeepEP all-to-all transport: 'auto'/'elastic' is the ElasticBuffer over NCCL Gin (cross-node "
-            "capable), 'legacy' the CUDA-IPC Buffer (numerically identical, intranode only). Pick 'legacy' for "
+            "help": "DeepEP all-to-all transport: 'elastic' is the ElasticBuffer over NCCL Gin (cross-node "
+            "capable), 'legacy' the CUDA-IPC Buffer (numerically identical, intranode only), and 'auto' takes "
+            "'legacy' for a node-local 2-rank dispatch group on Hopper and 'elastic' elsewhere. Pick 'legacy' for "
             "long-context ep8, where elastic at about 64k tokens/rank or more deadlocks its combine against FSDP2. "
             "See agent-docs/infrastructure/deepep.md#transport-backend."
         },
