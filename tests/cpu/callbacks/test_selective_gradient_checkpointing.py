@@ -20,6 +20,7 @@ from halo.callbacks.gradient_checkpointing_plan import (
     MemoryReader,
     RecomputeTimer,
     SelectiveGradientCheckpointingCallback,
+    StepMemoryProbe,
     StepProbeReading,
     auto_selective_gc_enabled,
     maybe_build_auto_selective_gc_callback,
@@ -145,24 +146,34 @@ def test_layer_kind_classifies_nemotron_h_and_hybrid_blocks():
 
 
 @pytest.mark.parametrize(
-    ("gpu_name", "total_gib", "seq_scale", "expect_mamba_ckpt", "expect_attn_ckpt", "expect_moe_range"),
+    ("gpu_name", "total_gib", "seq_scale", "frag_gib", "expect_mamba_ckpt", "expect_attn_ckpt", "expect_moe_range"),
     [
-        # 80 GB H100 @ 32k (scale=8): tight budget (~51.6 GiB) vs 64 GiB full-GC peak -> keep all checkpointed!
-        ("H100-80GB-32k-over", 80, 8, 23, 6, (23, 23)),
-        # 80 GB H100 @ 16k (scale=4): ~48 GiB peak vs ~49.1 GiB budget -> only subset of Mamba un-checkpointed, never OOM!
-        ("H100-80GB-16k-tight", 80, 4, None, 6, (23, 23)),
-        # 141 GB H200 @ 32k (scale=8): ~64 GiB peak vs ~91 GiB budget -> all 23 Mamba + all 6 Attn + partial MoE!
-        ("H200-141GB-32k", 141, 8, 0, 0, (1, 22)),
-        # 180 GB B200 @ 32k (scale=8): ~64 GiB peak vs ~117 GiB budget -> all 52 layers un-checkpointed!
-        ("B200-180GB-32k", 180, 8, 0, 0, (0, 0)),
-        # 288 GB B300 @ 32k (scale=8): ~64 GiB peak vs ~192 GiB budget -> all 52 layers un-checkpointed!
-        ("B300-288GB-32k", 288, 8, 0, 0, (0, 0)),
+        # 80 GB H100 @ 32k (scale=8): tight budget (~61.2 GiB) vs 64 GiB full-GC peak -> keep all checkpointed!
+        ("H100-80GB-32k-over", 80, 8, 3.2, 23, 6, (23, 23)),
+        # 80 GB H100 @ 16k (scale=4) with realistic 14 GiB frag slack: ~48 GiB peak vs ~50.4 GiB budget ->
+        # partial Mamba (+ optionally tail MoE layer 51, which is freed before backward recompute), never OOM!
+        ("H100-80GB-16k-tight", 80, 4, 14.0, None, 6, (22, 23)),
+        # 141 GB H200 @ 32k (scale=8) with realistic 24 GiB frag slack: ~64 GiB peak vs ~94 GiB budget -> all Mamba + Attn + partial MoE!
+        ("H200-141GB-32k", 141, 8, 24.0, 0, 0, (1, 22)),
+        # 180 GB B200 @ 32k (scale=8) with 21 GiB frag slack: ~64 GiB peak vs ~131 GiB budget -> all 52 un-checkpointed!
+        ("B200-180GB-32k", 180, 8, 21.0, 0, 0, (0, 0)),
+        # 288 GB B300 @ 32k (scale=8): ~64 GiB peak vs ~226 GiB budget -> all 52 layers un-checkpointed!
+        ("B300-288GB-32k", 288, 8, 21.0, 0, 0, (0, 0)),
     ],
 )
 def test_heterogeneous_selection_across_gpu_vram_budgets(
-    gpu_name, total_gib, seq_scale, expect_mamba_ckpt, expect_attn_ckpt, expect_moe_range
+    gpu_name, total_gib, seq_scale, frag_gib, expect_mamba_ckpt, expect_attn_ckpt, expect_moe_range
 ):
     step, kind_stats = _synthetic_nemotron_stats(scale=seq_scale)
+    step = StepMemory(
+        peak=step.peak,
+        head_phase_peak=step.head_phase_peak,
+        backward_peak=step.backward_peak,
+        layer_recompute_bytes=step.layer_recompute_bytes,
+        layer_input_bytes=step.layer_input_bytes,
+        reserved_peak=step.peak + int(frag_gib * GIB),
+        non_torch_bytes=step.non_torch_bytes,
+    )
     budget = selective_budget_bytes(step, total_gib * GIB, ep_group_size=8)
     mask, predicted = resolve_selective_mask(step, NEMOTRON_52_KINDS, kind_stats, budget)
     assert len(mask) == 52
@@ -186,6 +197,16 @@ def test_heterogeneous_selection_across_gpu_vram_budgets(
 
 def test_greedy_priority_orders_by_compute_per_byte_and_spaces_partial_layers_evenly():
     step, kind_stats = _synthetic_nemotron_stats(scale=8)
+    # Match head_phase_peak to backward_peak so total extra (including tail layer 51) governs head_phase.
+    step = StepMemory(
+        peak=step.peak,
+        head_phase_peak=step.backward_peak,
+        backward_peak=step.backward_peak,
+        layer_recompute_bytes=step.layer_recompute_bytes,
+        layer_input_bytes=step.layer_input_bytes,
+        reserved_peak=step.reserved_peak,
+        non_torch_bytes=step.non_torch_bytes,
+    )
     # Give headroom for all 23 Mamba (6.44 GiB) + all 6 Attn (2.88 GiB) + exactly 5 of 23 MoE (7.20 GiB).
     headroom = 23 * kind_stats["linear_attention"].extra_bytes + 6 * kind_stats["full_attention"].extra_bytes + int(
         5.5 * kind_stats["moe"].extra_bytes
@@ -219,7 +240,25 @@ def test_greedy_priority_orders_by_compute_per_byte_and_spaces_partial_layers_ev
     assert all(mask_flipped[i] for i, k in enumerate(NEMOTRON_52_KINDS) if k == "linear_attention")
 
 
-def test_selective_budget_uses_tighter_margins_than_explicit_plan():
+def test_predict_peak_for_mask_frees_tail_layer_during_backward():
+    """Un-checkpointing the final layer (index N-1) raises head_phase_peak by its extra bytes, but does not add it
+    on top of backward_peak because layer N-1's saved activations replace its own recompute and are freed before any
+    earlier layer runs backward."""
+    step, kind_stats = _synthetic_nemotron_stats(scale=8)
+    # Full-GC backward_peak exceeds head_phase_peak by 2 GiB; layer 51 is moe (1.406 GiB extra).
+    mask_tail_only = [True] * 51 + [False]
+    pred_tail = predict_peak_for_mask(step, NEMOTRON_52_KINDS, kind_stats, mask_tail_only)
+    assert pred_tail == step.backward_peak  # head_phase + 1.406 GiB < backward_peak, and backward adds 0!
+
+    # Un-checkpointing an earlier MoE layer (layer 1) DOES add its extra bytes during backward.
+    mask_early = [True] * 52
+    mask_early[1] = False
+    pred_early = predict_peak_for_mask(step, NEMOTRON_52_KINDS, kind_stats, mask_early)
+    assert pred_early == step.backward_peak + kind_stats["moe"].extra_bytes
+
+
+def test_selective_budget_uses_additive_fragmentation_slack_and_stays_safe_on_tight_gpus():
+    # Zero fragmentation: budget equals total * fraction.
     step = StepMemory(
         peak=100,
         head_phase_peak=90,
@@ -231,6 +270,64 @@ def test_selective_budget_uses_tighter_margins_than_explicit_plan():
     )
     assert selective_budget_bytes(step, 1000, ep_group_size=1) == int(1000 * SELECTIVE_DENSE_BUDGET_FRACTION)
     assert selective_budget_bytes(step, 1000, ep_group_size=8) == int(1000 * SELECTIVE_EP_BUDGET_FRACTION)
+
+    # Round-2 B200 (178.4 GiB) 4096x12 profile: additive frag avoids the multiplicative double-tax while keeping
+    # predicted reserved + non_torch <= 88% of device HBM.
+    total_b200 = int(178.4 * GIB)
+    b200_4k = StepMemory(
+        peak=int(83.1 * GIB),
+        head_phase_peak=int(76.0 * GIB),
+        backward_peak=int(83.1 * GIB),
+        layer_recompute_bytes=int(4.5 * GIB),
+        layer_input_bytes=252 * MIB,
+        reserved_peak=int(104.3 * GIB),
+        non_torch_bytes=int(6.1 * GIB),
+    )
+    budget_4k = selective_budget_bytes(b200_4k, total_b200, ep_group_size=8)
+    assert 128 * GIB <= budget_4k <= 132 * GIB
+    assert budget_4k + (b200_4k.reserved_peak - b200_4k.peak) + b200_4k.non_torch_bytes <= int(
+        total_b200 * SELECTIVE_EP_BUDGET_FRACTION
+    )
+
+    # Round-2 B200 16384x2 profile: plenty of safe headroom.
+    b200_16k = StepMemory(
+        peak=int(65.0 * GIB),
+        head_phase_peak=int(60.0 * GIB),
+        backward_peak=int(65.0 * GIB),
+        layer_recompute_bytes=int(3.0 * GIB),
+        layer_input_bytes=168 * MIB,
+        reserved_peak=int(81.0 * GIB),
+        non_torch_bytes=int(5.0 * GIB),
+    )
+    budget_16k = selective_budget_bytes(b200_16k, total_b200, ep_group_size=8)
+    assert 134 * GIB <= budget_16k <= 138 * GIB
+
+    # Tight H100 80 GiB case (62 GiB peak, 72 GiB reserved, 4 GiB non_torch): strictly <= peak -> 0 un-checkpointed!
+    h100_tight = StepMemory(
+        peak=62 * GIB,
+        head_phase_peak=60 * GIB,
+        backward_peak=62 * GIB,
+        layer_recompute_bytes=2 * GIB,
+        layer_input_bytes=128 * MIB,
+        reserved_peak=72 * GIB,
+        non_torch_bytes=4 * GIB,
+    )
+    budget_h100 = selective_budget_bytes(h100_tight, 80 * GIB, ep_group_size=8)
+    assert budget_h100 < h100_tight.peak
+    mask_h100, _ = resolve_selective_mask(h100_tight, NEMOTRON_52_KINDS, _synthetic_nemotron_stats(scale=4)[1], budget_h100)
+    assert all(mask_h100)
+
+    # Tight B300 Super-VL 32k case (219 GiB peak, 263.6 GiB reserved, 6 GiB non_torch): strictly <= peak -> 0 un-checkpointed!
+    b300_tight = StepMemory(
+        peak=219 * GIB,
+        head_phase_peak=210 * GIB,
+        backward_peak=219 * GIB,
+        layer_recompute_bytes=4 * GIB,
+        layer_input_bytes=256 * MIB,
+        reserved_peak=int(263.6 * GIB),
+        non_torch_bytes=6 * GIB,
+    )
+    assert selective_budget_bytes(b300_tight, int(267.7 * GIB), ep_group_size=8) < b300_tight.peak
 
 
 def test_token_scaling_passes_full_batches_unchanged_and_clamps_short_unpacked_batches():
@@ -377,6 +474,7 @@ def _gloo_selective_worker(rank: int, out_dir: str):
             {
                 "world_total": world_total,
                 "world_peak": world_step.peak,
+                "world_reserved": world_step.reserved_peak,
                 "budget": budget,
                 "predicted": predicted,
                 "mask": mask,
@@ -391,7 +489,43 @@ def test_selective_world_reduction_agrees_identically_across_ranks(tmp_path):
     r1 = json.loads((tmp_path / "rank1.json").read_text())
     assert r0 == r1
     assert r0["world_total"] == 178 * GIB  # MIN across ranks
+    assert r0["world_reserved"] >= r0["world_peak"]
     assert r0["predicted"] <= r0["budget"]
+
+
+def _gloo_additive_frag_worker(rank: int, out_dir: str):
+    # Rank 0 is hotter (peak=80, reserved=96 -> frag=16, ratio=1.20);
+    # Rank 1 is cooler with slightly higher frag (peak=60, reserved=78 -> frag=18, ratio=1.30).
+    peak = (80 - 20 * rank) * GIB
+    frag = (16 + 2 * rank) * GIB
+    step = StepMemory(
+        peak=peak,
+        head_phase_peak=peak - 4 * GIB,
+        backward_peak=peak,
+        layer_recompute_bytes=2 * GIB,
+        layer_input_bytes=128 * MIB,
+        reserved_peak=peak + frag,
+        non_torch_bytes=5 * GIB,
+    )
+    kind_stats = {"moe": LayerKindStats(recompute_bytes=2 * GIB, input_bytes=128 * MIB, recompute_time_ms=5.0)}
+    reading = StepProbeReading(step=step, layer_kinds=["moe"] * 4, kind_stats=kind_stats, probed_tokens=4096)
+    world_step, _, _ = selective_reading_across_ranks(
+        reading, ["moe"] * 4, local_total_device_bytes=180 * GIB, max_possible_tokens=4096
+    )
+    with open(os.path.join(out_dir, f"rank{rank}.json"), "w") as f:
+        json.dump({"peak": world_step.peak, "reserved": world_step.reserved_peak}, f)
+
+
+def test_selective_world_reduction_uses_additive_fragmentation_slack(tmp_path):
+    """Additive world frag_slack bounds every rank's reserved_peak without multiplying a cooler rank's higher
+    reserved/peak ratio onto the hottest rank's peak."""
+    run_gloo_ranks(_gloo_additive_frag_worker, 2, str(tmp_path))
+    r0 = json.loads((tmp_path / "rank0.json").read_text())
+    r1 = json.loads((tmp_path / "rank1.json").read_text())
+    assert r0 == r1
+    assert r0["peak"] == 80 * GIB
+    # Additive: 80 + max(16, 18) = 98 GiB (bounds both 96 GiB and 78 GiB), vs multiplicative 80 * 1.30 = 104 GiB.
+    assert r0["reserved"] == 98 * GIB
 
 
 def test_auto_selective_gc_eligibility_gate(tmp_path, monkeypatch):
@@ -465,6 +599,24 @@ def test_apply_checkpointing_mask_validates_length_and_preserves_scoped_checkpoi
         apply_checkpointing_mask(model, [True])
     with pytest.raises(ValueError, match="entries"):
         predict_peak_for_mask(_synthetic_nemotron_stats()[0], NEMOTRON_52_KINDS, {}, [True])
+
+
+def test_probe_uses_per_kind_mean_recompute_bytes_and_preserves_step_max():
+    """Per-kind stats average across layers of the same kind (preventing one skewed EP MoE layer from inflating
+    all layers of that kind), while StepMemory.layer_recompute_bytes retains the max for explicit plan: auto."""
+    model = _tiny_nemotron_enabled()
+    tracker = _LiveBytes()
+    probe = StepMemoryProbe(model, _reader(tracker))
+    # Simulate 4 MoE layers with one skewed hot layer (400 vs 200, 200, 200 -> mean=250, max=400).
+    probe._recompute = [200, 200, 400, 200]
+    probe._kind_recompute["moe"] = [200, 200, 400, 200]
+    probe._kind_inputs["moe"] = 50
+    probe._layer_input = 50
+    reading = probe.close_detailed()
+    assert reading is not None
+    assert reading.step.layer_recompute_bytes == 400
+    assert reading.kind_stats["moe"].recompute_bytes == 250
+    assert reading.kind_stats["moe"].extra_bytes == 200
 
 
 if __name__ == "__main__":

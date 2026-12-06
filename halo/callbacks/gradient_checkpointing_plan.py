@@ -189,7 +189,10 @@ class StepMemoryProbe:
                 kind_times[kind].append(max(float(self._timer.elapsed_ms(start_tok, end_tok)), 0.0))
         kind_stats = {
             kind: LayerKindStats(
-                recompute_bytes=max(deltas),
+                # Mean across layers of the same kind on this rank (matching recompute_time_ms), so one
+                # skewed EP MoE layer does not inflate the predicted sum across all layers of that kind;
+                # world reduction still takes rank_max across ranks so the hottest rank's mean governs.
+                recompute_bytes=-(-sum(deltas) // len(deltas)),
                 input_bytes=self._kind_inputs.get(kind, self._layer_input),
                 recompute_time_ms=(sum(kind_times[kind]) / len(kind_times[kind])) if kind_times[kind] else 0.0,
             )
@@ -512,7 +515,7 @@ def selective_reading_across_ranks(
             probed_tokens=reading.probed_tokens,
             max_possible_tokens=max_possible_tokens,
         )
-        ratio = -(-scaled_step.reserved_peak * RESERVED_RATIO_SCALE // max(scaled_step.peak, 1))
+        frag_slack = max(scaled_step.reserved_peak - scaled_step.peak, 0)
         payload = [
             0,
             scaled_step.peak,
@@ -520,7 +523,7 @@ def selective_reading_across_ranks(
             scaled_step.backward_peak,
             scaled_step.layer_recompute_bytes,
             -scaled_step.layer_input_bytes,
-            ratio,
+            frag_slack,
             scaled_step.non_torch_bytes,
             -local_total_device_bytes,
         ]
@@ -535,8 +538,8 @@ def selective_reading_across_ranks(
     reduced = rank_max(payload)
     if reduced[0] > 0:
         return None
-    peak, head, backward, recompute, neg_input, world_ratio, non_torch, neg_total = reduced[1:9]
-    reserved = -(-peak * world_ratio // RESERVED_RATIO_SCALE)
+    peak, head, backward, recompute, neg_input, world_frag, non_torch, neg_total = reduced[1:9]
+    reserved = peak + world_frag
     world_step = StepMemory(peak, head, backward, recompute, -neg_input, reserved, non_torch)
     world_kinds: dict[str, LayerKindStats] = {}
     offset = 9

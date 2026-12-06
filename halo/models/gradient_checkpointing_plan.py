@@ -19,10 +19,13 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-# Tighter margins for automatic layer-type-aware selective checkpointing (enabled by default under
-# gradient_checkpointing=True), where batch-max layouts and dropless EP routing skew must never OOM.
-SELECTIVE_DENSE_BUDGET_FRACTION = 0.82
-SELECTIVE_EP_BUDGET_FRACTION = 0.72
+# Target total device-memory share (allocated + caching-allocator fragmentation slack + non-torch buffers)
+# for automatic layer-type-aware selective checkpointing (enabled by default under gradient_checkpointing=True).
+# Fragmentation slack (reserved_peak - peak) is subtracted additively rather than multiplied across the entire
+# budget, because un-checkpointed activations are long-lived LIFO buffers; the remaining 10% (dense) / 12% (EP)
+# of device HBM stays free for step-to-step dropless EP routing skew and allocator reserve drift.
+SELECTIVE_DENSE_BUDGET_FRACTION = 0.90
+SELECTIVE_EP_BUDGET_FRACTION = 0.88
 # Probed-to-max token ratio above which fixed-length and packed runs need no length-scaling inflation.
 PROBED_TOKEN_FULL_RATIO = 0.95
 PLAN_OFF_REMEDY = (
@@ -245,10 +248,17 @@ def layer_kind(layer: torch.nn.Module) -> str:
 
 
 def selective_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:
-    """Budget for automatic selective checkpointing, using tighter headroom than explicit ``plan: auto``."""
+    """Allocated-memory budget for automatic selective checkpointing.
+
+    Subtracts ``non_torch_bytes`` and observed caching-allocator fragmentation slack (``reserved_peak - peak``)
+    additively from ``total_device_bytes * fraction`` so long-lived un-checkpointed activations are not
+    double-taxed by the full-GC ``peak / reserved_peak`` ratio while guaranteeing
+    ``step.reserved_peak + non_torch_bytes >= total_device_bytes * fraction`` leaves zero headroom.
+    """
     fraction = SELECTIVE_EP_BUDGET_FRACTION if ep_group_size > 1 else SELECTIVE_DENSE_BUDGET_FRACTION
-    device_share = max(int(total_device_bytes * fraction) - step.non_torch_bytes, 0)
-    return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
+    reserved_budget = int(total_device_bytes * fraction) - step.non_torch_bytes
+    frag_slack = max(step.reserved_peak - step.peak, 0)
+    return max(reserved_budget - frag_slack, 0)
 
 
 def scale_reading_for_max_tokens(
@@ -303,16 +313,21 @@ def predict_peak_for_mask(
         raise ValueError(
             f"checkpointed_mask has {len(checkpointed_mask)} entries for {len(layer_kinds)} layers."
         )
-    extra = sum(
+    extra_all = sum(
         kind_stats[kind].extra_bytes
         for kind, is_ckpt in zip(layer_kinds, checkpointed_mask, strict=True)
         if not is_ckpt and kind in kind_stats
     )
-    head_phase = step.head_phase_peak + extra
-    all_uncheckpointed = bool(checkpointed_mask) and not any(checkpointed_mask)
-    measured_recomputes = [kind_stats[k].recompute_bytes for k in set(layer_kinds) if k in kind_stats]
-    freed_recompute = min(measured_recomputes) if (all_uncheckpointed and measured_recomputes) else 0
-    backward = step.backward_peak + extra - freed_recompute
+    head_phase = step.head_phase_peak + extra_all
+    # At any layer i in backward (checkpointed or un-checkpointed), layers k > i have already freed their saved
+    # activations and layer i's own activations match its full-GC recompute set, so net extra live activations at
+    # layer i are at most sum(extra[k] for k < i if not ckpt[k]), maximized at i = len(layer_kinds) - 1.
+    extra_below_last = sum(
+        kind_stats[kind].extra_bytes
+        for kind, is_ckpt in zip(layer_kinds[:-1], checkpointed_mask[:-1], strict=True)
+        if not is_ckpt and kind in kind_stats
+    )
+    backward = step.backward_peak + extra_below_last
     return max(head_phase, backward, step.peak)
 
 
