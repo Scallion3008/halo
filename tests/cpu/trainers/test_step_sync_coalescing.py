@@ -260,5 +260,145 @@ def test_unbound_drain_token_counts_accepts_simple_namespace(monkeypatch):
     assert host._cumulative_unmasked_output_tokens == 10
 
 
+def test_sft_maybe_log_coalesces_tr_loss_into_world_metrics_collective(monkeypatch):
+    """``_maybe_log_save_evaluate`` reduces ``tr_loss``, loss metrics and token counts in one all-reduce and one
+    host readback, bypassing HF's separate ``nested_gather(tr_loss)`` collective."""
+    all_reduces: list[int] = []
+    tolist_calls = 0
+    real_tolist = torch.Tensor.tolist
+
+    def spy_tolist(self):
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return real_tolist(self)
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduces.append(tensor.numel())
+        tensor.mul_(2.0)
+
+    monkeypatch.setattr(world_metrics, "is_multi_rank_run", lambda: True)
+    monkeypatch.setattr(world_metrics, "collective_device", lambda _group=None: torch.device("cpu"))
+    monkeypatch.setattr(world_metrics.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr("halo.trainers.sft.get_global_world_size", lambda: 2)
+    monkeypatch.setattr(torch.Tensor, "tolist", spy_tolist)
+    monkeypatch.setattr(
+        "transformers.trainer.nested_gather",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("nested_gather should not run when coalesced")),
+    )
+
+    logged: list[dict] = []
+
+    host = object.__new__(DistributedSFTTrainer)
+    host._pp_runner = None
+    host._ep_config = None
+    host._ep_layers = lambda: []
+    host.model = SimpleNamespace(training=True)
+    host.state = SimpleNamespace(global_step=2, num_input_tokens_seen=0, total_flos=0.0)
+    host.control = SimpleNamespace(should_log=True, should_evaluate=False, should_save=False)
+    host._globalstep_last_logged = 1
+    host._total_loss_scalar = 0.0
+    host.current_flos = 50.0
+    host._unsummed_input_tokens = torch.tensor(16)
+    host._local_unmasked_token_accum = torch.tensor(8)
+    host._total_train_tokens = 0
+    host._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+    host._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+    host.parallelism_config = SimpleNamespace(
+        data_parallel_size=2,
+        non_dp_replication_factor=1,
+        has_ep_group=False,
+        is_tp_mode=False,
+        is_cp_mode=False,
+        is_expert_tp_mode=False,
+    )
+    host._loss_metrics["train"]._layouts[None] = (("attended_tokens", "sum"), ("mean_token_accuracy", "fraction"))
+    host._loss_metrics["train"].fraction("mean_token_accuracy", torch.tensor(6), torch.tensor(8))
+    host._loss_metrics["train"].sum("attended_tokens", torch.tensor(16))
+
+    tr_loss = torch.tensor(1.5, dtype=torch.float32)
+    with patch.object(SFTTrainer, "log", lambda _self, logs, _start_time=None: logged.append(dict(logs))):
+        host._maybe_log_save_evaluate(tr_loss, 2.5, host.model, None, 0.1, None, 0.0, learning_rate=1e-5)
+
+    assert len(all_reduces) == 1, f"expected 1 coalesced all_reduce, got {all_reduces}"
+    assert tolist_calls == 1, f"expected 1 host readback, got {tolist_calls}"
+    # fake_all_reduce multiplies by 2 (sum over 2 ranks), divided by world_size=2 -> 1.5.
+    assert logged[0]["loss"] == pytest.approx(1.5)
+    assert logged[0]["grad_norm"] == pytest.approx(2.5)
+    assert logged[0]["learning_rate"] == pytest.approx(1e-5)
+    assert float(tr_loss) == 0.0
+    assert host._total_loss_scalar == pytest.approx(1.5)
+    assert host._globalstep_last_logged == 2
+    assert host._metrics["train"]["mean_token_accuracy"] == [pytest.approx(0.75)]
+    assert host.state.num_input_tokens_seen == 32
+
+
+def test_training_step_skips_redundant_model_train_walk_and_resets_after_eval():
+    """Full ``model.train()`` runs on step 1, skips the recursive walk while already training, and re-runs after eval."""
+    train_calls: list[bool] = []
+
+    class _TrackedModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(2, 2)
+
+        def train(self, mode: bool = True):
+            train_calls.append(mode)
+            return super().train(mode)
+
+    class _Base:
+        def training_step(self, model, inputs, num_items_in_batch=None):
+            model.train()
+            return torch.tensor(0.0)
+
+        def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
+            model.eval()
+            return (None, None, None)
+
+    class _Host(DistributedTrainerMixin, _Base):
+        pass
+
+    host = object.__new__(_Host)
+    host._pp_runner = None
+    host._attention_work_bound = True
+    host._attention_layout = None
+    host._memory_margin_checked = True
+    host._window_modules = []
+    host._window_end_armed = True
+    host._train_mode_verified_model = None
+    host._fsdp2_groups_of = (None, [])
+    host.accelerator = SimpleNamespace(sync_gradients=False)
+    model = _TrackedModel()
+
+    host.training_step(model, {})
+    assert train_calls == [True]
+    assert "train" not in vars(model), "temporary fast-train hook must be removed after training_step"
+
+    host.training_step(model, {})
+    assert train_calls == [True], "second step while already in training mode must skip model.train() walk"
+
+    host.prediction_step(model, {})
+    assert train_calls == [True, False]
+
+    host.training_step(model, {})
+    assert train_calls == [True, False, True], "eval must re-arm full model.train() on the next training step"
+
+
+def test_world_metrics_single_row_fold_preserves_signed_zero_and_specials():
+    """The ``depth == 1`` fast path matches Python's ``sum``/``min``/``max`` bit for bit, including ``-0.0``."""
+    records = {
+        "neg_zero_sum": ("sum", [(torch.tensor(-0.0, dtype=torch.float64),)]),
+        "neg_zero_max": ("max", [(torch.tensor(-0.0, dtype=torch.float64),)]),
+        "nan_sum": ("sum", [(torch.tensor(math.nan, dtype=torch.float64),)]),
+        "inf_sum": ("sum", [(torch.tensor(math.inf, dtype=torch.float64),)]),
+    }
+    fold = world_metrics._RankFold(records)
+    s_zero = float(fold._folded[("neg_zero_sum", 0)])
+    m_zero = float(fold._folded[("neg_zero_max", 0)])
+    assert s_zero == 0.0 and math.copysign(1.0, s_zero) == 1.0
+    assert m_zero == 0.0 and math.copysign(1.0, m_zero) == -1.0
+    assert math.isnan(float(fold._folded[("nan_sum", 0)]))
+    assert math.isinf(float(fold._folded[("inf_sum", 0)]))
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

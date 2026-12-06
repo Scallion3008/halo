@@ -102,6 +102,9 @@ def _column(values: Sequence[Count], device: torch.device) -> torch.Tensor:
 def _compensated_sum(rows: torch.Tensor) -> torch.Tensor:
     """Each column summed with Neumaier's compensation, bit for bit what Python's float ``sum`` returns: its
     compensation is added only when nonzero and finite."""
+    if rows.shape[0] == 1:
+        # Matches Python's sum([-0.0]) == +0.0 without launching the multi-row compensation loop.
+        return rows[0] + 0.0
     total, compensation = torch.zeros_like(rows[0]), torch.zeros_like(rows[0])
     for row in rows:
         stepped = total + row
@@ -157,19 +160,27 @@ class _RankFold:
         ordered = sorted(columns, key=lambda column: (column[1] is not sum, column[1] is min))
         summed = sum(fold is sum for _, fold, _ in ordered)
         first_min = len(ordered) - sum(fold is min for _, fold, _ in ordered)
-        pads = [0.0 if fold is sum else math.inf if fold is min else -math.inf for _, fold, _ in ordered]
         depth = max(len(values) for _, _, values in ordered)
-        cells = [
-            values[row] if row < len(values) else pad
-            for row in range(depth)
-            for (_, _, values), pad in zip(ordered, pads, strict=True)
-        ]
-        grid = _column(cells, self.device).view(depth, len(ordered))
-        grid[:, first_min:].neg_()
-        parts = [_compensated_sum(grid[:, :summed])] if summed else []
-        if summed < len(ordered):
-            parts.append(_first_max(grid[:, summed:]))
-        folded = torch.cat(parts)
+        if depth == 1:
+            folded = _column([values[0] for _, _, values in ordered], self.device)
+            if summed:
+                folded[:summed].add_(0.0)
+            if first_min < len(ordered):
+                folded[first_min:].neg_()
+        else:
+            pads = [0.0 if fold is sum else math.inf if fold is min else -math.inf for _, fold, _ in ordered]
+            cells = [
+                values[row] if row < len(values) else pad
+                for row in range(depth)
+                for (_, _, values), pad in zip(ordered, pads, strict=True)
+            ]
+            grid = _column(cells, self.device).view(depth, len(ordered))
+            if first_min < len(ordered):
+                grid[:, first_min:].neg_()
+            parts = [_compensated_sum(grid[:, :summed])] if summed else []
+            if summed < len(ordered):
+                parts.append(_first_max(grid[:, summed:]))
+            folded = parts[0] if len(parts) == 1 else torch.cat(parts)
         for index, (address, _, _) in enumerate(ordered):
             self._folded[address] = folded[index]
 

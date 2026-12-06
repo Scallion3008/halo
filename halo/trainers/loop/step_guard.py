@@ -206,6 +206,11 @@ class NonFiniteStepGuardMixin:
         self._tr_loss_before_step = self._tr_loss.clone()
         return super().get_batch_samples(self.time_batch_fetches(epoch_iterator), *args, **kwargs)
 
+    def _pre_drain_log_metrics(self, tr_loss: torch.Tensor) -> float | None:
+        """Hook for subclasses to reduce ``tr_loss`` in the same collective as their logged metrics and return the
+        world-averaged loss scalar so HF skips ``nested_gather(tr_loss)``."""
+        return None
+
     def _maybe_log_save_evaluate(self, tr_loss, *args, **kwargs):
         """Settle the unread verdict first, so a log reports it and a checkpoint's optimizer state counts applied steps
         only. A window's loss is over its applied steps, NaN at none."""
@@ -223,6 +228,21 @@ class NonFiniteStepGuardMixin:
         window = self.state.global_step - self._globalstep_last_logged
         applied = window - self._window_steps_skipped
         self._window_loss_scale = window / applied if applied else math.nan
+        if control.should_log and isinstance(tr_loss, torch.Tensor) and window > 0:
+            tr_loss_scalar = self._pre_drain_log_metrics(tr_loss)
+            if tr_loss_scalar is not None:
+                grad_norm = args[0] if len(args) > 0 else kwargs.get("grad_norm")
+                start_time = args[5] if len(args) > 5 else kwargs.get("start_time")
+                learning_rate = args[6] if len(args) > 6 else kwargs.get("learning_rate")
+                tr_loss -= tr_loss
+                logs: dict[str, float] = {"loss": tr_loss_scalar / window}
+                if grad_norm is not None:
+                    logs["grad_norm"] = grad_norm.item() if isinstance(grad_norm, torch.Tensor) else grad_norm
+                logs["learning_rate"] = learning_rate if learning_rate is not None else self._get_learning_rate()
+                self._total_loss_scalar += tr_loss_scalar
+                self._globalstep_last_logged = self.state.global_step
+                self.store_flos()
+                self.log(logs, start_time)
         super()._maybe_log_save_evaluate(tr_loss, *args, **kwargs)
         self._window_loss_scale = 1.0
         if self._globalstep_last_logged == self.state.global_step:
