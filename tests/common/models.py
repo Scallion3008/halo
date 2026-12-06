@@ -40,6 +40,9 @@ INKLING_SMALL = "thinkingmachines/Inkling-Small"
 MUSE_GLIMMER_30B = "meta-models/Muse-Glimmer-30B"
 # The public bf16 mirror of meta-models/Muse-Spark-Open-816B-A42B, which is gated.
 MUSE_SPARK_OPEN = "unsloth/Muse-Spark-Open-816B-A42B"
+# Its NVFP4 release (ModelOpt), whose expert rows one test reads by byte range at this commit.
+MUSE_SPARK_OPEN_NVFP4 = "unsloth/Muse-Spark-Open-816B-A42B-NVFP4"
+MUSE_SPARK_OPEN_NVFP4_REVISION = "fc6908f53c6882d4ec48fca5ba144e41d21e1f92"
 
 # Local patch_vocab.py outputs under the toolkit scratch root; a suite defaulting to one skips when it is absent.
 
@@ -798,6 +801,16 @@ TINY_GEMMA4_VISION_CONFIG = {
     "num_attention_heads": 2,
     "num_key_value_heads": 2,
     "head_dim": 16,
+}
+# The audio tower E2B and E4B carry, whose class takes eager attention alone.
+TINY_GEMMA4_AUDIO_CONFIG = {
+    "hidden_size": 32,
+    "num_hidden_layers": 1,
+    "num_attention_heads": 2,
+    "subsampling_conv_channels": [8, 8],
+    "conv_kernel_size": 3,
+    "attention_chunk_size": 4,
+    "attention_context_left": 3,
 }
 TINY_QWEN35_VISION_CONFIG = {
     "depth": 1,

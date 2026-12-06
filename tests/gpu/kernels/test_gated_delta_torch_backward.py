@@ -6,6 +6,7 @@ Where fla refuses its Triton kernel (SM90 under Triton 3.4.0 to 3.7.0, fla #640)
 backward and match the recurrence. Elsewhere the torch backward, forced, must match fla's kernel and the recurrence.
 """
 
+import os
 import sys
 
 import torch
@@ -16,9 +17,13 @@ from fla.ops.gated_delta_rule.naive import naive_recurrent_gated_delta_rule
 
 from halo.kernels import gated_delta_backward
 from halo.kernels.fla_launch import apply_fla_launch_options
-from halo.kernels.gated_delta_backward import chunk_bwd_dqkwg_torch, uses_torch_gated_backward
+from halo.kernels.gated_delta_backward import (
+    TorchGatedBackwardBackend,
+    chunk_bwd_dqkwg_torch,
+    uses_torch_gated_backward,
+)
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.numerics import cos_sim, max_abs_rel_err
+from tests.common.numerics import cos_sim, max_abs_rel_err, worst_relative_l2
 from tests.common.rank_log import log
 
 SEED = 1234
@@ -30,6 +35,7 @@ OP_INPUTS = ("q", "k", "v", "beta", "g")
 GRADS = tuple(f"d{name}" for name in OP_INPUTS)
 # fla's restricted Blackwell op scores above 0.9999 against this recurrence (test_fla_blackwell_autotune).
 TOL_GRAD_COS = 0.9999
+TOL_GRAD_REL = 2e-2
 TOL_KERNEL_MAXREL = 2e-2
 
 
@@ -86,10 +92,20 @@ def _reference(leaves) -> dict[str, torch.Tensor]:
 
 
 def _check_op_against_recurrence(leaves, reference) -> None:
+    """The op's gradients through the torch backward alone, in direction and in size: fla's TileLang backend, where
+    one is installed, would take the call first."""
+    calls = []
+    kernel = TorchGatedBackwardBackend.chunk_bwd_dqkwg
+    counted = lambda *args, **kwargs: calls.append(1) or kernel(*args, **kwargs)  # noqa: E731
+    TorchGatedBackwardBackend.chunk_bwd_dqkwg = staticmethod(counted)
+    os.environ["FLA_TILELANG"] = "0"
     result = _run(leaves)
+    assert calls, "fla dispatched the gated chunk backward elsewhere: the torch backward never ran"
     worst = min(cos_sim(result[name], reference[name], label=name) for name in GRADS)
-    log(f"  torch backward: worst gradient cosine vs recurrence {worst:.6f}")
+    error, name = worst_relative_l2({name: result[name] for name in GRADS}, {name: reference[name] for name in GRADS})
+    log(f"  torch backward: worst gradient cosine vs recurrence {worst:.6f}, worst relative L2 {error:.2e} ({name})")
     assert worst > TOL_GRAD_COS, f"worst gradient cosine {worst:.6f} under {TOL_GRAD_COS}"
+    assert error < TOL_GRAD_REL, f"{name} is {error:.2e} from the recurrence in relative L2, over {TOL_GRAD_REL:.0e}"
 
 
 def _kernel_call(device) -> dict[str, torch.Tensor]:
@@ -117,6 +133,8 @@ def _kernel_call(device) -> dict[str, torch.Tensor]:
     call = {name: tensor.to(device, torch.bfloat16) for name, tensor in call.items()}
     call["g"] = (gates / torch.log(torch.tensor(2.0))).to(device)
     call["cu_seqlens"] = torch.tensor(CU_SEQLENS, device=device, dtype=torch.long)
+    # fla's Triton kernel compiles only with the scale passed; the layers pass their own.
+    call["scale"] = HEAD_DIM**-0.5
     return call
 
 
@@ -130,6 +148,17 @@ def _check_against_kernel(device) -> None:
         assert error < TOL_KERNEL_MAXREL, f"{name} max-rel {error:.2e} vs fla's kernel exceeds {TOL_KERNEL_MAXREL:.0e}"
 
 
+def _check_autocast_is_ignored(device) -> None:
+    """fla's backward restores the forward's autocast, under which a matmul of fp32 operands returns bf16."""
+    call = _kernel_call(device)
+    expected = chunk_bwd_dqkwg_torch(**call)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        got = chunk_bwd_dqkwg_torch(**call)
+    for name, want, have in zip(("dq", "dk", "dw", "dg"), expected, got, strict=True):
+        assert have.dtype == want.dtype, f"{name} came back {have.dtype} under autocast, {want.dtype} without"
+        assert torch.equal(have, want), f"{name} differs under bf16 autocast"
+
+
 @gpu_test_main(exact_world_size=1, partial_state=False, prefix="test_gated_delta_torch_backward")
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -137,6 +166,8 @@ def run(ctx) -> dict:
     apply_fla_launch_options()
     leaves = _inputs(ctx.device)
     reference = _reference(leaves)
+    log("\n--- torch backward under bf16 autocast ---")
+    record_check(checks, "torch_backward_ignores_autocast", lambda: _check_autocast_is_ignored(ctx.device))
     if uses_torch_gated_backward():
         log("\n--- fla refuses its Triton kernel here: the op trains through the torch backward ---")
         record_check(checks, "refused_op_matches_recurrence", lambda: _check_op_against_recurrence(leaves, reference))

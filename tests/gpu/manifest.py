@@ -642,6 +642,9 @@ MANIFEST: dict[str, TestSpec] = {
             "--precision mxfp4 --native --backward fp8",
             "--precision fp8 --native --backward fp8 --ep-size 1",
             "--precision mxfp4 --native --backward fp8 --ep-size 1",
+            "--precision fp8 --optimizer adamw_torch_fused",
+            "--precision fp8 --native --optimizer adamw_torch_fused",
+            "--precision mxfp4 --native --backward fp8 --optimizer adamw_torch_fused",
         ),
         timeout=900,
     ),
@@ -1128,7 +1131,11 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/ep/test_lazy_load_inkling2_frozen.py": TestSpec(
         nproc=2,
         markers=("gpu", "full", "2gpu", "ep", "lora", "moe", "inkling2"),
-        args_matrix=("--family inkling2", "--family inkling2_loop"),
+        args_matrix=(
+            "--family inkling2",
+            "--family inkling2_loop",
+            Row("--family muse_spark", markers=("gpu", "full", "2gpu", "ep", "moe", "muse")),
+        ),
         timeout=900,
     ),
     # A family joins this matrix when transformers' conversion is its own to replay: ``hub_conversion_keys``, or
@@ -2120,7 +2127,10 @@ MANIFEST: dict[str, TestSpec] = {
         nproc=2, markers=("gpu", "full", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
     ),
     "trainers/lora/test_lora_frozen_banks_resume.py": TestSpec(
-        nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"), timeout=900
+        nproc=2,
+        markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "inkling2"),
+        args_matrix=("", Row("--family muse_spark", markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "muse"))),
+        timeout=900,
     ),
     "trainers/lora/test_lora_ep1_fsdp_experts_resume.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "lora", "ep", "moe", "gptoss"), timeout=1800
@@ -2286,6 +2296,15 @@ MANIFEST: dict[str, TestSpec] = {
             Row("--mode cp2", markers=("gpu", "full", "2gpu", "cp", "lora", "qwen3")),
             "--mode qlora",
             Row("--mode ep2", markers=("gpu", "full", "2gpu", "ep", "moe", "lora", "qwen3"), timeout=2400),
+        ),
+        timeout=900,
+    ),
+    "trainers/lora/test_lora_shared_tied_copy.py": TestSpec(
+        nproc=2,
+        markers=("gpu", "full", "2gpu", "lora", "qwen3"),
+        args_matrix=(
+            "--mode fsdp",
+            Row("--mode ep2", markers=("gpu", "full", "2gpu", "ep", "moe", "lora", "gemma4")),
         ),
         timeout=900,
     ),

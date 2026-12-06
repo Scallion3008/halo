@@ -13,7 +13,6 @@ from pathlib import Path
 
 import yaml
 
-from halo.env import env_str
 from scripts.benchmarks.reference import rl_metrics
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -85,8 +84,11 @@ CHECKS = ("batch_digests", "step1_loss", "loss_band", "loss_mean")
 RL_CHECKS = ("workload", "reward", "logprob_gap", "generation_length")
 # The canonical rows data.py writes at each length, its sha256 record beside it.
 CANONICAL_FILE = "canonical.jsonl"
+# Halo's scratch volume, which the driver reads itself rather than through halo.env: it imports nothing from the tree
+# it measures.
+DATA_ROOT_ENV = "HALO_DATA_ROOT"
 # The --root help of every command that writes under the scratch root, as resolve_root picks it.
-ROOT_HELP = "scratch directory (default: $REF_ROOT, else $HALO_DATA_ROOT/reference, else ~/.cache/halo-reference)"
+ROOT_HELP = f"scratch directory (default: $REF_ROOT, else ${DATA_ROOT_ENV}/reference, else ~/.cache/halo-reference)"
 
 
 def _script_constant(script: Path, name: str):
@@ -215,6 +217,12 @@ def resolve_points(points: Sequence[Point], resolve_max: Callable[[Point], Point
     return {point.key: resolve_max(point) if point.batch == "max" else point for point in points}
 
 
+def resolve_tree_script(tree: Path, script: Path) -> Path:
+    """``script``, one of the kit's own scripts (:data:`RECORDING_SCRIPT` and the like), in ``tree``'s copy of the
+    kit: each side launches its own."""
+    return tree / script.relative_to(REPO_ROOT)
+
+
 def placeholders(text: str) -> set[str]:
     return set(PLACEHOLDER.findall(text))
 
@@ -280,11 +288,11 @@ def _check_problems(row: Mapping) -> list[str]:
 def _loss_band_floor_problems(row: Mapping, points: Sequence[Point]) -> list[str]:
     """A row's ``loss_band_floor`` maps the key of one of its points with a fixed batch to a fraction of the loss, and
     only a row that lists loss_band declares one: a ``batch: max`` point is judged under the batch the search finds."""
-    floors = row.get("loss_band_floor")
-    if floors is None:
+    if "loss_band_floor" not in row:
         return []
+    floors = row["loss_band_floor"]
     if not isinstance(floors, Mapping) or not floors:
-        return [f"loss_band_floor {floors!r} is not a mapping of point keys to floors"]
+        return [f"loss_band_floor {floors!r} is not a mapping of point keys to floors: leave it out for no floor"]
     problems = [] if "loss_band" in row["checks"] else ["loss_band_floor is set on a row that does not list loss_band"]
     fixed = [point.key for point in points if point.batch != "max"]
     for key, floor in floors.items():
@@ -434,6 +442,6 @@ def resolve_root(given: str | None) -> tuple[Path, str]:
         return Path(given).expanduser().absolute(), "--root"
     if ref_root := os.environ.get("REF_ROOT"):
         return Path(ref_root).expanduser().absolute(), "REF_ROOT"
-    if data_root := env_str("HALO_DATA_ROOT"):
-        return Path(data_root).expanduser().absolute() / "reference", "HALO_DATA_ROOT"
+    if data_root := os.environ.get(DATA_ROOT_ENV):
+        return Path(data_root).expanduser().absolute() / "reference", DATA_ROOT_ENV
     return Path.home() / ".cache" / "halo-reference", "the default"

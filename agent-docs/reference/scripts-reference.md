@@ -90,6 +90,11 @@ process. Progress is stored for resume, so re-running resumes: generation keeps 
 JSONL output. The non-zero exit stops a wrapper script or `&&` chain from consuming a partial output dataset as a
 finished one.
 
+A last line that a killed or out-of-space write left unfinished is cut from either resume file before it is read
+(`truncate_unfinished_line`), so that row runs again, and a zero-byte output resumes from nothing. A failed append
+stops `score.py` and `rejection_sample.py` with an error naming the file rather than counting as one dropped row: a
+full disk or a read-only mount fails every later row too.
+
 A run that produced no usable row raises rather than writing an empty result (`reject_empty_results`), so a dead endpoint or a
 wrong `--model` cannot republish the resumed rows as a finished job. Each CLI's summary line
 names its per-reason drop counts (first-response failures, degenerate skips).
@@ -231,7 +236,7 @@ Every tool here refuses an input it cannot express, rather than writing a plausi
     so those keep their own diagnosis.
 
 - **`merge_models.py` inputs.** Asymmetric key sets (past a Hub base's keys the shipped model never
-  reads), a key stored at different shapes, a `--tokenizer_source` that is not a local directory and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused
+  reads), a key stored at different shapes, a `--tokenizer_source` that is not a local directory or holds no `config.json` and, unless `--allow_missing_tokenizer`, a tokenizer-less one are refused before any output exists
   ([Model Merging](model-merging.md#memory-and-output)).
 
 ## Preparation scripts
@@ -240,7 +245,7 @@ Every tool here refuses an input it cannot express, rather than writing a plausi
 |--------|-------------|
 | `scripts/before_training/prepare_dataset.py` | Pre-process SFT or raw-text datasets: tokenization, packing, sharding. `--mode chat` (default) applies the chat template; `--mode text` tokenizes `--text_field` directly and appends EOS per document — the (continued) pre-training path. The output holds `train` and `test` (an input with no `test` bakes its `validation` split as `test`); any other input split is left out with a warning. A `--conversation_field` / `--text_field` / `--tools_field` / `--reasoning_effort_field` / `--images_field` the run reads but a baked split does not carry is refused before tokenization |
 | `scripts/before_training/score_offline_grpo.py` | Write an offline-GRPO JSONL's `rewards` with a training YAML's `rewards` list, through the online arm's reward functions; a completion a term left unscored is dropped and counted ([White Circle → Offline GRPO](../training-methods/grpo/rewards/whitecircle.md#offline-grpo)) |
-| `scripts/before_training/create_whitecircle_policies.py` | Create the policy sets of a JSON file in a White Circle environment, select them with the `halo-grpo` condition, and print the matching `rewards:` block. A same-named policy is reused when its rules match and replaced when `halo-grpo` alone selects it; any other stops the run before a write. `--dry-run` prints what a run would reuse, replace and create ([White Circle](../training-methods/grpo/rewards/whitecircle.md)) |
+| `scripts/before_training/create_whitecircle_policies.py` | Create the policy sets of a JSON file in a White Circle environment, select them with the `halo-grpo` condition, and print the matching `rewards:` block. Policies judge assistant output only, including tool calls, because the scorer marks tool calls as assistant output. A same-named policy is reused when it is active in `prod` mode and matches the file's rules and that targeting. An active policy that only `halo-grpo` selects whose rules match but whose targeting or mode differs is updated in place, keeping its id. A same-named policy that only `halo-grpo` selects whose rules changed or that is inactive is deleted and recreated with a new id, breaking any running job using the old id, so copy the printed block again; any other differing same-named policy stops the run before a write, and policies the file no longer names are detached and kept. `--dry-run` prints the condition action, affected environments, and policies to reuse, update, replace, create or drop ([White Circle](../training-methods/grpo/rewards/whitecircle.md)) |
 | `scripts/before_training/prepare_baxbench_prompts.py` | Write BaxBench's single-file backend tasks as GRPO prompts into `--output-dir`: `train.jsonl` and `heldout.jsonl`, split by scenario so the held-out apps are ones training never saw (`--heldout-scenarios`, default 8 of 28; `--seed` of the split, default 0) |
 | `scripts/before_training/s3.py` | CLI over the S3 transport: `push`, `download`, `list`, `exists`, `delete` a folder at a bare key under `--bucket` (default `HALO_S3_DEFAULT_BUCKET`) or at a full `s3://bucket/key` URI. `delete` removes ONE object; `--recursive/-r` is opt-in for a whole prefix. `push` and `download` refuse an existing destination unless `--overwrite`. See [S3 Utilities](../data/s3-utilities.md) |
 | `scripts/before_training/deduplicate_dataset.py` | FAISS-based semantic deduplication. Keyed on `--text_field` alone: two rows with the same text collapse to one however they differ elsewhere, so an images column does **not** make them distinct — deduplicate a VLM dataset before pairing its images, or on a field that carries the difference. `--dataset` is a Hub dataset id, an `s3://` URI, a local data file or a `save_to_disk` directory, read at `--config`/`--split` like the eval CLIs' (`load_dataset_split`), and `--output_path` a local path |
