@@ -1,10 +1,12 @@
-"""Torch's fused RMSNorm computes each family's eager norm under that family's casting mode, agreeing to bf16 rounding.
-A patched module must survive ``torch.save``/``torch.load``; a fused-loss head must refuse to load."""
+"""Torch's fused RMSNorm computes each family's eager norm under that family's casting mode, agreeing to bf16 rounding,
+and Halo's kernel choice keeps that function off CUDA. A patched module must survive ``torch.save``/``torch.load``; a
+fused-loss head must refuse to load."""
 
 import functools
 import importlib
 import io
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -18,15 +20,20 @@ from transformers.models.laguna.modeling_laguna import LagunaRMSNorm
 from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeMLP
 from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeRMSNorm
 
-from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS
+from halo.model_loading.liger import fused_modules
+from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS, LigerFamilySpec
 from halo.model_loading.liger.fused_modules import (
     _fused_glu_forward,
+    _halo_rms_norm_class,
     _native_rms_norm_class,
     apply_fused_modules,
     apply_fused_modules_to_model,
     fused_gated_rms_norm_forward,
+    halo_rms_norm_forward,
     native_rms_norm_forward,
+    warm_halo_rms_norm_kernels,
 )
+from halo.models import kernel_warmups
 from tests.common.models import TINY_LAGUNA_CONFIG, TINY_QWEN35_MOE_CONFIG
 
 NativeNorm = _native_rms_norm_class(Gemma4RMSNorm, casting_mode="gemma")
@@ -115,10 +122,11 @@ def test_the_casting_mode_is_observable_in_bf16():
 
 
 @pytest.mark.parametrize(
-    "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel == "native"], ids=lambda s: s.model_types[0]
+    "spec", [s for s in LIGER_FAMILY_SPECS if s.rms_norm_kernel in ("native", "halo")], ids=lambda s: s.model_types[0]
 )
 def test_the_applier_installs_each_familys_casting_mode(spec):
-    """Runs on a stand-in for the modeling module, leaving transformers' classes untouched."""
+    """Runs on a stand-in for the modeling module, leaving transformers' classes untouched; off Hopper a "halo" spec
+    installs the native norm."""
     module = importlib.import_module(spec.modeling_module)
     staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
     apply_fused_modules(staged, spec, {"rms_norm": True})
@@ -213,6 +221,68 @@ def test_an_instance_patched_liger_norm_runs_the_specs_variant_at_its_own_epsilo
             "offset": spec.rms_norm_offset,
             "casting_mode": spec.rms_norm_casting_mode,
         }, f"{name}: {configured}"
+
+
+@pytest.mark.parametrize("with_scale", [True, False])
+def test_the_halo_norm_off_cuda_is_the_native_norm(with_scale):
+    """A CPU input takes torch's fused kernel, so the class computes the native gemma-mode function exactly."""
+    torch.manual_seed(0)
+    native = NativeNorm(96, eps=1e-6, with_scale=with_scale).to(torch.bfloat16)
+    halo = _halo_rms_norm_class(Gemma4RMSNorm)(96, eps=1e-6, with_scale=with_scale).to(torch.bfloat16)
+    if with_scale:
+        with torch.no_grad():
+            native.weight.normal_(1.0, 0.1)
+            halo.weight.copy_(native.weight)
+    x = (torch.randn(5, 7, 96) * 3).bfloat16()
+    assert torch.equal(halo(x), native(x))
+
+
+@pytest.mark.parametrize("hopper", [True, False])
+def test_gemma4_norm_instances_bind_the_halo_forward_on_hopper_alone(hopper):
+    """And register its load-time warm-up, which a Halo norm needs to take the kernels at all."""
+    norm = Gemma4RMSNorm(16, 3e-6)
+    with patch.object(fused_modules, "is_hopper_gpu", lambda: hopper), patch.object(kernel_warmups, "_warmups", []):
+        apply_fused_modules_to_model(norm, _spec("gemma4_text"), {"rms_norm": True})
+        registered = list(kernel_warmups._warmups)
+    expected = halo_rms_norm_forward if hopper else native_rms_norm_forward
+    assert norm.forward.func is expected and norm.native_rms_casting_mode == "gemma"
+    assert registered == ([warm_halo_rms_norm_kernels] if hopper else [])
+
+
+@pytest.mark.parametrize("hopper", [True, False])
+def test_the_gemma4_class_swap_takes_the_halo_norm_on_hopper_alone(hopper):
+    spec = _spec("gemma4_text")
+    module = importlib.import_module(spec.modeling_module)
+    staged = SimpleNamespace(__name__=module.__name__, **{name: getattr(module, name) for name in spec.rms_norm})
+    with patch.object(fused_modules, "is_hopper_gpu", lambda: hopper), patch.object(kernel_warmups, "_warmups", []):
+        apply_fused_modules(staged, spec, {"rms_norm": True})
+        registered = list(kernel_warmups._warmups)
+    expected = halo_rms_norm_forward if hopper else native_rms_norm_forward
+    assert all(getattr(staged, name).forward is expected for name in spec.rms_norm)
+    assert registered == ([warm_halo_rms_norm_kernels] if hopper else [])
+
+
+def test_the_warm_up_skips_a_model_with_no_cuda_halo_norm():
+    """A CPU model, or one whose norms are native, compiles nothing."""
+    halo = _halo_rms_norm_class(Gemma4RMSNorm)(96, eps=1e-6)
+    with patch.object(fused_modules, "warm_rms_norm_kernels") as warm:
+        warm_halo_rms_norm_kernels(torch.nn.ModuleList([halo, NativeNorm(96, eps=1e-6)]))
+    warm.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [({"rms_norm_offset": 1.0}, "offset 0 only"), ({"rms_norm_casting_mode": "llama"}, "gemma mode only")],
+)
+def test_the_halo_norm_takes_only_the_gemma_mode_at_offset_zero(fields, match):
+    base = {
+        "model_types": ("probe",),
+        "modeling_module": "probe.modeling_probe",
+        "rms_norm": ("ProbeRMSNorm",),
+        "rms_norm_casting_mode": "gemma",
+    }
+    with pytest.raises(ValueError, match=match):
+        LigerFamilySpec(**{**base, "rms_norm_kernel": "halo", **fields})
 
 
 def test_an_instance_patched_fused_loss_head_refuses_torch_load():

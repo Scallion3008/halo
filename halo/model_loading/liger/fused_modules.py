@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import logging
 from collections.abc import Callable
 from types import MethodType, ModuleType
 
@@ -12,12 +13,18 @@ from fla.modules import FusedRMSNormGated
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
+from halo.hardware import is_hopper_gpu
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.rms_norm import RMS_NORM_DTYPES, RMSNormFunction, supports_rms_norm, warm_rms_norm_kernels
 from halo.kernels.rmsnorm import rms_norm_gemma
 from halo.kernels.rotary import resolve_fused_rope
 from halo.model_loading.liger.cross_entropy import build_composite_lce_forward, build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -88,6 +95,16 @@ def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
     return rms_norm_gemma(hidden_states, weight, eps)
 
 
+def halo_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    """The gemma mode on Halo's Triton kernels where they pay, a weighted norm of at least ``MIN_ROWS`` rows. A norm
+    without a weight or with fewer rows, a CPU input, a tensor subclass such as a DTensor or a launch the load did not
+    warm runs torch's fused kernel, the same function."""
+    weight = self.weight if getattr(self, "with_scale", True) else None
+    if supports_rms_norm(hidden_states, weight):
+        return RMSNormFunction.apply(hidden_states, weight, _norm_epsilon(self))
+    return native_rms_norm_forward(self, hidden_states)
+
+
 def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:
     class _NativeRMSNorm(original):
         native_rms_casting_mode = casting_mode
@@ -118,8 +135,47 @@ def _liger_rms_norm_class(original: type, *, offset: float, casting_mode: str) -
     return _rebrand(_LigerRMSNorm, original, "rms_norm")
 
 
+def _halo_rms_norm_class(original: type) -> type:
+    class _HaloRMSNorm(original):
+        native_rms_casting_mode = "gemma"
+        forward = halo_rms_norm_forward
+
+    return _rebrand(_HaloRMSNorm, original, "rms_norm")
+
+
+def _runs_halo_rms_norm(module: nn.Module) -> bool:
+    bound = module.__dict__.get("forward")
+    return (type(module).forward if bound is None else getattr(bound, "func", bound)) is halo_rms_norm_forward
+
+
+def warm_halo_rms_norm_kernels(model: nn.Module) -> None:
+    """Compile Halo's RMSNorm kernels at each width of ``model``'s weighted Halo norms on CUDA, in the weight's dtype,
+    so no step compiles one. Rank-local."""
+    layouts = {
+        (module.weight.device, module.weight.shape[-1], module.weight.dtype)
+        for module in model.modules()
+        if _runs_halo_rms_norm(module)
+        and getattr(module, "weight", None) is not None
+        and module.weight.device.type == "cuda"
+        and module.weight.dtype in RMS_NORM_DTYPES
+    }
+    for device, width, dtype in sorted(layouts, key=str):
+        warm_rms_norm_kernels(device, width, dtype)
+    if layouts and is_global_main_process():
+        logger.info(f"Compiled Halo's RMSNorm kernels at {len(layouts)} width(s)")
+
+
+def _uses_halo_rms_norm(spec: LigerFamilySpec) -> bool:
+    """Halo's kernels serve a spec asking for them on Hopper, the one GPU they are tuned and measured on; elsewhere its
+    norms take torch's fused kernel, the same function."""
+    return spec.rms_norm_kernel == "halo" and is_hopper_gpu()
+
+
 def _rms_norm_class(original: type, spec: LigerFamilySpec) -> type:
-    if spec.rms_norm_kernel == "native":
+    if _uses_halo_rms_norm(spec):
+        register_kernel_warmup(warm_halo_rms_norm_kernels)
+        return _halo_rms_norm_class(original)
+    if spec.rms_norm_kernel in ("native", "halo"):
         return _native_rms_norm_class(original, casting_mode=spec.rms_norm_casting_mode)
     return _liger_rms_norm_class(original, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode)
 
@@ -253,9 +309,12 @@ def apply_fused_modules_to_model(model, spec: LigerFamilySpec, flags: dict) -> N
         for module in model.modules():
             name = type(module).__name__
             if name in spec.rms_norm:
-                if spec.rms_norm_kernel == "native":
+                if spec.rms_norm_kernel in ("native", "halo"):
                     module.native_rms_casting_mode = spec.rms_norm_casting_mode
-                    _bind_forward(module, native_rms_norm_forward)
+                    halo = _uses_halo_rms_norm(spec)
+                    if halo:
+                        register_kernel_warmup(warm_halo_rms_norm_kernels)
+                    _bind_forward(module, halo_rms_norm_forward if halo else native_rms_norm_forward)
                 else:
                     _configure_liger_rms_norm(
                         module, offset=spec.rms_norm_offset, casting_mode=spec.rms_norm_casting_mode

@@ -77,6 +77,7 @@ _OWNERSHIP = {
         "train",
     ),
     GradientClippingMixin: (
+        "_clip_grad_norm",
         "_compute_global_grad_norm",
         "_has_mixed_mesh_grads",
         "_install_ep_clip",
@@ -119,6 +120,7 @@ _SUPER_DELEGATED = {
         "train",
     ),
     EvaluationMixin: ("evaluate", "evaluation_loop"),
+    GradientClippingMixin: ("_clip_grad_norm",),
     NonFiniteStepGuardMixin: (
         "_finalize_training",
         "_get_grad_norm",
@@ -167,6 +169,9 @@ class _BaseTrainer:
         return "base"
 
     def _get_grad_norm(self, model, grad_norm=None):
+        return "base"
+
+    def _clip_grad_norm(self, model):
         return "base"
 
     def _maybe_log_save_evaluate(self, *args, **kwargs):
