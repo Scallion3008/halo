@@ -12,7 +12,11 @@ import torch
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 from causal_conv1d import causal_conv1d_fn
 
-from halo.kernels.causal_conv1d_bwd import causal_conv1d_fn_triton_bwd
+from halo.kernels.causal_conv1d_bwd import (
+    causal_conv1d_bwd_w4_silu_triton,
+    causal_conv1d_fn_triton_bwd,
+    copy_last_dim_slice,
+)
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
@@ -79,6 +83,36 @@ def _check_conv1d_parity(
         assert rel <= tol, f"{name} rel L2 {rel:.3e} > {tol:.3e}"
 
 
+def test_strided_in_proj_and_dx_out_parity(device: torch.device) -> None:
+    torch.manual_seed(_SEED)
+    batch, seqlen, dim, proj_dim = 2, 4096, 6144, 10304
+    proj = torch.randn(batch, seqlen, proj_dim, device=device, dtype=torch.bfloat16)
+    x_strided = proj[..., 4096 : 4096 + dim].transpose(1, 2)
+    w = torch.randn(dim, 4, device=device, dtype=torch.bfloat16) * 0.5
+    b = torch.randn(dim, device=device, dtype=torch.bfloat16) * 0.5
+    dy = torch.randn(batch, seqlen, dim, device=device, dtype=torch.bfloat16).transpose(1, 2)
+    seq_idx = _make_seq_idx(batch, seqlen, device)
+
+    x_ref = x_strided.detach().clone().requires_grad_(True)
+    w_ref = w.clone().requires_grad_(True)
+    b_ref = b.clone().requires_grad_(True)
+    y_ref = causal_conv1d_fn(x_ref, w_ref, b_ref, seq_idx=seq_idx, activation="silu")
+    y_ref.backward(dy)
+
+    dproj = torch.full_like(proj, 7.0)
+    dx_slice = dproj[..., 4096 : 4096 + dim].transpose(1, 2)
+    dx_tri, dw_tri, db_tri = causal_conv1d_bwd_w4_silu_triton(x_strided, w, b, dy, seq_idx, dx_out=dx_slice)
+    assert dx_tri.data_ptr() == dx_slice.data_ptr()
+    assert torch.all(dproj[..., :4096] == 7.0) and torch.all(dproj[..., 4096 + dim :] == 7.0)
+    for name, actual, expected in (("dx", dx_tri, x_ref.grad), ("dw", dw_tri, w_ref.grad), ("db", db_tri, b_ref.grad)):
+        rel = fro_rel_err(actual, expected)
+        assert rel <= _BF16_REL, f"{name} strided rel L2 {rel:.3e} > {_BF16_REL:.3e}"
+
+    src_gate = torch.randn(batch, seqlen, 4096, device=device, dtype=torch.bfloat16)
+    copy_last_dim_slice(dproj[..., :4096], src_gate)
+    assert torch.equal(dproj[..., :4096], src_gate)
+
+
 def test_patched_dispatch_threshold_and_kill_switch(device: torch.device) -> None:
     apply_nemotron_h_patches()
     w = torch.randn(256, 4, device=device, dtype=torch.bfloat16, requires_grad=True)
@@ -137,6 +171,11 @@ def run(ctx):
                 tol=tol,
             ),
         )
+    record_check(
+        checks,
+        "strided_in_proj_and_dx_out_parity",
+        functools.partial(test_strided_in_proj_and_dx_out_parity, device),
+    )
     record_check(
         checks,
         "patched_dispatch_threshold_and_kill_switch",

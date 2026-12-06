@@ -92,6 +92,7 @@ def _check_parity(
     dt_limit: tuple[float, float] = (0.0, float("inf")),
     with_D: bool = True,
     with_bias: bool = True,
+    recompute_states: bool | None = None,
 ) -> None:
     torch.manual_seed(_SEED)
     x0 = torch.randn(batch, length, heads, head_dim, device=device, dtype=dtype)
@@ -143,6 +144,7 @@ def _check_parity(
         dt_limit=dt_limit,
         return_final_states=return_final,
         seq_idx=seq_idx,
+        recompute_states=recompute_states,
     )
     if return_final:
         ty, tfin = tri_out
@@ -217,6 +219,47 @@ def test_seq_idx_isolation_has_crossing_control(device: torch.device) -> None:
     log(f"  seq_idx skew isolation: isolated={iso_err:.2e}, whole_row_control={cross_err:.2e}")
     assert iso_err <= 1e-3, f"isolated err {iso_err:.3e}"
     assert cross_err >= _CROSSED_REL, f"whole-row control moved only {cross_err:.3e}"
+
+
+def test_recompute_states_memory_and_exact_grads(device: torch.device) -> None:
+    torch.manual_seed(_SEED)
+    B, L, H, P, G, N, Q = 2, 8192, 64, 64, 8, 128, 128
+    seq_idx = _make_seq_idx(((4096, 4096), (2000, 3000, 3192)), device)
+    x0 = torch.randn(B, L, H, P, device=device, dtype=torch.bfloat16)
+    dt0 = torch.randn(B, L, H, device=device, dtype=torch.bfloat16) - 2.0
+    A0 = -torch.exp(torch.randn(H, device=device, dtype=torch.float32) * 0.5 - 1.0)
+    B0 = torch.randn(B, L, G, N, device=device, dtype=torch.bfloat16) * 0.5
+    C0 = torch.randn(B, L, G, N, device=device, dtype=torch.bfloat16) * 0.5
+    D0 = torch.ones(H, device=device, dtype=torch.bfloat16)
+    bias0 = torch.ones(H, device=device, dtype=torch.bfloat16)
+    dout = torch.randn(B, L, H, P, device=device, dtype=torch.bfloat16)
+
+    def run_mode(recompute: bool):
+        xs = [t.clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, bias0)]
+        torch.cuda.synchronize()
+        mem_before = torch.cuda.memory_allocated(device)
+        y = mamba2_ssd_chunk_scan(
+            xs[0], xs[1], xs[2], xs[3], xs[4], Q, xs[5], xs[6], None, True, (0.0, float("inf")), False, seq_idx,
+            recompute_states=recompute,
+        )
+        torch.cuda.synchronize()
+        saved_bytes = torch.cuda.memory_allocated(device) - mem_before
+        y.backward(dout)
+        return y.detach(), [t.grad.clone() for t in xs], saved_bytes
+
+    # Warm up both paths before measuring saved bytes.
+    run_mode(False)
+    run_mode(True)
+    y_save, grads_save, bytes_save = run_mode(False)
+    y_recomp, grads_recomp, bytes_recomp = run_mode(True)
+
+    saved_mib = (bytes_save - bytes_recomp) / 2**20
+    log(f"  recompute_states saved {saved_mib:.1f} MiB of forward activations at B={B}, L={L}")
+    assert saved_mib >= 100.0, f"expected >=100 MiB saved by recompute_states, got {saved_mib:.1f} MiB"
+    assert torch.equal(y_save, y_recomp)
+    for idx, (gs, gr) in enumerate(zip(grads_save, grads_recomp, strict=True)):
+        rel = fro_rel_err(gr, gs)
+        assert rel <= 1e-5, f"recompute_states grad[{idx}] drifted by {rel:.3e}"
 
 
 def test_memory_savings_vs_reference(device: torch.device) -> None:
@@ -443,6 +486,49 @@ def run(ctx):
             dtype=torch.bfloat16,
             tol=_BF16_REL,
         ),
+    )
+    record_check(
+        checks,
+        "fp32_two_stage_8192_seq_init_final",
+        functools.partial(
+            _check_parity,
+            device,
+            batch=1,
+            length=8192,
+            heads=16,
+            head_dim=64,
+            groups=4,
+            state_size=128,
+            chunk_size=128,
+            dtype=torch.float32,
+            tol=_FP32_REL,
+            with_init=True,
+            return_final=True,
+            recompute_states=True,
+        ),
+    )
+    record_check(
+        checks,
+        "bf16_two_stage_8192_seq",
+        functools.partial(
+            _check_parity,
+            device,
+            batch=1,
+            length=8192,
+            heads=64,
+            head_dim=64,
+            groups=8,
+            state_size=128,
+            chunk_size=128,
+            dtype=torch.bfloat16,
+            tol=_BF16_REL,
+            seq_idx=_make_seq_idx(((3000, 2192, 1500, 1500),), device),
+        ),
+    )
+    record_check(
+        checks,
+        "recompute_states_memory_and_exact_grads",
+        functools.partial(test_recompute_states_memory_and_exact_grads, device),
     )
     record_check(
         checks,

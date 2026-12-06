@@ -14,11 +14,19 @@ import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_modeling
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
+from torch.autograd.function import once_differentiable
 
 from halo.env import env_flag
-from halo.kernels.causal_conv1d_bwd import causal_conv1d_fn_triton_bwd, supports_triton_causal_conv1d_bwd
+from halo.kernels.causal_conv1d_bwd import (
+    causal_conv1d_bwd_w4_silu,
+    causal_conv1d_fn_triton_bwd,
+    causal_conv1d_fwd_w4_silu,
+    copy_last_dim_slice,
+    has_causal_conv1d_cuda,
+    supports_triton_causal_conv1d_bwd,
+)
 from halo.kernels.grouped_rms_norm_gated import grouped_rms_norm_gated
-from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, supports_mamba2_ssd_kernel
+from halo.kernels.mamba2_ssd import mamba2_ssd_bwd, mamba2_ssd_chunk_scan, mamba2_ssd_fwd, supports_mamba2_ssd_kernel
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.row_documents import row_documents
@@ -234,6 +242,211 @@ def _no_fused_scan(*_args, **_kwargs) -> None:
     return None
 
 
+class _Mamba2CausalConv1dSSDFunction(torch.autograd.Function):
+    """Fused autograd boundary across ``causal_conv1d`` and Mamba-2 SSD that eliminates both backward ``aten::cat``
+    copies by writing ``(dx, dB, dC)`` directly into one contiguous ``d_conv_out`` buffer and ``(dgate, dx_conv, ddt)``
+    directly into ``d_projected``."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        projected_states: torch.Tensor,
+        conv_weight: torch.Tensor,
+        conv_bias: torch.Tensor | None,
+        dt_bias: torch.Tensor | None,
+        A: torch.Tensor,
+        D: torch.Tensor | None,
+        seq_idx: torch.Tensor | None,
+        intermediate_size: int,
+        conv_dim: int,
+        num_heads: int,
+        head_dim: int,
+        n_groups: int,
+        ssm_state_size: int,
+        chunk_size: int,
+        dt_min: float,
+        dt_max: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        batch_size, seq_len, _ = projected_states.shape
+        gn_dim = n_groups * ssm_state_size
+        gate = projected_states[..., :intermediate_size]
+        x_bc_in = projected_states[..., intermediate_size : intermediate_size + conv_dim].transpose(1, 2)
+        dt = projected_states[..., intermediate_size + conv_dim :]
+
+        conv_out, _, conv_bias_c, seq_conv = causal_conv1d_fwd_w4_silu(x_bc_in, conv_weight, conv_bias, seq_idx)
+        conv_out_t = conv_out.transpose(1, 2)
+        x_ssd = conv_out_t[..., :intermediate_size].view(batch_size, seq_len, num_heads, head_dim)
+        B_ssd = conv_out_t[..., intermediate_size : intermediate_size + gn_dim].view(
+            batch_size, seq_len, n_groups, ssm_state_size
+        )
+        C_ssd = conv_out_t[..., intermediate_size + gn_dim :].view(batch_size, seq_len, n_groups, ssm_state_size)
+
+        scan_out, _, A_c, D_c, dt_bias_c, seq_ssd, dt_out, dA_cs, states, meta = mamba2_ssd_fwd(
+            x_ssd,
+            dt,
+            A,
+            B_ssd,
+            C_ssd,
+            D,
+            dt_bias,
+            None,
+            seq_idx,
+            chunk_size=chunk_size,
+            dt_softplus=True,
+            dt_min=dt_min,
+            dt_max=dt_max,
+            return_final_states=False,
+            cb_in_tf32=False,
+            states_fp32=False,
+        )
+        ctx.meta = meta
+        ctx.dims = (intermediate_size, conv_dim, num_heads, head_dim, n_groups, ssm_state_size)
+        ctx.has_conv_bias = conv_bias is not None
+        ctx.save_for_backward(
+            projected_states,
+            conv_weight,
+            conv_bias_c,
+            dt_bias_c,
+            A_c,
+            D_c,
+            seq_conv,
+            seq_ssd,
+            conv_out,
+            dt_out,
+            dA_cs,
+            states,
+        )
+        return scan_out.reshape(batch_size, seq_len, intermediate_size), gate
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, d_scan_out: torch.Tensor, d_gate: torch.Tensor | None):
+        (
+            projected_states,
+            conv_weight,
+            conv_bias_c,
+            dt_bias_c,
+            A_c,
+            D_c,
+            seq_conv,
+            seq_ssd,
+            conv_out,
+            dt_out,
+            dA_cs,
+            states,
+        ) = ctx.saved_tensors
+        intermediate_size, conv_dim, num_heads, head_dim, n_groups, ssm_state_size = ctx.dims
+        batch_size, seq_len, _ = projected_states.shape
+        gn_dim = n_groups * ssm_state_size
+
+        d_projected = torch.empty_like(projected_states)
+        if d_gate is not None:
+            copy_last_dim_slice(d_projected[..., :intermediate_size], d_gate if d_gate.stride(-1) == 1 else d_gate.contiguous())
+        else:
+            d_projected[..., :intermediate_size].zero_()
+        del d_gate
+
+        d_conv_out_cl = torch.empty(
+            (batch_size, seq_len, conv_dim), device=projected_states.device, dtype=projected_states.dtype
+        )
+        conv_out_t = conv_out.transpose(1, 2)
+        x_ssd = conv_out_t[..., :intermediate_size].view(batch_size, seq_len, num_heads, head_dim)
+        B_ssd = conv_out_t[..., intermediate_size : intermediate_size + gn_dim].view(
+            batch_size, seq_len, n_groups, ssm_state_size
+        )
+        C_ssd = conv_out_t[..., intermediate_size + gn_dim :].view(batch_size, seq_len, n_groups, ssm_state_size)
+        dt = projected_states[..., intermediate_size + conv_dim :]
+
+        dx_out = d_conv_out_cl[..., :intermediate_size].view(batch_size, seq_len, num_heads, head_dim)
+        dB_out = d_conv_out_cl[..., intermediate_size : intermediate_size + gn_dim].view(
+            batch_size, seq_len, n_groups, ssm_state_size
+        )
+        dC_out = d_conv_out_cl[..., intermediate_size + gn_dim :].view(batch_size, seq_len, n_groups, ssm_state_size)
+
+        # Write ddt to a tiny contiguous [B, L, H] buffer first so _bwd_dt_da_scan_kernel stays L1-coalesced,
+        # then scatter row-coalesced into d_projected[..., -H:].
+        _, ddt_contig, dA, _, _, dD, ddt_bias, _ = mamba2_ssd_bwd(
+            d_scan_out.reshape(batch_size, seq_len, num_heads, head_dim),
+            None,
+            x_ssd,
+            dt,
+            A_c,
+            B_ssd,
+            C_ssd,
+            D_c,
+            dt_bias_c,
+            None,
+            seq_ssd,
+            dt_out,
+            dA_cs,
+            states,
+            ctx.meta,
+            dx_out=dx_out,
+            dB_out=dB_out,
+            dC_out=dC_out,
+        )
+        del d_scan_out, conv_out, conv_out_t, x_ssd, B_ssd, C_ssd, dt_out, dA_cs, states
+        copy_last_dim_slice(d_projected[..., intermediate_size + conv_dim :], ddt_contig)
+        del ddt_contig
+
+        x_bc_in = projected_states[..., intermediate_size : intermediate_size + conv_dim].transpose(1, 2)
+        dx_conv_out = d_projected[..., intermediate_size : intermediate_size + conv_dim].transpose(1, 2)
+        _, d_conv_weight, d_conv_bias = causal_conv1d_bwd_w4_silu(
+            x_bc_in,
+            conv_weight,
+            conv_bias_c,
+            d_conv_out_cl.transpose(1, 2),
+            seq_conv,
+            dx_out=dx_conv_out,
+            use_triton=env_flag("HALO_NEMOTRON_TRITON_CONV1D_BWD", default=True),
+        )
+        del d_conv_out_cl
+        return (
+            d_projected,
+            d_conv_weight,
+            d_conv_bias if ctx.has_conv_bias else None,
+            ddt_bias,
+            dA,
+            dD,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+
+
+def _can_use_fused_conv_ssd(mixer, hidden_states, cache, attention_mask, kwargs) -> bool:
+    return (
+        torch.is_grad_enabled()
+        and cache is None
+        and attention_mask is None
+        and "cache_params" not in kwargs
+        and not hasattr(mixer.conv1d, "_hf_hook")
+        and hidden_states.is_cuda
+        and hidden_states.numel() > 0
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and mixer.conv1d.weight.dtype == hidden_states.dtype
+        and mixer.activation in ("silu", "swish")
+        and mixer.conv_kernel_size == 4
+        and mixer.head_dim <= 64
+        and 1 <= mixer.chunk_size <= 128
+        and has_causal_conv1d_cuda()
+        and nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan
+        and getattr(nemotron_modeling.causal_conv1d_fn, "_halo_triton_conv1d_bwd", False)
+        and kwargs.get("initial_states") is None
+        and kwargs.get("final_states_out") is None
+        and not kwargs.get("return_final_states", False)
+        and env_flag("HALO_MAMBA2_SSD_KERNEL", default=True)
+        and env_flag("HALO_NEMOTRON_FUSED_CONV_SSD", default=True)
+    )
+
+
 def _patch_mamba_mixer() -> None:
     mixer_cls = nemotron_modeling.NemotronHMamba2Mixer
     original_init, original_forward = mixer_cls.__init__, mixer_cls.forward
@@ -245,13 +458,38 @@ def _patch_mamba_mixer() -> None:
         self.time_step_limit = tuple(config.time_step_limit)
 
     @functools.wraps(original_forward)
-    def forward(self, *args, **kwargs):
+    def forward(self, hidden_states, cache=None, attention_mask=None, **kwargs):
         if not isinstance(self.conv1d, nn.Conv1d):
             raise TypeError(
                 f"Nemotron-H's Mamba mixer reads conv1d.weight directly, so the {type(self.conv1d).__name__} on it "
                 f"would be bypassed. Leave conv1d out of lora_target_modules; in_proj and out_proj take adapters."
             )
-        return original_forward(self, *args, **kwargs)
+        if _can_use_fused_conv_ssd(self, hidden_states, cache, attention_mask, kwargs):
+            projected_states = self.in_proj(hidden_states)
+            if projected_states.stride(-1) != 1:
+                projected_states = projected_states.contiguous()
+            A = -torch.exp(self.A_log.float())
+            scan_output, gate = _Mamba2CausalConv1dSSDFunction.apply(
+                projected_states,
+                self.conv1d.weight.squeeze(1),
+                self.conv1d.bias,
+                self.dt_bias,
+                A,
+                self.D,
+                kwargs.get("seq_idx"),
+                self.intermediate_size,
+                self.conv_dim,
+                self.num_heads,
+                self.head_dim,
+                self.n_groups,
+                self.ssm_state_size,
+                self.chunk_size,
+                float(self.time_step_limit[0]),
+                float(self.time_step_limit[1]),
+            )
+            scan_output = self.norm(scan_output, gate)
+            return self.out_proj(scan_output.to(hidden_states.dtype))
+        return original_forward(self, hidden_states, cache=cache, attention_mask=attention_mask, **kwargs)
 
     mixer_cls.__init__ = __init__
     patch_layer_forward(mixer_cls, forward)
