@@ -16,6 +16,7 @@ import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
 from halo.env import env_flag
+from halo.kernels.causal_conv1d_bwd import causal_conv1d_fn_triton_bwd, supports_triton_causal_conv1d_bwd
 from halo.kernels.grouped_rms_norm_gated import grouped_rms_norm_gated
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan, supports_mamba2_ssd_kernel
 from halo.models.attention.tensor_memo import TensorMemo
@@ -269,6 +270,28 @@ def _patch_gated_rms_norm() -> None:
     patch_layer_forward(norm_cls, forward)
 
 
+def _patch_causal_conv1d() -> None:
+    original_fn = nemotron_modeling.causal_conv1d_fn
+    if getattr(original_fn, "_halo_triton_conv1d_bwd", False):
+        return
+
+    @functools.wraps(original_fn)
+    def causal_conv1d_fn_patched(x, weight, bias=None, activation=None, **kwargs):
+        if supports_triton_causal_conv1d_bwd(
+            x,
+            weight,
+            activation,
+            initial_states=kwargs.get("initial_states"),
+            return_final_states=bool(kwargs.get("return_final_states", False)),
+            final_states_out=kwargs.get("final_states_out"),
+        ) and env_flag("HALO_NEMOTRON_TRITON_CONV1D_BWD", default=True):
+            return causal_conv1d_fn_triton_bwd(x, weight, bias, seq_idx=kwargs.get("seq_idx"))
+        return original_fn(x, weight, bias=bias, activation=activation, **kwargs)
+
+    causal_conv1d_fn_patched._halo_triton_conv1d_bwd = True
+    nemotron_modeling.causal_conv1d_fn = causal_conv1d_fn_patched
+
+
 def _require_peft_mamba_target_check():
     check = getattr(peft_tuners_utils, "_check_lora_target_modules_mamba", None)
     if check is None:
@@ -367,10 +390,11 @@ def apply_nemotron_h_patches() -> None:
     nemotron_modeling.mamba2_split_conv1d_scan_combined = _no_fused_scan
     _patch_mamba_mixer()
     _patch_gated_rms_norm()
+    _patch_causal_conv1d()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
     if is_global_main_process():
         logger.info(
-            "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA), grouped gated RMSNorm, time-step limit, Radio's "
-            "lambda1, and PEFT's Mamba target check to admit out_proj"
+            "Patched Nemotron-H's Mamba scan (Triton SSD on CUDA), grouped gated RMSNorm, causal_conv1d backward, "
+            "time-step limit, Radio's lambda1, and PEFT's Mamba target check to admit out_proj"
         )
