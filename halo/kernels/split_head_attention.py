@@ -14,6 +14,11 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+try:
+    from triton.tools.tensor_descriptor import TensorDescriptor as _TensorDescriptor
+except ImportError:
+    _TensorDescriptor = None
+
 from halo.log import warn_once
 
 logger = logging.getLogger(__name__)
@@ -29,7 +34,8 @@ _DELTA_BLOCK_M = 64
 
 # Threshold below which GQA dK/dV launches one CTA per query head and reduces over the group in fp32, avoiding causal
 # tail under-utilization across Blackwell's 148 SMs while capping transient buffer memory at long lengths.
-_GQA_SPLIT_CTA_FLOOR = 2048
+_GQA_SPLIT_CTA_FLOOR = 4096
+_GQA_SPLIT_WINDOW_CTA_FLOOR = 512
 _GQA_SPLIT_MAX_BYTES = 1 << 30
 
 
@@ -38,6 +44,7 @@ class KernelTile(NamedTuple):
     block_n: int
     warps: int
     stages: int
+    warp_specialize: bool = False
 
 
 class AttentionTiles(NamedTuple):
@@ -48,22 +55,24 @@ class AttentionTiles(NamedTuple):
 
 
 # Per (SM major, head_dim); tuned for Blackwell's 228 KiB opt-in SMEM, 256 KiB register file and 512-column TMEM.
-# For D=512 each CTA owns one 256-wide output half (pid_d in {0, 1}), capping TMEM at <= 320 columns across fwd/bwd:
-#   fwd    (128x64, 1 stage): 256 (acc) + 64 (qk) = 320 TMEM cols, 176 KiB live SMEM, full 128-lane tcgen05.
-#   bwd_dv (64x128, 1 stage): 256 (dv)  + 64 (qk_t) = 320 TMEM cols, 176 KiB live SMEM, full 128-lane tcgen05.
-#   bwd_dk (64x64,  1 stage): 256 (dk)  + 64 (qk_t/dp_t) = 320 TMEM cols, 192 KiB live SMEM, full 64x64 tcgen05.
-#   bwd_dq (64x64,  1 stage): 256 (dq)  + 64 (qk/dp) = 320 TMEM cols, 192 KiB live SMEM, full 64x64 tcgen05.
+# On SM100+ with TMA tensor descriptors:
+#   D=512 keeps both 256-wide output halves inside one CTA using transposed (256, BLOCK) accumulators (<= 384 TMEM cols),
+#     eliminating the 2x QK^T and dO@V^T recomputation across D halves (33-40% fewer FLOPs) while pipelining fwd & bwd_dv
+#     at 2 stages.
+#   D=256 splits backward into dedicated dK and dV passes using full 128-lane tcgen05 (32x128 / 128x32) with 2-stage
+#     TMA + Blackwell warp specialization.
 LAUNCH_CONFIGS: dict[tuple[int, int], AttentionTiles] = {
     (10, 512): AttentionTiles(
-        fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=1),
-        bwd_dkdv=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
-        bwd_dq=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
-        bwd_dv=KernelTile(block_m=64, block_n=128, warps=8, stages=1),
+        fwd=KernelTile(block_m=64, block_n=32, warps=4, stages=2),
+        bwd_dkdv=KernelTile(block_m=64, block_n=64, warps=4, stages=1),
+        bwd_dq=KernelTile(block_m=64, block_n=64, warps=4, stages=1),
+        bwd_dv=KernelTile(block_m=32, block_n=64, warps=4, stages=2),
     ),
     (10, 256): AttentionTiles(
         fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=2),
-        bwd_dkdv=KernelTile(block_m=64, block_n=64, warps=8, stages=1),
-        bwd_dq=KernelTile(block_m=128, block_n=64, warps=8, stages=1),
+        bwd_dkdv=KernelTile(block_m=32, block_n=128, warps=8, stages=2, warp_specialize=True),
+        bwd_dq=KernelTile(block_m=128, block_n=32, warps=8, stages=2, warp_specialize=True),
+        bwd_dv=KernelTile(block_m=32, block_n=128, warps=8, stages=2, warp_specialize=True),
     ),
     (10, 128): AttentionTiles(
         fwd=KernelTile(block_m=128, block_n=64, warps=8, stages=3),
@@ -117,6 +126,23 @@ def _sm_major(device_index: int) -> int:
 def launch_configs(device: torch.device, head_dim: int) -> AttentionTiles:
     index = device.index if device.index is not None else torch.cuda.current_device()
     return LAUNCH_CONFIGS.get((_sm_major(index), head_dim), DEFAULT_LAUNCH_CONFIGS[head_dim])
+
+
+def _use_blackwell_tma(device: torch.device, head_dim: int) -> bool:
+    if _TensorDescriptor is None or head_dim not in (256, 512):
+        return False
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    return _sm_major(index) >= 10
+
+
+def _tma_4d(tensor: torch.Tensor, block_seq: int, block_dim: int):
+    s0, s1, s2 = _aligned_strides(tensor)
+    return _TensorDescriptor(
+        tensor,
+        shape=list(tensor.shape),
+        strides=[s0, s1, s2, 1],
+        block_shape=[1, 1, block_seq, block_dim],
+    )
 
 
 def split_head_unsupported(
@@ -1154,6 +1180,1219 @@ def _split_head_bwd_dq_kernel(
     tl.store(dq_row_ptrs + offs_d[None, :], dq.to(DQ.dtype.element_ty), mask=q_valid[:, None])
 
 
+# ------------------------------------------------------------------------------
+# Blackwell SM100/SM103 TMA kernels (D=512 single-CTA transposed & D=256 warp-specialized)
+# ------------------------------------------------------------------------------
+
+
+@triton.jit
+def _tma_d512_fwd_tile(
+    q0,
+    q1,
+    K_desc,
+    V_desc,
+    batch_idx,
+    kv_head,
+    row_start,
+    kv_start,
+    offs_m,
+    offs_n,
+    doc_len,
+    window_size,
+    qk_scale,
+    acc0_t,
+    acc1_t,
+    running_max,
+    running_sum,
+    D_CHUNK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    kv_row = row_start + kv_start
+    k0 = K_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    qk = tl.dot(q0, tl.trans(k0))
+    k1 = K_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    qk = tl.dot(q1, tl.trans(k1), acc=qk)
+    scores = qk * qk_scale
+    if MASKED:
+        k_idx = kv_start + offs_n
+        k_in = k_idx < doc_len
+        valid = k_in[None, :] & (k_idx[None, :] <= offs_m[:, None])
+        if HAS_WINDOW:
+            valid &= (offs_m[:, None] - k_idx[None, :]) < window_size
+        scores = tl.where(valid, scores, _NO_SOFTMAX)
+    new_max = tl.maximum(running_max, tl.max(scores, axis=1))
+    decay = tl.exp2(running_max - new_max)
+    probs = tl.exp2(scores - new_max[:, None])
+    if MASKED:
+        probs = tl.where(valid, probs, 0.0)
+    acc0_t *= decay[None, :]
+    acc1_t *= decay[None, :]
+    p_t_cast = tl.trans(probs).to(q0.dtype)
+    v0 = V_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    if MASKED and IS_VARLEN:
+        v0 = tl.where(k_in[:, None], v0, 0.0)
+    acc0_t = tl.dot(tl.trans(v0), p_t_cast, acc=acc0_t)
+    v1 = V_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    if MASKED and IS_VARLEN:
+        v1 = tl.where(k_in[:, None], v1, 0.0)
+    acc1_t = tl.dot(tl.trans(v1), p_t_cast, acc=acc1_t)
+    running_sum = running_sum * decay + tl.sum(probs, axis=1)
+    return acc0_t, acc1_t, new_max, running_sum
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d512_fwd_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    O,  # noqa: E741
+    LSE,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    qk_scale,
+    os0,
+    os1,
+    os2,
+    GQA_GROUP: tl.constexpr,
+    D_CHUNK: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    # Swapped grid: longest causal tiles across all heads/batches launch first.
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+    pid_bd = pid_hb // num_q_heads
+    q_head = (pid_hb % num_q_heads).to(tl.int32)
+    kv_head = (q_head // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    q_lo = (pid_m * BLOCK_M).to(tl.int32)
+    if q_lo >= doc_len:
+        return
+    q_hi = tl.minimum(q_lo + BLOCK_M, doc_len)
+    offs_m = q_lo + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_valid = offs_m < doc_len
+
+    q0 = Q_desc.load([batch_idx, q_head, row_start + q_lo, 0]).reshape(BLOCK_M, D_CHUNK)
+    q1 = Q_desc.load([batch_idx, q_head, row_start + q_lo, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    acc0_t = tl.zeros((D_CHUNK, BLOCK_M), dtype=tl.float32)
+    acc1_t = tl.zeros((D_CHUNK, BLOCK_M), dtype=tl.float32)
+    running_max = tl.full((BLOCK_M,), _NO_SOFTMAX, dtype=tl.float32)
+    running_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+    if HAS_WINDOW:
+        kv_min = tl.maximum(0, q_lo - window_size + 1)
+        kv_start_tile = (kv_min // BLOCK_N) * BLOCK_N
+        full_min = tl.maximum(0, q_hi - window_size)
+        full_lo = kv_start_tile + ((tl.maximum(full_min - kv_start_tile, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        full_hi = tl.where(
+            q_lo + 1 > kv_start_tile,
+            kv_start_tile + ((q_lo + 1 - kv_start_tile) // BLOCK_N) * BLOCK_N,
+            kv_start_tile,
+        )
+        has_full = full_lo < full_hi
+        left_end = tl.where(has_full, full_lo, q_hi)
+        mid_end = tl.where(has_full, full_hi, full_lo)
+        right_start = tl.where(has_full, full_hi, q_hi)
+        for kv_start in tl.range(kv_start_tile, left_end, BLOCK_N, num_stages=1):
+            acc0_t, acc1_t, running_max, running_sum = _tma_d512_fwd_tile(
+                q0, q1, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, acc0_t, acc1_t, running_max, running_sum,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+        for kv_start in tl.range(full_lo, mid_end, BLOCK_N, num_stages=NUM_STAGES):
+            acc0_t, acc1_t, running_max, running_sum = _tma_d512_fwd_tile(
+                q0, q1, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, acc0_t, acc1_t, running_max, running_sum,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for kv_start in tl.range(right_start, q_hi, BLOCK_N, num_stages=1):
+            acc0_t, acc1_t, running_max, running_sum = _tma_d512_fwd_tile(
+                q0, q1, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, acc0_t, acc1_t, running_max, running_sum,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+    else:
+        full_hi = ((q_lo + 1) // BLOCK_N) * BLOCK_N
+        for kv_start in tl.range(0, full_hi, BLOCK_N, num_stages=NUM_STAGES):
+            acc0_t, acc1_t, running_max, running_sum = _tma_d512_fwd_tile(
+                q0, q1, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, acc0_t, acc1_t, running_max, running_sum,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for kv_start in tl.range(full_hi, q_hi, BLOCK_N, num_stages=1):
+            acc0_t, acc1_t, running_max, running_sum = _tma_d512_fwd_tile(
+                q0, q1, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, acc0_t, acc1_t, running_max, running_sum,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+
+    inv_sum = 1.0 / tl.maximum(running_sum, 1.0e-20)
+    offs_d = tl.arange(0, D_CHUNK)
+    o_row_ptrs = (
+        O
+        + batch_idx.to(tl.int64) * os0
+        + q_head.to(tl.int64) * os1
+        + (row_start.to(tl.int64) + offs_m.to(tl.int64))[:, None] * os2
+    )
+    tl.store(
+        o_row_ptrs + offs_d[None, :],
+        (tl.trans(acc0_t) * inv_sum[:, None]).to(O.dtype.element_ty),
+        mask=q_valid[:, None],
+    )
+    tl.store(
+        o_row_ptrs + D_CHUNK + offs_d[None, :],
+        (tl.trans(acc1_t) * inv_sum[:, None]).to(O.dtype.element_ty),
+        mask=q_valid[:, None],
+    )
+    lse = tl.where(running_sum > 0.0, running_max + tl.log2(running_sum), -_NO_SOFTMAX)
+    tl.store(
+        LSE
+        + (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride
+        + row_start.to(tl.int64)
+        + offs_m.to(tl.int64),
+        lse,
+        mask=q_valid,
+    )
+
+
+@triton.jit
+def _tma_d512_bwd_dv_tile(
+    k0,
+    k1,
+    Q_desc,
+    DO_desc,
+    lse_base,
+    batch_idx,
+    q_head,
+    row_start,
+    q_start,
+    offs_m,
+    offs_n,
+    doc_len,
+    window_size,
+    qk_scale,
+    dv0_t,
+    dv1_t,
+    D_CHUNK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    q_idx = q_start + offs_m
+    q_row = row_start + q_start
+    q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    qk_t = tl.dot(k0, tl.trans(q0))
+    q1 = Q_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    qk_t = tl.dot(k1, tl.trans(q1), acc=qk_t)
+    if MASKED:
+        q_in = q_idx < doc_len
+        lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+        valid = q_in[None, :] & (offs_n[:, None] < doc_len) & (offs_n[:, None] <= q_idx[None, :])
+        if HAS_WINDOW:
+            valid &= (q_idx[None, :] - offs_n[:, None]) < window_size
+        probs_t = tl.exp2(tl.where(valid, qk_t * qk_scale - lse[None, :], _NO_SOFTMAX))
+    else:
+        lse = tl.load(lse_base + q_idx.to(tl.int64))
+        probs_t = tl.exp2(qk_t * qk_scale - lse[None, :])
+    p_cast = tl.trans(probs_t).to(k0.dtype)
+    do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    if MASKED and IS_VARLEN:
+        do0 = tl.where(q_in[:, None], do0, 0.0)
+    dv0_t = tl.dot(tl.trans(do0), p_cast, acc=dv0_t)
+    do1 = DO_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    if MASKED and IS_VARLEN:
+        do1 = tl.where(q_in[:, None], do1, 0.0)
+    dv1_t = tl.dot(tl.trans(do1), p_cast, acc=dv1_t)
+    return dv0_t, dv1_t
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d512_bwd_dv_kernel(
+    Q_desc,
+    K_desc,
+    DO_desc,
+    LSE,
+    DV,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    qk_scale,
+    dvs0,
+    dvs1,
+    dvs2,
+    GQA_GROUP: tl.constexpr,
+    G_COUNT: tl.constexpr,
+    D_CHUNK: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    grid_h = num_q_heads // G_COUNT
+    pid_bd = pid_hb // grid_h
+    pid_h = pid_hb % grid_h
+    q_head_start = (pid_h * G_COUNT).to(tl.int32)
+    kv_head = (q_head_start // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    kv_lo = (pid_n * BLOCK_N).to(tl.int32)
+    if kv_lo >= doc_len:
+        return
+    kv_hi = tl.minimum(kv_lo + BLOCK_N, doc_len)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = kv_lo + tl.arange(0, BLOCK_N)
+    k_valid = offs_n < doc_len
+
+    k0 = K_desc.load([batch_idx, kv_head, row_start + kv_lo, 0]).reshape(BLOCK_N, D_CHUNK)
+    k1 = K_desc.load([batch_idx, kv_head, row_start + kv_lo, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    dv0_t = tl.zeros((D_CHUNK, BLOCK_N), dtype=tl.float32)
+    dv1_t = tl.zeros((D_CHUNK, BLOCK_N), dtype=tl.float32)
+
+    q_start_tile = (kv_lo // BLOCK_M) * BLOCK_M
+    if HAS_WINDOW:
+        q_end = tl.minimum(doc_len, kv_hi - 1 + window_size)
+        full_hi_bound = tl.minimum(doc_len, kv_lo + window_size)
+    else:
+        q_end = doc_len
+        full_hi_bound = doc_len
+    full_lo = q_start_tile + ((kv_hi - 1 - q_start_tile + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
+    full_hi = tl.where(
+        full_hi_bound > q_start_tile,
+        q_start_tile + ((full_hi_bound - q_start_tile) // BLOCK_M) * BLOCK_M,
+        q_start_tile,
+    )
+    has_full = (kv_lo + BLOCK_N <= doc_len) & (full_lo < full_hi)
+    left_end = tl.where(has_full, full_lo, q_end)
+    mid_end = tl.where(has_full, full_hi, full_lo)
+    right_start = tl.where(has_full, full_hi, q_end)
+
+    # Keep the G_COUNT == 1 hot path flat (no outer loop) so Triton hoists TMEM accumulators and pipelines stages.
+    if G_COUNT == 1:
+        q_head = q_head_start
+        lse_base = (
+            LSE + (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(tl.int64)
+        )
+        for q_start in tl.range(q_start_tile, left_end, BLOCK_M, num_stages=1):
+            dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+        for q_start in tl.range(full_lo, mid_end, BLOCK_M, num_stages=NUM_STAGES):
+            dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for q_start in tl.range(right_start, q_end, BLOCK_M, num_stages=1):
+            dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+    else:
+        for g in range(0, G_COUNT):
+            q_head = (q_head_start + g).to(tl.int32)
+            lse_base = (
+                LSE + (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(tl.int64)
+            )
+            for q_start in tl.range(q_start_tile, left_end, BLOCK_M, num_stages=1):
+                dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                    k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+                )  # fmt: skip
+            for q_start in tl.range(full_lo, mid_end, BLOCK_M, num_stages=NUM_STAGES):
+                dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                    k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, False,
+                )  # fmt: skip
+            for q_start in tl.range(right_start, q_end, BLOCK_M, num_stages=1):
+                dv0_t, dv1_t = _tma_d512_bwd_dv_tile(
+                    k0, k1, Q_desc, DO_desc, lse_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dv0_t, dv1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+                )  # fmt: skip
+
+    offs_d = tl.arange(0, D_CHUNK)
+    dv_ptrs = (
+        DV
+        + batch_idx.to(tl.int64) * dvs0
+        + pid_h * dvs1
+        + (row_start.to(tl.int64) + offs_n.to(tl.int64))[:, None] * dvs2
+    )
+    tl.store(dv_ptrs + offs_d[None, :], tl.trans(dv0_t).to(DV.dtype.element_ty), mask=k_valid[:, None])
+    tl.store(dv_ptrs + D_CHUNK + offs_d[None, :], tl.trans(dv1_t).to(DV.dtype.element_ty), mask=k_valid[:, None])
+
+
+@triton.jit
+def _tma_d512_bwd_dk_tile(
+    k0,
+    k1,
+    v0,
+    v1,
+    Q_desc,
+    DO_desc,
+    lse_base,
+    delta_base,
+    batch_idx,
+    q_head,
+    row_start,
+    q_start,
+    offs_m,
+    offs_n,
+    doc_len,
+    window_size,
+    qk_scale,
+    dk0_t,
+    dk1_t,
+    D_CHUNK: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    q_idx = q_start + offs_m
+    q_row = row_start + q_start
+    q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    qk = tl.dot(q0, tl.trans(k0))
+    q1 = Q_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    qk = tl.dot(q1, tl.trans(k1), acc=qk)
+    if MASKED:
+        q_in = q_idx < doc_len
+        lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+        valid = q_in[:, None] & (offs_n[None, :] < doc_len) & (offs_n[None, :] <= q_idx[:, None])
+        if HAS_WINDOW:
+            valid &= (q_idx[:, None] - offs_n[None, :]) < window_size
+        probs = tl.exp2(tl.where(valid, qk * qk_scale - lse[:, None], _NO_SOFTMAX))
+        delta = tl.load(delta_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+    else:
+        lse = tl.load(lse_base + q_idx.to(tl.int64))
+        probs = tl.exp2(qk * qk_scale - lse[:, None])
+        delta = tl.load(delta_base + q_idx.to(tl.int64))
+    do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    dp = tl.dot(do0, tl.trans(v0))
+    do1 = DO_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    dp = tl.dot(do1, tl.trans(v1), acc=dp)
+    ds = (probs * (dp - delta[:, None])).to(k0.dtype)
+    if MASKED and IS_VARLEN:
+        q0 = tl.where(q_in[:, None], q0, 0.0)
+        q1 = tl.where(q_in[:, None], q1, 0.0)
+    dk0_t = tl.dot(tl.trans(q0), ds, acc=dk0_t)
+    dk1_t = tl.dot(tl.trans(q1), ds, acc=dk1_t)
+    return dk0_t, dk1_t
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d512_bwd_dk_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    DO_desc,
+    LSE,
+    DELTA,
+    DK,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    scale,
+    qk_scale,
+    dks0,
+    dks1,
+    dks2,
+    GQA_GROUP: tl.constexpr,
+    G_COUNT: tl.constexpr,
+    D_CHUNK: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    grid_h = num_q_heads // G_COUNT
+    pid_bd = pid_hb // grid_h
+    pid_h = pid_hb % grid_h
+    q_head_start = (pid_h * G_COUNT).to(tl.int32)
+    kv_head = (q_head_start // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    kv_lo = (pid_n * BLOCK_N).to(tl.int32)
+    if kv_lo >= doc_len:
+        return
+    kv_hi = tl.minimum(kv_lo + BLOCK_N, doc_len)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = kv_lo + tl.arange(0, BLOCK_N)
+    k_valid = offs_n < doc_len
+
+    kv_row = row_start + kv_lo
+    k0 = K_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    k1 = K_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    v0 = V_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    v1 = V_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    dk0_t = tl.zeros((D_CHUNK, BLOCK_N), dtype=tl.float32)
+    dk1_t = tl.zeros((D_CHUNK, BLOCK_N), dtype=tl.float32)
+
+    q_start_tile = (kv_lo // BLOCK_M) * BLOCK_M
+    if HAS_WINDOW:
+        q_end = tl.minimum(doc_len, kv_hi - 1 + window_size)
+        full_hi_bound = tl.minimum(doc_len, kv_lo + window_size)
+    else:
+        q_end = doc_len
+        full_hi_bound = doc_len
+    full_lo = q_start_tile + ((kv_hi - 1 - q_start_tile + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
+    full_hi = tl.where(
+        full_hi_bound > q_start_tile,
+        q_start_tile + ((full_hi_bound - q_start_tile) // BLOCK_M) * BLOCK_M,
+        q_start_tile,
+    )
+    has_full = (kv_lo + BLOCK_N <= doc_len) & (full_lo < full_hi)
+    left_end = tl.where(has_full, full_lo, q_end)
+    mid_end = tl.where(has_full, full_hi, full_lo)
+    right_start = tl.where(has_full, full_hi, q_end)
+
+    if G_COUNT == 1:
+        q_head = q_head_start
+        stat_off = (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(tl.int64)
+        lse_base = LSE + stat_off
+        delta_base = DELTA + stat_off
+        for q_start in tl.range(q_start_tile, left_end, BLOCK_M, num_stages=1):
+            dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+        for q_start in tl.range(full_lo, mid_end, BLOCK_M, num_stages=NUM_STAGES):
+            dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for q_start in tl.range(right_start, q_end, BLOCK_M, num_stages=1):
+            dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+    else:
+        for g in range(0, G_COUNT):
+            q_head = (q_head_start + g).to(tl.int32)
+            stat_off = (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(
+                tl.int64
+            )
+            lse_base = LSE + stat_off
+            delta_base = DELTA + stat_off
+            for q_start in tl.range(q_start_tile, left_end, BLOCK_M, num_stages=1):
+                dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                    k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+                )  # fmt: skip
+            for q_start in tl.range(full_lo, mid_end, BLOCK_M, num_stages=NUM_STAGES):
+                dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                    k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, False,
+                )  # fmt: skip
+            for q_start in tl.range(right_start, q_end, BLOCK_M, num_stages=1):
+                dk0_t, dk1_t = _tma_d512_bwd_dk_tile(
+                    k0, k1, v0, v1, Q_desc, DO_desc, lse_base, delta_base, batch_idx, q_head, row_start, q_start,
+                    offs_m, offs_n, doc_len, window_size, qk_scale, dk0_t, dk1_t,
+                    D_CHUNK, BLOCK_M, HAS_WINDOW, IS_VARLEN, True,
+                )  # fmt: skip
+
+    offs_d = tl.arange(0, D_CHUNK)
+    dk_ptrs = (
+        DK
+        + batch_idx.to(tl.int64) * dks0
+        + pid_h * dks1
+        + (row_start.to(tl.int64) + offs_n.to(tl.int64))[:, None] * dks2
+    )
+    tl.store(dk_ptrs + offs_d[None, :], (tl.trans(dk0_t) * scale).to(DK.dtype.element_ty), mask=k_valid[:, None])
+    tl.store(
+        dk_ptrs + D_CHUNK + offs_d[None, :], (tl.trans(dk1_t) * scale).to(DK.dtype.element_ty), mask=k_valid[:, None]
+    )
+
+
+@triton.jit
+def _tma_d512_bwd_dq_tile(
+    q0,
+    q1,
+    do0,
+    do1,
+    lse,
+    delta,
+    K_desc,
+    V_desc,
+    batch_idx,
+    kv_head,
+    row_start,
+    kv_start,
+    offs_m,
+    offs_n,
+    doc_len,
+    window_size,
+    qk_scale,
+    dq0_t,
+    dq1_t,
+    D_CHUNK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    MASKED: tl.constexpr,
+):
+    kv_row = row_start + kv_start
+    k0 = K_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    qk = tl.dot(q0, tl.trans(k0))
+    k1 = K_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    qk = tl.dot(q1, tl.trans(k1), acc=qk)
+    if MASKED:
+        k_idx = kv_start + offs_n
+        k_in = k_idx < doc_len
+        valid = k_in[None, :] & (k_idx[None, :] <= offs_m[:, None])
+        if HAS_WINDOW:
+            valid &= (offs_m[:, None] - k_idx[None, :]) < window_size
+        probs = tl.exp2(tl.where(valid, qk * qk_scale - lse[:, None], _NO_SOFTMAX))
+    else:
+        probs = tl.exp2(qk * qk_scale - lse[:, None])
+    v0 = V_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D_CHUNK)
+    dp = tl.dot(do0, tl.trans(v0))
+    v1 = V_desc.load([batch_idx, kv_head, kv_row, D_CHUNK]).reshape(BLOCK_N, D_CHUNK)
+    dp = tl.dot(do1, tl.trans(v1), acc=dp)
+    ds_t = tl.trans(probs * (dp - delta[:, None])).to(q0.dtype)
+    if MASKED and IS_VARLEN:
+        k0 = tl.where(k_in[:, None], k0, 0.0)
+        k1 = tl.where(k_in[:, None], k1, 0.0)
+    dq0_t = tl.dot(tl.trans(k0), ds_t, acc=dq0_t)
+    dq1_t = tl.dot(tl.trans(k1), ds_t, acc=dq1_t)
+    return dq0_t, dq1_t
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d512_bwd_dq_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    DO_desc,
+    LSE,
+    DELTA,
+    DQ,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    scale,
+    qk_scale,
+    dqs0,
+    dqs1,
+    dqs2,
+    GQA_GROUP: tl.constexpr,
+    D_CHUNK: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+    pid_bd = pid_hb // num_q_heads
+    q_head = (pid_hb % num_q_heads).to(tl.int32)
+    kv_head = (q_head // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    q_lo = (pid_m * BLOCK_M).to(tl.int32)
+    if q_lo >= doc_len:
+        return
+    q_hi = tl.minimum(q_lo + BLOCK_M, doc_len)
+    offs_m = q_lo + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_valid = offs_m < doc_len
+
+    q_row = row_start + q_lo
+    q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    q1 = Q_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D_CHUNK)
+    do1 = DO_desc.load([batch_idx, q_head, q_row, D_CHUNK]).reshape(BLOCK_M, D_CHUNK)
+    stat_ptrs = (
+        (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride
+        + row_start.to(tl.int64)
+        + offs_m.to(tl.int64)
+    )
+    lse = tl.load(LSE + stat_ptrs, mask=q_valid, other=0.0)
+    delta = tl.load(DELTA + stat_ptrs, mask=q_valid, other=0.0)
+    dq0_t = tl.zeros((D_CHUNK, BLOCK_M), dtype=tl.float32)
+    dq1_t = tl.zeros((D_CHUNK, BLOCK_M), dtype=tl.float32)
+
+    if HAS_WINDOW:
+        kv_min = tl.maximum(0, q_lo - window_size + 1)
+        kv_start_tile = (kv_min // BLOCK_N) * BLOCK_N
+        full_min = tl.maximum(0, q_hi - window_size)
+        full_lo = kv_start_tile + ((tl.maximum(full_min - kv_start_tile, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        full_hi = tl.where(
+            q_lo + 1 > kv_start_tile,
+            kv_start_tile + ((q_lo + 1 - kv_start_tile) // BLOCK_N) * BLOCK_N,
+            kv_start_tile,
+        )
+        has_full = full_lo < full_hi
+        left_end = tl.where(has_full, full_lo, q_hi)
+        mid_end = tl.where(has_full, full_hi, full_lo)
+        right_start = tl.where(has_full, full_hi, q_hi)
+        for kv_start in tl.range(kv_start_tile, left_end, BLOCK_N, num_stages=1):
+            dq0_t, dq1_t = _tma_d512_bwd_dq_tile(
+                q0, q1, do0, do1, lse, delta, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dq0_t, dq1_t,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+        for kv_start in tl.range(full_lo, mid_end, BLOCK_N, num_stages=NUM_STAGES):
+            dq0_t, dq1_t = _tma_d512_bwd_dq_tile(
+                q0, q1, do0, do1, lse, delta, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dq0_t, dq1_t,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for kv_start in tl.range(right_start, q_hi, BLOCK_N, num_stages=1):
+            dq0_t, dq1_t = _tma_d512_bwd_dq_tile(
+                q0, q1, do0, do1, lse, delta, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dq0_t, dq1_t,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+    else:
+        full_hi = ((q_lo + 1) // BLOCK_N) * BLOCK_N
+        for kv_start in tl.range(0, full_hi, BLOCK_N, num_stages=NUM_STAGES):
+            dq0_t, dq1_t = _tma_d512_bwd_dq_tile(
+                q0, q1, do0, do1, lse, delta, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dq0_t, dq1_t,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, False,
+            )  # fmt: skip
+        for kv_start in tl.range(full_hi, q_hi, BLOCK_N, num_stages=1):
+            dq0_t, dq1_t = _tma_d512_bwd_dq_tile(
+                q0, q1, do0, do1, lse, delta, K_desc, V_desc, batch_idx, kv_head, row_start, kv_start,
+                offs_m, offs_n, doc_len, window_size, qk_scale, dq0_t, dq1_t,
+                D_CHUNK, BLOCK_N, HAS_WINDOW, IS_VARLEN, True,
+            )  # fmt: skip
+
+    offs_d = tl.arange(0, D_CHUNK)
+    dq_ptrs = (
+        DQ
+        + batch_idx.to(tl.int64) * dqs0
+        + q_head.to(tl.int64) * dqs1
+        + (row_start.to(tl.int64) + offs_m.to(tl.int64))[:, None] * dqs2
+    )
+    tl.store(dq_ptrs + offs_d[None, :], (tl.trans(dq0_t) * scale).to(DQ.dtype.element_ty), mask=q_valid[:, None])
+    tl.store(
+        dq_ptrs + D_CHUNK + offs_d[None, :], (tl.trans(dq1_t) * scale).to(DQ.dtype.element_ty), mask=q_valid[:, None]
+    )
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d256_fwd_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    O,  # noqa: E741
+    LSE,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    qk_scale,
+    os0,
+    os1,
+    os2,
+    GQA_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    WARP_SPEC: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+    pid_bd = pid_hb // num_q_heads
+    q_head = (pid_hb % num_q_heads).to(tl.int32)
+    kv_head = (q_head // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    q_lo = (pid_m * BLOCK_M).to(tl.int32)
+    if q_lo >= doc_len:
+        return
+    q_hi = tl.minimum(q_lo + BLOCK_M, doc_len)
+    offs_m = q_lo + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_valid = offs_m < doc_len
+
+    q0 = Q_desc.load([batch_idx, q_head, row_start + q_lo, 0]).reshape(BLOCK_M, D)
+    acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+    running_max = tl.full((BLOCK_M,), _NO_SOFTMAX, dtype=tl.float32)
+    running_sum = tl.zeros((BLOCK_M,), dtype=tl.float32)
+
+    if HAS_WINDOW:
+        kv_min = tl.maximum(0, q_lo - window_size + 1)
+        kv_start_tile = (kv_min // BLOCK_N) * BLOCK_N
+        full_min = tl.maximum(0, q_hi - window_size)
+        full_lo = kv_start_tile + ((tl.maximum(full_min - kv_start_tile, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        full_hi = tl.where(
+            q_lo + 1 > kv_start_tile,
+            kv_start_tile + ((q_lo + 1 - kv_start_tile) // BLOCK_N) * BLOCK_N,
+            kv_start_tile,
+        )
+    else:
+        kv_start_tile = 0
+        full_lo = 0
+        full_hi = ((q_lo + 1) // BLOCK_N) * BLOCK_N
+
+    for kv_start in tl.range(kv_start_tile, q_hi, BLOCK_N, num_stages=NUM_STAGES, warp_specialize=WARP_SPEC):
+        kv_row = row_start + kv_start
+        k0 = K_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D)
+        scores = tl.dot(q0, tl.trans(k0)) * qk_scale
+        is_masked = (kv_start < full_lo) | (kv_start >= full_hi)
+        if is_masked:
+            k_idx = kv_start + offs_n
+            k_in = k_idx < doc_len
+            valid = k_in[None, :] & (k_idx[None, :] <= offs_m[:, None])
+            if HAS_WINDOW:
+                valid &= (offs_m[:, None] - k_idx[None, :]) < window_size
+            scores = tl.where(valid, scores, _NO_SOFTMAX)
+        new_max = tl.maximum(running_max, tl.max(scores, axis=1))
+        decay = tl.exp2(running_max - new_max)
+        probs = tl.exp2(scores - new_max[:, None])
+        if is_masked:
+            k_idx = kv_start + offs_n
+            k_in = k_idx < doc_len
+            valid = k_in[None, :] & (k_idx[None, :] <= offs_m[:, None])
+            if HAS_WINDOW:
+                valid &= (offs_m[:, None] - k_idx[None, :]) < window_size
+            probs = tl.where(valid, probs, 0.0)
+        acc *= decay[:, None]
+        v0 = V_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D)
+        acc = tl.dot(probs.to(q0.dtype), v0, acc=acc)
+        running_sum = running_sum * decay + tl.sum(probs, axis=1)
+        running_max = new_max
+
+    inv_sum = 1.0 / tl.maximum(running_sum, 1.0e-20)
+    offs_d = tl.arange(0, D)
+    o_row_ptrs = (
+        O
+        + batch_idx.to(tl.int64) * os0
+        + q_head.to(tl.int64) * os1
+        + (row_start.to(tl.int64) + offs_m.to(tl.int64))[:, None] * os2
+    )
+    tl.store(o_row_ptrs + offs_d[None, :], (acc * inv_sum[:, None]).to(O.dtype.element_ty), mask=q_valid[:, None])
+    lse = tl.where(running_sum > 0.0, running_max + tl.log2(running_sum), -_NO_SOFTMAX)
+    tl.store(
+        LSE
+        + (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride
+        + row_start.to(tl.int64)
+        + offs_m.to(tl.int64),
+        lse,
+        mask=q_valid,
+    )
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "g_count", "num_q_heads"])
+def _tma_d256_bwd_dk_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    DO_desc,
+    LSE,
+    DELTA,
+    DK,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    g_count,
+    num_q_heads,
+    scale,
+    qk_scale,
+    dks0,
+    dks1,
+    dks2,
+    GQA_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    WARP_SPEC: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    grid_h = num_q_heads // g_count
+    pid_bd = pid_hb // grid_h
+    pid_h = pid_hb % grid_h
+    q_head_start = (pid_h * g_count).to(tl.int32)
+    kv_head = (q_head_start // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    kv_lo = (pid_n * BLOCK_N).to(tl.int32)
+    if kv_lo >= doc_len:
+        return
+    kv_hi = tl.minimum(kv_lo + BLOCK_N, doc_len)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = kv_lo + tl.arange(0, BLOCK_N)
+    k_valid = offs_n < doc_len
+
+    k0 = K_desc.load([batch_idx, kv_head, row_start + kv_lo, 0]).reshape(BLOCK_N, D)
+    v0 = V_desc.load([batch_idx, kv_head, row_start + kv_lo, 0]).reshape(BLOCK_N, D)
+    dk = tl.zeros((BLOCK_N, D), dtype=tl.float32)
+
+    q_start_tile = (kv_lo // BLOCK_M) * BLOCK_M
+    if HAS_WINDOW:
+        q_end = tl.minimum(doc_len, kv_hi - 1 + window_size)
+        full_hi_bound = tl.minimum(doc_len, kv_lo + window_size)
+    else:
+        q_end = doc_len
+        full_hi_bound = doc_len
+    full_lo_raw = q_start_tile + ((kv_hi - 1 - q_start_tile + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
+    full_hi_raw = tl.where(
+        full_hi_bound > q_start_tile,
+        q_start_tile + ((full_hi_bound - q_start_tile) // BLOCK_M) * BLOCK_M,
+        q_start_tile,
+    )
+    has_full = (kv_lo + BLOCK_N <= doc_len) & (full_lo_raw < full_hi_raw)
+    full_lo = tl.where(has_full, full_lo_raw, q_end)
+    full_hi = tl.where(has_full, full_hi_raw, q_end)
+
+    for g in range(0, g_count):
+        q_head = (q_head_start + g).to(tl.int32)
+        stat_off = (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(tl.int64)
+        lse_base = LSE + stat_off
+        delta_base = DELTA + stat_off
+        for q_start in tl.range(q_start_tile, q_end, BLOCK_M, num_stages=NUM_STAGES, warp_specialize=WARP_SPEC):
+            q_idx = q_start + offs_m
+            q_row = row_start + q_start
+            q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+            do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+            qk_t = tl.dot(k0, tl.trans(q0))
+            dp_t = tl.dot(v0, tl.trans(do0))
+            if (q_start < full_lo) | (q_start >= full_hi):
+                q_in = q_idx < doc_len
+                lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+                delta = tl.load(delta_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+                valid = q_in[None, :] & (offs_n[:, None] < doc_len) & (offs_n[:, None] <= q_idx[None, :])
+                if HAS_WINDOW:
+                    valid &= (q_idx[None, :] - offs_n[:, None]) < window_size
+                probs_t = tl.exp2(tl.where(valid, qk_t * qk_scale - lse[None, :], _NO_SOFTMAX))
+            else:
+                lse = tl.load(lse_base + q_idx.to(tl.int64))
+                delta = tl.load(delta_base + q_idx.to(tl.int64))
+                probs_t = tl.exp2(qk_t * qk_scale - lse[None, :])
+            ds_t = (probs_t * (dp_t - delta[None, :])).to(k0.dtype)
+            dk = tl.dot(ds_t, q0, acc=dk)
+
+    offs_d = tl.arange(0, D)
+    dk_ptrs = (
+        DK
+        + batch_idx.to(tl.int64) * dks0
+        + pid_h * dks1
+        + (row_start.to(tl.int64) + offs_n.to(tl.int64))[:, None] * dks2
+        + offs_d[None, :]
+    )
+    tl.store(dk_ptrs, (dk * scale).to(DK.dtype.element_ty), mask=k_valid[:, None])
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "g_count", "num_q_heads"])
+def _tma_d256_bwd_dv_kernel(
+    Q_desc,
+    K_desc,
+    DO_desc,
+    LSE,
+    DV,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    g_count,
+    num_q_heads,
+    qk_scale,
+    dvs0,
+    dvs1,
+    dvs2,
+    GQA_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    WARP_SPEC: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    grid_h = num_q_heads // g_count
+    pid_bd = pid_hb // grid_h
+    pid_h = pid_hb % grid_h
+    q_head_start = (pid_h * g_count).to(tl.int32)
+    kv_head = (q_head_start // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    kv_lo = (pid_n * BLOCK_N).to(tl.int32)
+    if kv_lo >= doc_len:
+        return
+    kv_hi = tl.minimum(kv_lo + BLOCK_N, doc_len)
+    offs_m = tl.arange(0, BLOCK_M)
+    offs_n = kv_lo + tl.arange(0, BLOCK_N)
+    k_valid = offs_n < doc_len
+
+    k0 = K_desc.load([batch_idx, kv_head, row_start + kv_lo, 0]).reshape(BLOCK_N, D)
+    dv = tl.zeros((BLOCK_N, D), dtype=tl.float32)
+
+    q_start_tile = (kv_lo // BLOCK_M) * BLOCK_M
+    if HAS_WINDOW:
+        q_end = tl.minimum(doc_len, kv_hi - 1 + window_size)
+        full_hi_bound = tl.minimum(doc_len, kv_lo + window_size)
+    else:
+        q_end = doc_len
+        full_hi_bound = doc_len
+    full_lo_raw = q_start_tile + ((kv_hi - 1 - q_start_tile + BLOCK_M - 1) // BLOCK_M) * BLOCK_M
+    full_hi_raw = tl.where(
+        full_hi_bound > q_start_tile,
+        q_start_tile + ((full_hi_bound - q_start_tile) // BLOCK_M) * BLOCK_M,
+        q_start_tile,
+    )
+    has_full = (kv_lo + BLOCK_N <= doc_len) & (full_lo_raw < full_hi_raw)
+    full_lo = tl.where(has_full, full_lo_raw, q_end)
+    full_hi = tl.where(has_full, full_hi_raw, q_end)
+
+    for g in range(0, g_count):
+        q_head = (q_head_start + g).to(tl.int32)
+        lse_base = LSE + (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride + row_start.to(tl.int64)
+        for q_start in tl.range(q_start_tile, q_end, BLOCK_M, num_stages=NUM_STAGES, warp_specialize=WARP_SPEC):
+            q_idx = q_start + offs_m
+            q_row = row_start + q_start
+            q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+            qk_t = tl.dot(k0, tl.trans(q0))
+            do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+            if (q_start < full_lo) | (q_start >= full_hi):
+                q_in = q_idx < doc_len
+                lse = tl.load(lse_base + q_idx.to(tl.int64), mask=q_in, other=0.0)
+                valid = q_in[None, :] & (offs_n[:, None] < doc_len) & (offs_n[:, None] <= q_idx[None, :])
+                if HAS_WINDOW:
+                    valid &= (q_idx[None, :] - offs_n[:, None]) < window_size
+                probs_t = tl.exp2(tl.where(valid, qk_t * qk_scale - lse[None, :], _NO_SOFTMAX))
+            else:
+                lse = tl.load(lse_base + q_idx.to(tl.int64))
+                probs_t = tl.exp2(qk_t * qk_scale - lse[None, :])
+            dv = tl.dot(probs_t.to(k0.dtype), do0, acc=dv)
+
+    offs_d = tl.arange(0, D)
+    dv_ptrs = (
+        DV
+        + batch_idx.to(tl.int64) * dvs0
+        + pid_h * dvs1
+        + (row_start.to(tl.int64) + offs_n.to(tl.int64))[:, None] * dvs2
+        + offs_d[None, :]
+    )
+    tl.store(dv_ptrs, dv.to(DV.dtype.element_ty), mask=k_valid[:, None])
+
+
+@triton.jit(do_not_specialize=["seq_len", "window_size", "num_q_heads"])
+def _tma_d256_bwd_dq_kernel(
+    Q_desc,
+    K_desc,
+    V_desc,
+    DO_desc,
+    LSE,
+    DELTA,
+    DQ,
+    CU_SEQLENS,
+    seq_len,
+    lse_stride,
+    window_size,
+    num_q_heads,
+    scale,
+    qk_scale,
+    dqs0,
+    dqs1,
+    dqs2,
+    GQA_GROUP: tl.constexpr,
+    D: tl.constexpr,
+    HAS_WINDOW: tl.constexpr,
+    IS_VARLEN: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    WARP_SPEC: tl.constexpr,
+):
+    pid_hb = tl.program_id(0).to(tl.int64)
+    pid_m = (tl.num_programs(1) - 1 - tl.program_id(1)).to(tl.int64)
+    pid_bd = pid_hb // num_q_heads
+    q_head = (pid_hb % num_q_heads).to(tl.int32)
+    kv_head = (q_head // GQA_GROUP).to(tl.int32)
+
+    if IS_VARLEN:
+        doc_start = tl.load(CU_SEQLENS + pid_bd).to(tl.int64)
+        doc_end = tl.load(CU_SEQLENS + pid_bd + 1).to(tl.int64)
+        doc_len = (doc_end - doc_start).to(tl.int32)
+        batch_idx = (doc_start // seq_len).to(tl.int32)
+        row_start = (doc_start - batch_idx.to(tl.int64) * seq_len).to(tl.int32)
+    else:
+        doc_len = seq_len
+        batch_idx = pid_bd.to(tl.int32)
+        row_start = 0
+
+    q_lo = (pid_m * BLOCK_M).to(tl.int32)
+    if q_lo >= doc_len:
+        return
+    q_hi = tl.minimum(q_lo + BLOCK_M, doc_len)
+    offs_m = q_lo + tl.arange(0, BLOCK_M)
+    offs_n = tl.arange(0, BLOCK_N)
+    q_valid = offs_m < doc_len
+
+    q_row = row_start + q_lo
+    q0 = Q_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+    do0 = DO_desc.load([batch_idx, q_head, q_row, 0]).reshape(BLOCK_M, D)
+    stat_ptrs = (
+        (batch_idx.to(tl.int64) * num_q_heads + q_head.to(tl.int64)) * lse_stride
+        + row_start.to(tl.int64)
+        + offs_m.to(tl.int64)
+    )
+    lse = tl.load(LSE + stat_ptrs, mask=q_valid, other=0.0)
+    delta = tl.load(DELTA + stat_ptrs, mask=q_valid, other=0.0)
+    dq = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+
+    if HAS_WINDOW:
+        kv_min = tl.maximum(0, q_lo - window_size + 1)
+        kv_start_tile = (kv_min // BLOCK_N) * BLOCK_N
+        full_min = tl.maximum(0, q_hi - window_size)
+        full_lo = kv_start_tile + ((tl.maximum(full_min - kv_start_tile, 0) + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        full_hi = tl.where(
+            q_lo + 1 > kv_start_tile,
+            kv_start_tile + ((q_lo + 1 - kv_start_tile) // BLOCK_N) * BLOCK_N,
+            kv_start_tile,
+        )
+    else:
+        kv_start_tile = 0
+        full_lo = 0
+        full_hi = ((q_lo + 1) // BLOCK_N) * BLOCK_N
+
+    for kv_start in tl.range(kv_start_tile, q_hi, BLOCK_N, num_stages=NUM_STAGES, warp_specialize=WARP_SPEC):
+        kv_row = row_start + kv_start
+        k0 = K_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D)
+        v0 = V_desc.load([batch_idx, kv_head, kv_row, 0]).reshape(BLOCK_N, D)
+        qk = tl.dot(q0, tl.trans(k0))
+        dp = tl.dot(do0, tl.trans(v0))
+        if (kv_start < full_lo) | (kv_start >= full_hi):
+            k_idx = kv_start + offs_n
+            k_in = k_idx < doc_len
+            valid = k_in[None, :] & (k_idx[None, :] <= offs_m[:, None])
+            if HAS_WINDOW:
+                valid &= (offs_m[:, None] - k_idx[None, :]) < window_size
+            probs = tl.exp2(tl.where(valid, qk * qk_scale - lse[:, None], _NO_SOFTMAX))
+        else:
+            probs = tl.exp2(qk * qk_scale - lse[:, None])
+        ds = (probs * (dp - delta[:, None])).to(q0.dtype)
+        dq = tl.dot(ds, k0, acc=dq)
+
+    offs_d = tl.arange(0, D)
+    dq_ptrs = (
+        DQ
+        + batch_idx.to(tl.int64) * dqs0
+        + q_head.to(tl.int64) * dqs1
+        + (row_start.to(tl.int64) + offs_m.to(tl.int64))[:, None] * dqs2
+        + offs_d[None, :]
+    )
+    tl.store(dq_ptrs, (dq * scale).to(DQ.dtype.element_ty), mask=q_valid[:, None])
+
+
 def _require_inputs(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1222,22 +2461,52 @@ class _SplitHeadAttention(torch.autograd.Function):
 
         tiles = launch_configs(query.device, dim)
         fwd_cfg = tiles.fwd
+        use_tma = _use_blackwell_tma(query.device, dim)
         _note_variant(variant_key(query.dtype, query.device, dim, gqa_group, has_window, is_varlen))
 
         span = max_seqlen if is_varlen else seq
         z_dim = (cu_seqlens.numel() - 1) if is_varlen else batch
         if seq > 0 and span > 0 and z_dim > 0:
-            grid = (triton.cdiv(span, fwd_cfg.block_m), heads * d_splits, z_dim)
-            _split_head_fwd_kernel[grid](
-                query, key, value, output_bhsd, lse, cu_seqlens,
-                seq, lse_s, window_size, scale * _LOG2_E,
-                *_aligned_strides(query), *_aligned_strides(key),
-                *_aligned_strides(value), *_aligned_strides(output_bhsd),
-                GQA_GROUP=gqa_group, D_CHUNK=d_chunk, SPLIT_D=split_d,
-                HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
-                BLOCK_M=fwd_cfg.block_m, BLOCK_N=fwd_cfg.block_n,
-                num_warps=fwd_cfg.warps, num_stages=fwd_cfg.stages,
-            )  # fmt: skip
+            if use_tma and split_d:
+                q_desc = _tma_4d(query, fwd_cfg.block_m, d_chunk)
+                k_desc = _tma_4d(key, fwd_cfg.block_n, d_chunk)
+                v_desc = _tma_4d(value, fwd_cfg.block_n, d_chunk)
+                _tma_d512_fwd_kernel[(heads * z_dim, triton.cdiv(span, fwd_cfg.block_m))](
+                    q_desc, k_desc, v_desc, output_bhsd, lse, cu_seqlens,
+                    seq, lse_s, window_size, heads, scale * _LOG2_E,
+                    *_aligned_strides(output_bhsd),
+                    GQA_GROUP=gqa_group, D_CHUNK=d_chunk,
+                    HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                    BLOCK_M=fwd_cfg.block_m, BLOCK_N=fwd_cfg.block_n,
+                    NUM_STAGES=fwd_cfg.stages,
+                    num_warps=fwd_cfg.warps,
+                )  # fmt: skip
+            elif use_tma:
+                q_desc = _tma_4d(query, fwd_cfg.block_m, dim)
+                k_desc = _tma_4d(key, fwd_cfg.block_n, dim)
+                v_desc = _tma_4d(value, fwd_cfg.block_n, dim)
+                _tma_d256_fwd_kernel[(heads * z_dim, triton.cdiv(span, fwd_cfg.block_m))](
+                    q_desc, k_desc, v_desc, output_bhsd, lse, cu_seqlens,
+                    seq, lse_s, window_size, heads, scale * _LOG2_E,
+                    *_aligned_strides(output_bhsd),
+                    GQA_GROUP=gqa_group, D=dim,
+                    HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                    BLOCK_M=fwd_cfg.block_m, BLOCK_N=fwd_cfg.block_n,
+                    NUM_STAGES=fwd_cfg.stages, WARP_SPEC=fwd_cfg.warp_specialize,
+                    num_warps=fwd_cfg.warps,
+                )  # fmt: skip
+            else:
+                grid = (triton.cdiv(span, fwd_cfg.block_m), heads * d_splits, z_dim)
+                _split_head_fwd_kernel[grid](
+                    query, key, value, output_bhsd, lse, cu_seqlens,
+                    seq, lse_s, window_size, scale * _LOG2_E,
+                    *_aligned_strides(query), *_aligned_strides(key),
+                    *_aligned_strides(value), *_aligned_strides(output_bhsd),
+                    GQA_GROUP=gqa_group, D_CHUNK=d_chunk, SPLIT_D=split_d,
+                    HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                    BLOCK_M=fwd_cfg.block_m, BLOCK_N=fwd_cfg.block_n,
+                    num_warps=fwd_cfg.warps, num_stages=fwd_cfg.stages,
+                )  # fmt: skip
 
         if any(ctx.needs_input_grad[:3]):
             ctx.save_for_backward(query, key, value, output, lse, cu_seqlens)
@@ -1283,8 +2552,9 @@ class _SplitHeadAttention(torch.autograd.Function):
                 grad_value = torch.zeros(value.shape, dtype=value.dtype, device=value.device)
             return grad_query, grad_key, grad_value, None, None, None, None
 
+        use_tma = _use_blackwell_tma(query.device, dim)
         delta: torch.Tensor | None = None
-        if needs_q or needs_k or not split_d:
+        if needs_q or needs_k or not (split_d or use_tma):
             delta = torch.empty_like(lse)
             _bwd_preprocess_delta_kernel[(triton.cdiv(seq, _DELTA_BLOCK_M), heads, batch)](
                 output_bhsd, do_bhsd, delta, seq, lse_s,
@@ -1294,6 +2564,132 @@ class _SplitHeadAttention(torch.autograd.Function):
             )  # fmt: skip
 
         tiles = launch_configs(query.device, dim)
+        cta_floor = min(_GQA_SPLIT_CTA_FLOOR, _GQA_SPLIT_WINDOW_CTA_FLOOR) if has_window else _GQA_SPLIT_CTA_FLOOR
+
+        if use_tma:
+            if needs_k:
+                dk_cfg = tiles.bwd_dkdv
+                n_kv_blocks = triton.cdiv(span, dk_cfg.block_n)
+                kv_ctas = n_kv_blocks * kv_heads * z_dim
+                partial_bytes = batch * heads * seq * dim * key.element_size()
+                split_gqa = gqa_group > 1 and kv_ctas < cta_floor and partial_bytes <= _GQA_SPLIT_MAX_BYTES
+                if split_gqa:
+                    dk_buf = alloc((batch, heads, seq, dim), dtype=key.dtype, device=key.device)
+                    g_count, grid_h = 1, heads
+                else:
+                    dk_buf = alloc(key.shape, dtype=key.dtype, device=key.device)
+                    g_count, grid_h = gqa_group, kv_heads
+                q_desc = _tma_4d(query, dk_cfg.block_m, d_chunk)
+                k_desc = _tma_4d(key, dk_cfg.block_n, d_chunk)
+                v_desc = _tma_4d(value, dk_cfg.block_n, d_chunk)
+                do_desc = _tma_4d(do_bhsd, dk_cfg.block_m, d_chunk)
+                if split_d:
+                    _tma_d512_bwd_dk_kernel[(grid_h * z_dim, n_kv_blocks)](
+                        q_desc, k_desc, v_desc, do_desc, lse, delta, dk_buf, cu_seqlens,
+                        seq, lse_s, ctx.window_size, heads, scale, qk_scale,
+                        *_aligned_strides(dk_buf),
+                        GQA_GROUP=gqa_group, G_COUNT=g_count, D_CHUNK=d_chunk,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dk_cfg.block_m, BLOCK_N=dk_cfg.block_n,
+                        NUM_STAGES=dk_cfg.stages,
+                        num_warps=dk_cfg.warps,
+                    )  # fmt: skip
+                else:
+                    _tma_d256_bwd_dk_kernel[(grid_h * z_dim, n_kv_blocks)](
+                        q_desc, k_desc, v_desc, do_desc, lse, delta, dk_buf, cu_seqlens,
+                        seq, lse_s, ctx.window_size, g_count, heads, scale, qk_scale,
+                        *_aligned_strides(dk_buf),
+                        GQA_GROUP=gqa_group, D=dim,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dk_cfg.block_m, BLOCK_N=dk_cfg.block_n,
+                        NUM_STAGES=dk_cfg.stages, WARP_SPEC=dk_cfg.warp_specialize,
+                        num_warps=dk_cfg.warps,
+                    )  # fmt: skip
+                if split_gqa:
+                    grad_key = (
+                        dk_buf.view(batch, kv_heads, gqa_group, seq, dim)
+                        .sum(dim=2, dtype=torch.float32)
+                        .to(key.dtype)
+                    )
+                    del dk_buf
+                else:
+                    grad_key = dk_buf
+            if needs_v:
+                dv_cfg = tiles.bwd_dv or tiles.bwd_dkdv
+                n_kv_blocks = triton.cdiv(span, dv_cfg.block_n)
+                kv_ctas = n_kv_blocks * kv_heads * z_dim
+                partial_bytes = batch * heads * seq * dim * value.element_size()
+                split_gqa = gqa_group > 1 and kv_ctas < cta_floor and partial_bytes <= _GQA_SPLIT_MAX_BYTES
+                if split_gqa:
+                    dv_buf = alloc((batch, heads, seq, dim), dtype=value.dtype, device=value.device)
+                    g_count, grid_h = 1, heads
+                else:
+                    dv_buf = alloc(value.shape, dtype=value.dtype, device=value.device)
+                    g_count, grid_h = gqa_group, kv_heads
+                q_desc = _tma_4d(query, dv_cfg.block_m, d_chunk)
+                k_desc = _tma_4d(key, dv_cfg.block_n, d_chunk)
+                do_desc = _tma_4d(do_bhsd, dv_cfg.block_m, d_chunk)
+                if split_d:
+                    _tma_d512_bwd_dv_kernel[(grid_h * z_dim, n_kv_blocks)](
+                        q_desc, k_desc, do_desc, lse, dv_buf, cu_seqlens,
+                        seq, lse_s, ctx.window_size, heads, qk_scale,
+                        *_aligned_strides(dv_buf),
+                        GQA_GROUP=gqa_group, G_COUNT=g_count, D_CHUNK=d_chunk,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dv_cfg.block_m, BLOCK_N=dv_cfg.block_n,
+                        NUM_STAGES=dv_cfg.stages,
+                        num_warps=dv_cfg.warps,
+                    )  # fmt: skip
+                else:
+                    _tma_d256_bwd_dv_kernel[(grid_h * z_dim, n_kv_blocks)](
+                        q_desc, k_desc, do_desc, lse, dv_buf, cu_seqlens,
+                        seq, lse_s, ctx.window_size, g_count, heads, qk_scale,
+                        *_aligned_strides(dv_buf),
+                        GQA_GROUP=gqa_group, D=dim,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dv_cfg.block_m, BLOCK_N=dv_cfg.block_n,
+                        NUM_STAGES=dv_cfg.stages, WARP_SPEC=dv_cfg.warp_specialize,
+                        num_warps=dv_cfg.warps,
+                    )  # fmt: skip
+                if split_gqa:
+                    grad_value = (
+                        dv_buf.view(batch, kv_heads, gqa_group, seq, dim)
+                        .sum(dim=2, dtype=torch.float32)
+                        .to(value.dtype)
+                    )
+                    del dv_buf
+                else:
+                    grad_value = dv_buf
+            if needs_q:
+                dq_cfg = tiles.bwd_dq
+                q_desc = _tma_4d(query, dq_cfg.block_m, d_chunk)
+                k_desc = _tma_4d(key, dq_cfg.block_n, d_chunk)
+                v_desc = _tma_4d(value, dq_cfg.block_n, d_chunk)
+                do_desc = _tma_4d(do_bhsd, dq_cfg.block_m, d_chunk)
+                if split_d:
+                    _tma_d512_bwd_dq_kernel[(heads * z_dim, triton.cdiv(span, dq_cfg.block_m))](
+                        q_desc, k_desc, v_desc, do_desc, lse, delta, grad_query, cu_seqlens,
+                        seq, lse_s, ctx.window_size, heads, scale, qk_scale,
+                        *_aligned_strides(grad_query),
+                        GQA_GROUP=gqa_group, D_CHUNK=d_chunk,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dq_cfg.block_m, BLOCK_N=dq_cfg.block_n,
+                        NUM_STAGES=dq_cfg.stages,
+                        num_warps=dq_cfg.warps,
+                    )  # fmt: skip
+                else:
+                    _tma_d256_bwd_dq_kernel[(heads * z_dim, triton.cdiv(span, dq_cfg.block_m))](
+                        q_desc, k_desc, v_desc, do_desc, lse, delta, grad_query, cu_seqlens,
+                        seq, lse_s, ctx.window_size, heads, scale, qk_scale,
+                        *_aligned_strides(grad_query),
+                        GQA_GROUP=gqa_group, D=dim,
+                        HAS_WINDOW=has_window, IS_VARLEN=is_varlen,
+                        BLOCK_M=dq_cfg.block_m, BLOCK_N=dq_cfg.block_n,
+                        NUM_STAGES=dq_cfg.stages, WARP_SPEC=dq_cfg.warp_specialize,
+                        num_warps=dq_cfg.warps,
+                    )  # fmt: skip
+            return grad_query, grad_key, grad_value, None, None, None, None
+
         q_strides = _aligned_strides(query)
         k_strides = _aligned_strides(key)
         v_strides = _aligned_strides(value)
@@ -1307,7 +2703,7 @@ class _SplitHeadAttention(torch.autograd.Function):
                     kv_ctas = n_kv_blocks * kv_heads * d_splits * z_dim
                     partial_bytes = batch * heads * seq * dim * key.element_size()
                     split_gqa = (
-                        gqa_group > 1 and kv_ctas < _GQA_SPLIT_CTA_FLOOR and partial_bytes <= _GQA_SPLIT_MAX_BYTES
+                        gqa_group > 1 and kv_ctas < cta_floor and partial_bytes <= _GQA_SPLIT_MAX_BYTES
                     )
                     if split_gqa:
                         dk_buf = alloc((batch, heads, seq, dim), dtype=key.dtype, device=key.device)
@@ -1340,7 +2736,7 @@ class _SplitHeadAttention(torch.autograd.Function):
                     kv_ctas = n_kv_blocks * kv_heads * d_splits * z_dim
                     partial_bytes = batch * heads * seq * dim * value.element_size()
                     split_gqa = (
-                        gqa_group > 1 and kv_ctas < _GQA_SPLIT_CTA_FLOOR and partial_bytes <= _GQA_SPLIT_MAX_BYTES
+                        gqa_group > 1 and kv_ctas < cta_floor and partial_bytes <= _GQA_SPLIT_MAX_BYTES
                     )
                     if split_gqa:
                         dv_buf = alloc((batch, heads, seq, dim), dtype=value.dtype, device=value.device)
@@ -1372,7 +2768,7 @@ class _SplitHeadAttention(torch.autograd.Function):
                 n_kv_blocks = triton.cdiv(span, dkdv_cfg.block_n)
                 kv_ctas = n_kv_blocks * kv_heads * z_dim
                 partial_bytes = 2 * batch * heads * seq * dim * key.element_size()
-                split_gqa = gqa_group > 1 and kv_ctas < _GQA_SPLIT_CTA_FLOOR and partial_bytes <= _GQA_SPLIT_MAX_BYTES
+                split_gqa = gqa_group > 1 and kv_ctas < cta_floor and partial_bytes <= _GQA_SPLIT_MAX_BYTES
                 if split_gqa:
                     dk_buf = alloc((batch, heads, seq, dim), dtype=key.dtype, device=key.device)
                     dv_buf = alloc((batch, heads, seq, dim), dtype=value.dtype, device=value.device)
