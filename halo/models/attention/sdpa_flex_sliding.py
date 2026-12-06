@@ -34,9 +34,9 @@ from halo.kernels.split_head_attention import (
 )
 from halo.log import warn_once
 from halo.models.attention.backend_setup import (
+    _FA4_QUERY_TILE_ROWS,
     FA4_BWD_PACK_GQA_ENV,
     WARMUP_MIN_SEQ_LEN,
-    _FA4_QUERY_TILE_ROWS,
     _fa4_bwd_pack_gqa_choices,
 )
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks

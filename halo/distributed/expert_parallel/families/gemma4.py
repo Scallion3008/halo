@@ -33,6 +33,7 @@ def _build_gemma4_decoder_layer_forward(original_forward):
         past_key_values=None,
         **kwargs,
     ) -> torch.Tensor:
+        cache_kw = {} if ("cache" in kwargs and past_key_values is None) else {"past_key_values": past_key_values}
         if not (
             self.enable_moe_block
             and isinstance(self.experts, EPGemma4MoELayer)
@@ -47,7 +48,7 @@ def _build_gemma4_decoder_layer_forward(original_forward):
                 position_embeddings=position_embeddings,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
+                **cache_kw,
                 **kwargs,
             )
 
@@ -63,7 +64,7 @@ def _build_gemma4_decoder_layer_forward(original_forward):
             attention_mask=attention_mask,
             shared_kv_states=shared_kv_states,
             position_ids=position_ids,
-            past_key_values=past_key_values,
+            **cache_kw,
             **kwargs,
         )
         hidden_states = self.post_attention_layernorm(hidden_states)
