@@ -69,7 +69,8 @@ def run(ctx):
     family = parser.parse_args().family
     checks, metrics = {}, {}
     model = build_model(family, ctx.device)
-    apply_ep_layers(model, ParallelismConfig(ep_size=EP_SIZE).ep_config())
+    # The ElasticBuffer's recompute replay is under test; on Hopper ``auto`` would run this job on V1.
+    apply_ep_layers(model, ParallelismConfig(ep_size=EP_SIZE, ep_buffer_backend="elastic").ep_config())
     apply_balancing_mode(model, "aux_loss", is_moe=True)
     model.train()
     ep_layers = [module for module in model.modules() if isinstance(module, EPMoELayerBase)]

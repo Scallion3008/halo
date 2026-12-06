@@ -58,7 +58,8 @@ def load_ep_model(gradient_checkpointing: bool | None):
     """EP=2 gpt-oss; ``gradient_checkpointing`` selects the ``use_reentrant`` mode, None = no GC."""
     model, _ = load_distributed_model(
         model_name_or_path=GPT_OSS_20B,
-        parallelism_config=ParallelismConfig(ep_size=EP_SIZE, cp_size=1, tp_size=1),
+        # The ElasticBuffer's handle reuse is under test; on Hopper ``auto`` would run this job on V1.
+        parallelism_config=ParallelismConfig(ep_size=EP_SIZE, cp_size=1, tp_size=1, ep_buffer_backend="elastic"),
         dtype=torch.bfloat16,
         trust_remote_code=True,
         attn_implementation="flash_attention_2",

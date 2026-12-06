@@ -110,20 +110,20 @@ def reject_legacy_backend_topology(dispatch_size: int, *, is_cross_node: bool, g
         raise ValueError(
             f"ep_buffer_backend='legacy' cannot drive a CROSS-NODE EP group ({scope}): the V1 buffer "
             f"is built with num_rdma_bytes=0 and its NVSHMEM internode path is not wired up. Use the "
-            f"default 'elastic' backend, or keep the EP group node-local."
+            f"'elastic' backend, or keep the EP group node-local."
         )
     if dispatch_size > DEEPEP_V1_MAX_NVL_PEERS or dispatch_size > gpus_per_node:
         raise ValueError(
             f"ep_buffer_backend='legacy' cannot drive a {dispatch_size}-rank dispatch group ({scope}): "
             f"the V1 buffer is intranode CUDA-IPC over at most {DEEPEP_V1_MAX_NVL_PEERS} NVLink peers "
-            f"within one OS node ({gpus_per_node} GPUs here). Use the default 'elastic' backend."
+            f"within one OS node ({gpus_per_node} GPUs here). Use the 'elastic' backend."
         )
     if dispatch_size not in DEEPEP_V1_CONFIG_RANKS:
         usable = sorted(w for w in DEEPEP_V1_CONFIG_RANKS if w <= min(DEEPEP_V1_MAX_NVL_PEERS, gpus_per_node))
         raise ValueError(
             f"ep_buffer_backend='legacy' has no tuned Config for a {dispatch_size}-rank dispatch "
             f"group; DeepEP V1 asserts on anything outside its shipped tables at the first dispatch. "
-            f"Usable widths here: {usable}. Or use the default 'elastic' backend."
+            f"Usable widths here: {usable}. Or use the 'elastic' backend."
         )
 
 

@@ -15,7 +15,8 @@ from halo.runtime.ranks import get_global_rank, get_global_world_size, has_proce
 
 logger = logging.getLogger(__name__)
 
-# The DeepEP buffer backend: "elastic" (V2 ElasticBuffer, what "auto" resolves to) or "legacy" (V1, intranode).
+# The DeepEP buffer backend: "elastic" (V2 ElasticBuffer), "legacy" (V1, intranode) or "auto", which picks one per job
+# shape (resolve_ep_buffer_backend).
 EPBufferBackend = Literal["auto", "elastic", "legacy"]
 
 

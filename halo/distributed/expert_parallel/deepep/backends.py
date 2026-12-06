@@ -33,19 +33,18 @@ from halo.distributed.expert_parallel.deepep.settings import (
     DEEPEP_NUM_SMS,
     EP_CAPACITY_DEDUP,
 )
-from halo.hardware import is_hopper_gpu
+from halo.hardware import current_device, is_hopper_gpu
 from halo.log import warn_once
 from halo.runtime.consensus import rank_consensus
-from halo.runtime.ranks import get_local_world_size, has_process_group, is_global_main_process
+from halo.runtime.ranks import get_global_world_size, get_local_world_size, has_process_group, is_global_main_process
 
 if TYPE_CHECKING:
     from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 
 logger = logging.getLogger(__name__)
 
-# ``auto`` takes V1 for a node-local dispatch group this wide on Hopper, at this SM count unless HALO_DEEPEP_NUM_SMS pins
-# one: on 2x H200 (gpt-oss-20b ep2, seq 1k to 8k) V1 at 96 SMs ran 1.4 to 2.9% faster than V2 at every point, while V1
-# at DeepEP's default 20 SMs ran slower and V2 gained nothing from more SMs. Wider groups keep V2, which wins at ep8.
+# The one job shape ``auto`` runs on V1, and V1's SM count there unless HALO_DEEPEP_NUM_SMS pins one; the measurement
+# behind both is in deepep.md's Transport backend section.
 AUTO_LEGACY_DISPATCH_SIZE = 2
 AUTO_LEGACY_NUM_SMS = 96
 # ``warn_once`` scope of the knob warnings: every MoE layer builds its own backend.
@@ -431,9 +430,9 @@ class _LegacyBackend(DeepEPBackend):
                 logger,
                 _warned_env,
                 "legacy_num_qps",
-                "HALO_DEEPEP_NUM_QPS=%d is ignored on DeepEP's V1 buffer (ep_buffer_backend='legacy', or "
-                "'auto' on a node-local 2-rank Hopper group): it is intranode CUDA-IPC and takes no per-call "
-                "queue-pair count. It applies to the 'elastic' backend only.",
+                "HALO_DEEPEP_NUM_QPS=%d is ignored on DeepEP's V1 buffer (ep_buffer_backend='legacy', or 'auto' "
+                "on a whole-job 2-GPU Hopper EP group): it is intranode CUDA-IPC and takes no per-call queue-pair "
+                "count. Set ep_buffer_backend='elastic' to keep it.",
                 DEEPEP_NUM_QPS,
             )
         # The parsed value, not the variable's presence: compose's ``${VAR:-}`` and a blank ``--env-file`` line
@@ -444,8 +443,8 @@ class _LegacyBackend(DeepEPBackend):
                 _warned_env,
                 "legacy_gpu_timeout",
                 "HALO_DEEPEP_GPU_TIMEOUT_SECONDS is ignored on DeepEP's V1 buffer (ep_buffer_backend='legacy', "
-                "or 'auto' on a node-local 2-rank Hopper group): its ctor takes no timeout, as its CUDA-IPC "
-                "path has no NVLink spin barrier. It applies to the 'elastic' backend only.",
+                "or 'auto' on a whole-job 2-GPU Hopper EP group): its ctor takes no timeout, as its CUDA-IPC path "
+                "has no NVLink spin barrier. Set ep_buffer_backend='elastic' to keep it.",
             )
 
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
@@ -463,8 +462,10 @@ class _LegacyBackend(DeepEPBackend):
             # are read; DeepEP asserts an even count, surfaced here as a config error.
             if self._num_sms % 2:
                 raise ValueError(
-                    f"HALO_DEEPEP_NUM_SMS={self._num_sms} must be even on DeepEP's V1 buffer "
-                    f"(DeepEP V1 splits SMs into send/recv channel pairs)."
+                    f"HALO_DEEPEP_NUM_SMS={self._num_sms} must be even on DeepEP's V1 buffer, which "
+                    f"ep_buffer_backend='legacy' selects and 'auto' takes for a whole-job 2-GPU Hopper EP group: "
+                    f"V1 splits SMs into send/recv channel pairs. Pin an even count, or set "
+                    f"ep_buffer_backend='elastic'."
                 )
             buffer_cls.set_num_sms(self._num_sms)
         for cfg in (buffer_cls.get_dispatch_config(d.ep_size), buffer_cls.get_combine_config(d.ep_size)):
@@ -506,13 +507,20 @@ class _LegacyBackend(DeepEPBackend):
         return grad_x
 
 
+def _device_sm_count() -> int:
+    return torch.cuda.get_device_properties(current_device()).multi_processor_count
+
+
 def resolve_ep_buffer_backend(dispatcher: DeepEPDispatcher, backend: str) -> str:
-    """``elastic`` or ``legacy``. ``auto`` is ``legacy`` for a ``AUTO_LEGACY_DISPATCH_SIZE``-rank dispatch group within
-    one NVLink domain and OS node on Hopper, the one shape measured faster on V1, and ``elastic`` everywhere else."""
+    """``elastic`` or ``legacy``. ``auto`` is ``legacy`` when the whole job is one ``AUTO_LEGACY_DISPATCH_SIZE``-rank
+    dispatch group within one NVLink domain and OS node, on a Hopper GPU with at least ``AUTO_LEGACY_NUM_SMS`` SMs, the
+    shape measured faster on V1, and ``elastic`` everywhere else: V1 groups beside other ranks' collectives are the
+    shape class where V1 deadlocked against FSDP2."""
     if backend != "auto":
         return backend
+    whole_job = dispatcher.ep_size == AUTO_LEGACY_DISPATCH_SIZE == get_global_world_size()
     node_local = not dispatcher.spans_domains and dispatcher.ep_size <= get_local_world_size()
-    if dispatcher.ep_size == AUTO_LEGACY_DISPATCH_SIZE and node_local and is_hopper_gpu():
+    if whole_job and node_local and is_hopper_gpu() and _device_sm_count() >= AUTO_LEGACY_NUM_SMS:
         return "legacy"
     return "elastic"
 

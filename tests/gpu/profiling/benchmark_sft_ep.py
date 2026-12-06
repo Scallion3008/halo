@@ -223,8 +223,8 @@ def main() -> int:
         type=str,
         default="auto",
         choices=["auto", "elastic", "legacy"],
-        help="DeepEP transport: elastic (= auto, V2 ElasticBuffer, streams arbitrary length) / legacy "
-        "(V1 CUDA-IPC, intranode, numerically identical).",
+        help="DeepEP transport: elastic (V2 ElasticBuffer, streams arbitrary length) / legacy (V1 CUDA-IPC, "
+        "intranode, numerically identical) / auto (legacy for a whole 2-GPU Hopper job, elastic elsewhere).",
     )
     parser.add_argument(
         "--no_fsdp_shard_ep1_experts",

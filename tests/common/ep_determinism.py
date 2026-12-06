@@ -20,11 +20,12 @@ WORLD_SIZE = 2
 SEED = 1234
 BATCH, SEQ = 2, 1024
 REPEATS = 3
-# ParallelismConfig kwargs and tiny-config overrides per mode.
+# ParallelismConfig kwargs and tiny-config overrides per mode. The ep2 modes pin V2, whose deterministic mode they check;
+# on Hopper ``auto`` would run these 2-GPU jobs on V1, which ep2_legacy covers.
 MODES = {
-    "ep2": ({"ep_size": 2}, {}),
-    "ep2_top1": ({"ep_size": 2}, {"num_experts_per_tok": 1}),
-    "ep2_loop": ({"ep_size": 2, "use_grouped_gemm": False}, {}),
+    "ep2": ({"ep_size": 2, "ep_buffer_backend": "elastic"}, {}),
+    "ep2_top1": ({"ep_size": 2, "ep_buffer_backend": "elastic"}, {"num_experts_per_tok": 1}),
+    "ep2_loop": ({"ep_size": 2, "ep_buffer_backend": "elastic", "use_grouped_gemm": False}, {}),
     "ep2_legacy": ({"ep_size": 2, "ep_buffer_backend": "legacy"}, {}),
     "ep1": ({"ep_size": 1}, {}),
     "etp2": ({"ep_size": 1, "expert_tp_size": 2}, {}),

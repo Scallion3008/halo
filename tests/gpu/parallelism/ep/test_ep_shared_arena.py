@@ -99,7 +99,8 @@ def run(ctx):
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    config = ParallelismConfig(ep_size=EP_SIZE)
+    # The arena under test is V2's; on Hopper ``auto`` would run this 2-GPU job on V1.
+    config = ParallelismConfig(ep_size=EP_SIZE, ep_buffer_backend="elastic")
     model, _ = load_distributed_model(
         model_name_or_path=MODEL_NAME,
         parallelism_config=config,

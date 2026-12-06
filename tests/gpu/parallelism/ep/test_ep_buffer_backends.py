@@ -14,10 +14,10 @@ from halo.distributed.expert_parallel.deepep.backends import (
     _ElasticBackend,
     _LegacyBackend,
     deep_ep,
-    resolve_ep_buffer_backend,
 )
+from halo.distributed.expert_parallel.deepep.settings import DEEPEP_NUM_SMS
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.hardware import is_hopper_gpu, supports_grouped_mm
+from halo.hardware import current_device, is_hopper_gpu, supports_grouped_mm
 from halo.model_loading.parallel.loader import load_distributed_model
 from halo.runtime.collectives import barrier
 from tests.common.distributed import ensure_model_downloaded
@@ -49,6 +49,12 @@ def named_grads(model) -> dict[str, tuple[str, torch.Tensor | None]]:
     }
 
 
+def _auto_backend() -> type:
+    """This test is one 2-GPU job, which ``auto`` runs on V1 on a Hopper GPU with ``AUTO_LEGACY_NUM_SMS`` SMs or more."""
+    sms = torch.cuda.get_device_properties(current_device()).multi_processor_count
+    return _LegacyBackend if is_hopper_gpu() and sms >= AUTO_LEGACY_NUM_SMS else _ElasticBackend
+
+
 def run_backend(backend, tokenizer, local_rank):
     device = f"cuda:{local_rank}"
     log(f"\n{'=' * 70}\nBACKEND ep_buffer_backend={backend} (EP={EP_SIZE})\n{'=' * 70}")
@@ -76,11 +82,10 @@ def run_backend(backend, tokenizer, local_rank):
         m.dispatcher for _, m in model.named_modules() if hasattr(m, "dispatcher") and m.dispatcher.backend is not None
     ]
     backends = [d.backend for d in dispatchers]
-    classes = {"elastic": _ElasticBackend, "legacy": _LegacyBackend}
-    want = {classes[resolve_ep_buffer_backend(d, backend)].__name__ for d in dispatchers}
+    want = {"elastic": _ElasticBackend, "legacy": _LegacyBackend, "auto": _auto_backend()}[backend]
     seen = {type(b).__name__ for b in backends}
-    backend_ok = len(want) == 1 and seen == want
-    log(f"  [{backend}] dispatcher backends in use: {seen} (expected {want})")
+    backend_ok = seen == {want.__name__}
+    log(f"  [{backend}] dispatcher backends in use: {seen} (expected {want.__name__})")
 
     # Both transports serve every MoE layer from one buffer: V2's arena is ~4 GiB each and V1's ~100 MiB reaches 5.9
     # GiB over 60 layers.
@@ -133,7 +138,9 @@ def run(ctx) -> dict:
     log(f"  expert grad cosine: {expert_cos:.6f}  (min {GRAD_COSINE_MIN})")
     log(f"  router grad cosine: {router_cos:.6f}")
     log(f"  auto against V2: |Δloss|={auto_loss_diff:.2e}, expert {auto_expert_cos:.6f}, router {auto_router_cos:.6f}")
-    log(f"  V1 SM count after the auto run: {auto['v1_num_sms']} (Hopper expects {AUTO_LEGACY_NUM_SMS})")
+    log(
+        f"  V1 SM count after the auto run: {auto['v1_num_sms']} (auto on V1 expects {DEEPEP_NUM_SMS or AUTO_LEGACY_NUM_SMS})"
+    )
 
     return {
         "checks": {
@@ -148,7 +155,8 @@ def run(ctx) -> dict:
             "auto_loss_match": auto_loss_diff <= LOSS_ABS_TOL,
             "auto_expert_grad_match": auto_expert_cos >= GRAD_COSINE_MIN,
             "auto_router_grad_match": auto_router_cos >= GRAD_COSINE_MIN,
-            "auto_v1_on_its_sm_count": auto["v1_num_sms"] == AUTO_LEGACY_NUM_SMS or not is_hopper_gpu(),
+            "auto_v1_on_its_sm_count": _auto_backend() is _ElasticBackend
+            or auto["v1_num_sms"] == (DEEPEP_NUM_SMS or AUTO_LEGACY_NUM_SMS),
         }
     }
 

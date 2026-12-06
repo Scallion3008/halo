@@ -40,7 +40,8 @@ def build_dispatchers(ep_config, num_experts: int) -> list:
 
 
 def run(ctx) -> dict:
-    ep_config = ParallelismConfig(ep_size=ctx.world_size).ep_config()
+    # V2's spin barrier is the hazard; on Hopper ``auto`` would run a 2-GPU job on V1.
+    ep_config = ParallelismConfig(ep_size=ctx.world_size, ep_buffer_backend="elastic").ep_config()
     dispatchers = build_dispatchers(ep_config, EXPERTS_PER_RANK * ctx.world_size)
 
     arenas = live_arenas()
