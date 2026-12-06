@@ -31,6 +31,11 @@ from halo.kernels.cute_attention import (
     cute_attention_unsupported,
     warm_cute_attention_kernels,
 )
+from halo.kernels.cute_d512_mla import (
+    cute_d512_gemma4_mla_attention,
+    cute_d512_mla_unsupported,
+    warm_cute_d512_mla_kernels,
+)
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype, wide_dtype
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.split_head_attention import (
@@ -1320,6 +1325,39 @@ def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch
     )
 
 
+def _gemma4_mla_k_norm_weight(module: torch.nn.Module | None, head_dim: int) -> torch.Tensor | None:
+    """Return ``k_norm.weight`` when ``module`` is a Gemma 4 ``D=512`` global layer satisfying the exact
+    ``attention_k_eq_v=True`` proportional-RoPE (``rotary_dim=128``) MLA invariant, else ``None``."""
+    if module is None or head_dim != 512 or not env_flag("HALO_CUTE_D512_MLA", True):
+        return None
+    if getattr(module, "is_kv_shared_layer", False) or getattr(module, "v_proj", None) is not None:
+        return None
+    cfg = getattr(module, "config", None)
+    is_k_eq_v = bool(
+        getattr(module, "use_alternative_attention", False)
+        or (getattr(cfg, "attention_k_eq_v", False) and not getattr(module, "is_sliding", False))
+    )
+    if not is_k_eq_v:
+        return None
+    k_norm = getattr(module, "k_norm", None)
+    v_norm = getattr(module, "v_norm", None)
+    if (
+        k_norm is None
+        or v_norm is None
+        or not getattr(k_norm, "with_scale", True)
+        or getattr(v_norm, "with_scale", True)
+    ):
+        return None
+    if k_norm._forward_hooks or k_norm._forward_pre_hooks or k_norm._backward_hooks or k_norm._backward_pre_hooks:
+        return None
+    rope_params = (getattr(cfg, "rope_parameters", None) or {}).get(
+        getattr(module, "layer_type", "full_attention"), {}
+    )
+    if rope_params.get("rope_type") != "proportional" or rope_params.get("partial_rotary_factor") != 0.25:
+        return None
+    return getattr(k_norm, "weight", None)
+
+
 def _causal_or_varlen_layout(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -1417,15 +1455,41 @@ def flex_sliding_attention(
             resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, None)
             if resolved is not None:
                 _, cu_seqlens, max_len = resolved
+                k_norm_weight = _gemma4_mla_k_norm_weight(module, q_in.shape[-1])
                 with torch.autocast(q_in.device.type, enabled=False):
-                    out = cute_attention(
-                        q_in,
-                        k_in,
-                        v_in,
-                        scale=scale,
-                        cu_seqlens=cu_seqlens,
-                        max_seqlen=max_len if cu_seqlens is not None else None,
-                    )
+                    if (
+                        k_norm_weight is not None
+                        and cute_d512_mla_unsupported(
+                            q_in.dtype,
+                            q_in.device,
+                            q_in.shape[-1],
+                            q_in.shape[1],
+                            k_in.shape[1],
+                            head_dim_qk=128,
+                            is_varlen=cu_seqlens is not None,
+                        )
+                        is None
+                    ):
+                        w_in = k_norm_weight if k_norm_weight.dtype == q_in.dtype else k_norm_weight.to(q_in.dtype)
+                        out = cute_d512_gemma4_mla_attention(
+                            q_in,
+                            k_in,
+                            v_in,
+                            w_in,
+                            scale=scale,
+                            rotary_dim=128,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=max_len if cu_seqlens is not None else None,
+                        )
+                    else:
+                        out = cute_attention(
+                            q_in,
+                            k_in,
+                            v_in,
+                            scale=scale,
+                            cu_seqlens=cu_seqlens,
+                            max_seqlen=max_len if cu_seqlens is not None else None,
+                        )
                 return out, None
         if not matmul_within_budget and (
             split_head_unsupported(q_in.dtype, q_in.device, q_in.shape[-1], q_in.shape[1], k_in.shape[1]) is None
@@ -1818,6 +1882,18 @@ def warm_flex_sliding_kernels(
                 warm_cute_attention_kernels(
                     device, dtype, call.heads, call.kv_heads, call.head_dim, window_size=call.window
                 )
+                if (
+                    call.window is None
+                    and call.head_dim == 512
+                    and env_flag("HALO_CUTE_D512_MLA", True)
+                    and cute_d512_mla_unsupported(
+                        dtype, device, call.head_dim, call.heads, call.kv_heads, head_dim_qk=128
+                    )
+                    is None
+                ):
+                    warm_cute_d512_mla_kernels(
+                        device, dtype, call.heads, call.kv_heads, head_dim_qk=128, head_dim_v=512
+                    )
                 warmed += 1
         if warmed:
             logger.info(f"Compiled the {SDPA_FLEX_SLIDING} CuTe/tcgen05 attention kernels of {warmed} call(s)")
