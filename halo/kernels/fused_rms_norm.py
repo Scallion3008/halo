@@ -1,10 +1,7 @@
 """High-occupancy Blackwell Triton RMSNorm kernels for ``native`` RMSNorm families.
 
-Replaces PyTorch's unfused backward (``layer_norm_grad_input_kernel_vectorized`` + under-occupied
-``GammaBetaBackwardCUDAKernelTemplate``) with a single vectorized 1-row-per-CTA forward and a
-single-pass split-M strided backward computing both ``dx`` and per-CTA partial ``dweight`` followed by
-a high-occupancy ``dweight`` reduction. Supports ``gemma``, ``llama`` and ``none`` casting modes,
-optional weightless norms, arbitrary weight offsets, and mixed ``(bf16/fp16, fp32)`` weight dtypes.
+Fuses forward/backward (single-pass split-M ``dx`` + partial ``dweight``) across ``gemma``, ``llama``,
+and ``none`` casting modes, optional weightless norms, arbitrary offsets, and mixed weight dtypes.
 """
 
 from __future__ import annotations

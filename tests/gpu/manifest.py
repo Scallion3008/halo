@@ -601,10 +601,15 @@ MANIFEST: dict[str, TestSpec] = {
     ),
     "kernels/test_fused_glu.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu"), timeout=600),
     "kernels/test_fused_relu2.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
+    "kernels/test_moe_router.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
     "kernels/test_deepep_pad.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "moe", "nemotron"), timeout=600),
     "kernels/test_mamba2_ssd.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
+    "kernels/test_causal_conv1d_bwd.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     "kernels/test_grouped_rms_norm_gated.py": TestSpec(
         nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600
+    ),
+    "kernels/test_fused_rms_norm.py": TestSpec(
+        nproc=1, markers=("gpu", "core", "1gpu", "nemotron", "gemma4"), timeout=600
     ),
     "kernels/test_chunked_head_loss.py": TestSpec(nproc=1, markers=("gpu", "core", "1gpu", "nemotron"), timeout=600),
     "kernels/test_fused_moe_adjoint.py": TestSpec(
