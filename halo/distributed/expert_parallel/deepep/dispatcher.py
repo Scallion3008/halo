@@ -6,6 +6,7 @@ import contextlib
 import logging
 import sys
 import weakref
+from functools import partial
 
 import torch
 import torch.nn as nn
@@ -157,6 +158,85 @@ class ReplayCombineFunction(torch.autograd.Function):
         return _combine_backward(ctx, grad_combined_x), None, None, None, None
 
 
+class ReplayCombineDeferredSideFunction(torch.autograd.Function):
+    """Combine replay fused with a deferred side-stream branch during reentrant GC recompute.
+
+    Pass 1 caches ``(routed + shared).detach()`` in place of the raw combine output, so recompute skips the side branch
+    (when no DeepEP runs) while still returning the bit-exact sum to any downstream layer ops. In backward, the side
+    branch's recompute and backward run on ``side_stream`` concurrently with ``combine_backward`` (``dispatch_impl`` on
+    DeepEP's communication stream), hiding both behind DeepEP and avoiding holding side intermediates across the
+    routed-experts backward peak.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        topk_weights: torch.Tensor,
+        handle: object,
+        dispatcher,
+        cached_moe_out: torch.Tensor,
+        side_stream: torch.cuda.Stream,
+        current_stream: torch.cuda.Stream,
+        side_fn,
+        *side_inputs: torch.Tensor,
+    ):
+        ctx.dispatcher = dispatcher
+        ctx.handle = handle
+        ctx.input_dtype = x.dtype
+        ctx.side_stream = side_stream
+        ctx.current_stream = current_stream
+        ctx.side_fn = side_fn
+        ctx.input_requires_grad = tuple(t.requires_grad for t in side_inputs)
+        ctx.cuda_autocast_enabled = torch.is_autocast_enabled("cuda")
+        ctx.cuda_autocast_dtype = torch.get_autocast_dtype("cuda")
+        ctx.autocast_cache_enabled = torch.is_autocast_cache_enabled()
+        ctx.save_for_backward(*side_inputs)
+        return cached_moe_out.view_as(cached_moe_out)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor | None):
+        if grad_out is None:
+            return (None,) * (8 + len(ctx.input_requires_grad))
+        side = ctx.side_stream
+        current = ctx.current_stream
+        saved_inputs = ctx.saved_tensors
+        # Gate ``side`` on ``current`` BEFORE ``_combine_backward`` makes ``current`` wait on DeepEP's stream, so the
+        # side recompute + backward launches as soon as ``grad_out`` is ready (concurrently with ``combine_backward``).
+        side.wait_stream(current)
+        grad_out.record_stream(side)
+        for tensor in saved_inputs:
+            tensor.record_stream(side)
+
+        grad_x = _combine_backward(ctx, grad_out.reshape(-1, grad_out.shape[-1]))
+
+        detached_inputs = tuple(
+            t.detach().requires_grad_(req) for t, req in zip(saved_inputs, ctx.input_requires_grad, strict=True)
+        )
+        autocast_ctx = (
+            torch.amp.autocast(
+                "cuda",
+                enabled=True,
+                dtype=ctx.cuda_autocast_dtype,
+                cache_enabled=ctx.autocast_cache_enabled,
+            )
+            if ctx.cuda_autocast_enabled
+            else contextlib.nullcontext()
+        )
+        with torch.cuda.stream(side), torch.enable_grad(), autocast_ctx:
+            side_out = ctx.side_fn(*detached_inputs)
+            if side_out.requires_grad:
+                torch.autograd.backward(side_out, grad_out)
+
+        grad_side_inputs = tuple(t.grad for t in detached_inputs)
+        for grad in grad_side_inputs:
+            if grad is not None:
+                grad.record_stream(current)
+        # Ensure late AccumulateGrad kernels on ``side`` finish before backward returns on ``current``.
+        torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+        return grad_x, None, None, None, None, None, None, None, *grad_side_inputs
+
+
 class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
@@ -248,9 +328,27 @@ class DeepEPDispatcher:
             return DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot = scope.slot(owner, "combine")
         if scope.is_recompute:
+            deferred = getattr(owner, "_pending_deferred_side", None)
+            if deferred is not None:
+                owner._pending_deferred_side = None
+                side_stream, current_stream, side_fn, forked_inputs, cached_moe_out = deferred
+                return ReplayCombineDeferredSideFunction.apply(
+                    x,
+                    topk_weights,
+                    handle,
+                    self,
+                    cached_moe_out,
+                    side_stream,
+                    current_stream,
+                    side_fn,
+                    *forked_inputs,
+                )
             return ReplayCombineFunction.apply(x, topk_weights, handle, self, slot["combined"])
         combined = DeepEPCombineFunction.apply(x, topk_weights, handle, self)
         slot["combined"] = combined.detach()
+        captured = getattr(owner, "_capture_combine_slots", None)
+        if captured is not None:
+            captured.append(slot)
         return combined
 
     def destroy(self, *, free_buffer: bool = True) -> None:

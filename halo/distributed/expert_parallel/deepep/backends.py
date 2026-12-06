@@ -15,6 +15,13 @@ from typing import TYPE_CHECKING, Self, get_args
 import torch
 import torch.distributed as dist
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover — CPU-only environments without triton
+    triton = None
+    tl = None
+
 from halo.distributed.expert_parallel.config import EPBufferBackend
 from halo.distributed.expert_parallel.deepep.capacity import (
     arena_capacity,
@@ -49,6 +56,79 @@ _arena_serial = itertools.count()
 _deepep_env_configured = False
 # Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64) pair for capacity all-reduce without pageable H2D.
 _capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+_UNPAD_BLOCK_C = 1024
+_UNPAD_ROWS = 4
+_UNPAD_ALIGN_ELEMS = 8
+_UNPAD_WARMUP_ROWS = 16
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows", "row_stride"])
+    def _unpad_hidden_kernel(
+        src_ptr,
+        out_ptr,
+        n_rows,
+        hidden,
+        row_stride,
+        ALIGNED_STRIDE: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        col_mask = cols < hidden
+        hidden_i64 = hidden.to(tl.int64)
+        row_stride_i64 = row_stride.to(tl.int64)
+        if ALIGNED_STRIDE:
+            stride_units = row_stride_i64 // 8
+            hidden_units = hidden_i64 // 8
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            row_valid = row < n_rows
+            if ALIGNED_STRIDE:
+                src_row_off = (row * stride_units) * 8
+                out_row_off = (row * hidden_units) * 8
+            else:
+                src_row_off = row * row_stride_i64
+                out_row_off = row * hidden_i64
+            vals = tl.load(src_ptr + src_row_off + cols, mask=row_valid & col_mask)
+            tl.store(out_ptr + out_row_off + cols, vals, mask=row_valid & col_mask)
+
+
+def _unpad_hidden_dim(x: torch.Tensor, hidden: int) -> torch.Tensor:
+    """Copy a wire-padded 2D tensor's leading ``hidden`` columns into a contiguous buffer using 128-bit vector loads.
+    Used on ``dispatch_backward`` so PyTorch autograd's fan-in gradient sum stays vectorized instead of falling back to
+    4-element scalar ``elementwise_kernel`` on row-strided slices."""
+    if x.shape[-1] == hidden:
+        return x
+    if not x.is_cuda or triton is None or x.ndim != 2 or x.stride(-1) != 1 or torch.compiler.is_compiling():
+        return x[..., :hidden].contiguous()
+    n_rows = x.shape[0]
+    out = torch.empty((n_rows, hidden), device=x.device, dtype=x.dtype)
+    if n_rows > 0:
+        row_stride = x.stride(0)
+        aligned = (row_stride % _UNPAD_ALIGN_ELEMS == 0) and (hidden % _UNPAD_ALIGN_ELEMS == 0)
+        grid = (triton.cdiv(n_rows, _UNPAD_ROWS), triton.cdiv(hidden, _UNPAD_BLOCK_C))
+        _unpad_hidden_kernel[grid](
+            x,
+            out,
+            n_rows,
+            hidden,
+            row_stride,
+            ALIGNED_STRIDE=aligned,
+            BLOCK_C=_UNPAD_BLOCK_C,
+            ROWS=_UNPAD_ROWS,
+            num_warps=4,
+        )
+    return out
+
+
+def _warm_unpad_hidden_dim(hidden: int, padded_hidden: int, *, device: torch.device, dtype: torch.dtype) -> None:
+    """Precompile :func:`_unpad_hidden_kernel` ahead of the first DeepEP dispatch so backward never JIT-compiles."""
+    if padded_hidden <= hidden or device.type != "cuda" or triton is None:
+        return
+    wide = torch.zeros((_UNPAD_WARMUP_ROWS, padded_hidden), device=device, dtype=dtype)
+    _unpad_hidden_dim(wide, hidden)
 
 
 def _capacity_buffer_pair(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -331,12 +411,9 @@ class _ElasticBackend(DeepEPBackend):
         self._resolved_num_sms = self._resolve_num_sms(num_topk)
         if built:
             if self._needs_pad and torch.cuda.is_available():
-                warm_pad_hidden_dim(
-                    d.hidden_dim,
-                    self._padded_hidden,
-                    device=torch.device("cuda", torch.cuda.current_device()),
-                    dtype=torch.bfloat16,
-                )
+                dev = torch.device("cuda", torch.cuda.current_device())
+                warm_pad_hidden_dim(d.hidden_dim, self._padded_hidden, device=dev, dtype=torch.bfloat16)
+                _warm_unpad_hidden_dim(d.hidden_dim, self._padded_hidden, device=dev, dtype=torch.bfloat16)
             self._log_built(self._arena.capacity, deterministic)
 
     def _resolve_capacity(self, num_tokens: int, num_topk: int) -> int:
@@ -416,7 +493,7 @@ class _ElasticBackend(DeepEPBackend):
         grad_x, grad_w, _ = self.buffer.combine(
             self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
         )
-        return self._slice(grad_x), grad_w
+        return self._unpad(grad_x), grad_w
 
     def combine_forward(self, x, topk_weights, handle):
         combined_x, _, _ = self.buffer.combine(
@@ -442,6 +519,12 @@ class _ElasticBackend(DeepEPBackend):
         if not self._needs_pad:
             return t
         return t[..., : self._d.hidden_dim]
+
+    def _unpad(self, t: torch.Tensor) -> torch.Tensor:
+        """Drop wire padding into a contiguous tensor so autograd's fan-in grad add stays vectorized."""
+        if not self._needs_pad:
+            return t
+        return _unpad_hidden_dim(t, self._d.hidden_dim)
 
 
 class _LegacyBackend(DeepEPBackend):
