@@ -1,23 +1,17 @@
-"""Fused ``addmm_`` epilogue for single-adapter PEFT ``lora.Linear.forward``.
-
-Folds the LoRA ``B`` projection, ``scaling``, and residual addition into a single in-place cuBLAS
-``result.addmm_(h, B.weight.T, beta=1.0, alpha=scaling)`` via a custom autograd function, eliminating the full
-``[T, out_features]`` ``lora_out`` temporary buffer and separate add kernel while keeping base GEMM and dropout RNG
-order identical.
-"""
+"""Fused ``addmm_`` / ``add_`` epilogue for single-adapter PEFT ``lora.Linear.forward``."""
 
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
 from peft.tuners.lora import layer as peft_lora_layer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
+from halo.models.gradient_checkpointing import patch_layer_forward
 
 UPSTREAM_LORA_LINEAR_FORWARD = peft_lora_layer.Linear.forward
-_ADDMM_MIN_TOKENS = int(os.environ.get("HALO_LORA_ADDMM_MIN_TOKENS", "2048"))
+_ADDMM_MIN_TOKENS = env_int("HALO_LORA_ADDMM_MIN_TOKENS", 2048)
 
 
 class _LoRABAddmmFn(torch.autograd.Function):
@@ -111,4 +105,4 @@ def apply_fast_lora_epilogue_patch() -> None:
     if not env_flag("HALO_FAST_LORA_EPILOGUE", True):
         return
     if peft_lora_layer.Linear.forward is not _fast_lora_linear_forward:
-        peft_lora_layer.Linear.forward = _fast_lora_linear_forward
+        patch_layer_forward(peft_lora_layer.Linear, _fast_lora_linear_forward)

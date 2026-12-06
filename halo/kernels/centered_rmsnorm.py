@@ -1,8 +1,4 @@
-"""1-pass persistent Triton kernel for centered ``(1 + w)`` RMSNorm with frozen-weight fast backward.
-
-Under LoRA, all 208 ``MuseGlimmerTextCenteredRMSNorm`` weights have ``requires_grad=False``. Computing only ``dx`` in
-backward avoids allocating partial ``dW`` buffers and launching 208 cross-SM reductions per step.
-"""
+"""1-pass persistent Triton kernel for centered ``(1 + w)`` RMSNorm skipping frozen ``dW`` under LoRA."""
 
 from __future__ import annotations
 

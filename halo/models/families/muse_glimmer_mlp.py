@@ -1,24 +1,17 @@
-"""Size-gated fused SwiGLU patch for Muse Glimmer's text MLP.
-
-Reuses Halo's ``resolve_fused_glu_mul`` Triton kernel on CUDA for sequences with at least
-``HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS`` (default 2048) tokens, falling back to eager below that threshold so short
-1k-token launches avoid Triton launch overhead.
-"""
+"""Size-gated fused SwiGLU patch for Muse Glimmer's text MLP."""
 
 from __future__ import annotations
-
-import os
 
 import torch
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 UPSTREAM_MLP_FORWARD = modeling_muse_glimmer.MuseGlimmerTextMLP.forward
 _GLU_MUL_ATTR = "_halo_glimmer_glu_mul"
-_MIN_TOKENS = int(os.environ.get("HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS", "2048"))
+_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS", 2048)
 
 
 def _fused_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
