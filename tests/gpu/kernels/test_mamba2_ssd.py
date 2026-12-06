@@ -429,6 +429,23 @@ def run(ctx):
     )
     record_check(
         checks,
+        "bf16_large_state_n160",
+        functools.partial(
+            _check_parity,
+            device,
+            batch=2,
+            length=300,
+            heads=16,
+            head_dim=64,
+            groups=4,
+            state_size=160,
+            chunk_size=128,
+            dtype=torch.bfloat16,
+            tol=_BF16_REL,
+        ),
+    )
+    record_check(
+        checks,
         "seq_idx_isolation_control",
         functools.partial(test_seq_idx_isolation_has_crossing_control, device),
     )
