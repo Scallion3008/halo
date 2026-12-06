@@ -12,6 +12,7 @@ import torch.nn as nn
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.parallelism.grad_clipping import local_grad_norm_sq
+from tests.common.harness import gpu_test_main, record_check
 
 
 def _make_mixed_params(device: torch.device, seed: int = 0) -> list[tuple[str, nn.Parameter]]:
@@ -251,13 +252,16 @@ def benchmark_nemotron_ep8_end_of_step(device: torch.device) -> None:
     print(f"BENCH 52-layer ~900-submodule model.train(): {dt_ms:.3f} ms/call")
 
 
-def main() -> None:
+@gpu_test_main(exact_world_size=1)
+def run() -> dict:
     device = torch.device("cuda", 0)
     print(f"GPU: {torch.cuda.get_device_name(device)}")
-    verify_deferred_expert_scale_parity(device)
-    verify_triton_norm_sq_parity(device)
-    benchmark_nemotron_ep8_end_of_step(device)
+    checks: dict[str, dict] = {}
+    record_check(checks, "deferred_expert_scale_parity", lambda: verify_deferred_expert_scale_parity(device))
+    record_check(checks, "triton_norm_sq_parity", lambda: verify_triton_norm_sq_parity(device))
+    record_check(checks, "benchmark_nemotron_ep8_end_of_step", lambda: benchmark_nemotron_ep8_end_of_step(device))
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
-    main()
+    run()

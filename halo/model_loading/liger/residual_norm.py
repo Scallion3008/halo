@@ -266,5 +266,5 @@ def apply_nemotron_residual_norm_fusion(module: ModuleType) -> bool:
     verify_upstream_parameters(model_cls.forward, _MODEL_PARAMS, patch)
 
     patch_layer_forward(block_cls, _build_block_forward(block_cls.forward))
-    model_cls.forward = _build_model_forward(module, model_cls.forward)
+    patch_layer_forward(model_cls, _build_model_forward(module, model_cls.forward))
     return True

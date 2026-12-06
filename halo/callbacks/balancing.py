@@ -1,6 +1,7 @@
 """Run-level MoE balancing: resolve and agree the run's ``moe_balancing`` mode, apply it, and step the bias."""
 
 import logging
+import weakref
 
 import torch
 import torch.distributed as dist
@@ -344,12 +345,28 @@ class BalancingBiasCallback(MoELoadMetricsBase):
             raise ValueError(f"update_rate must be > 0, got {update_rate}")
         super().__init__(exclude_last_slot=exclude_last_slot, log_every_n_steps=log_every_n_steps, top_k=top_k)
         self.update_rate = float(update_rate)
+        self._routers_model_ref: weakref.ReferenceType | None = None
+        self._cached_routers: list | None = None
+
+    def _routers_for(self, model) -> list:
+        if self._routers_model_ref is not None and self._routers_model_ref() is model and self._cached_routers is not None:
+            return self._cached_routers
+        routers = list(iter_balancing_routers(model))
+        try:
+            self._routers_model_ref = weakref.ref(model)
+            self._cached_routers = routers
+        except TypeError:
+            self._routers_model_ref = None
+            self._cached_routers = None
+        return routers
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        self._routers_model_ref = None
+        self._cached_routers = None
+        routers = self._routers_for(model)
         if not routers:
             if is_global_main_process():
                 logger.warning(
@@ -386,7 +403,7 @@ class BalancingBiasCallback(MoELoadMetricsBase):
         model = kwargs.get("model")
         if model is None:
             return
-        routers = list(iter_balancing_routers(model))
+        routers = self._routers_for(model)
         if not routers:
             return
 
