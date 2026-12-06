@@ -128,6 +128,12 @@ On compute capability 9.x and 10.x, torch's bf16 grouped GEMM runs a CUTLASS ker
 
 For the forward and the input gradient the rows per group are the received rows over the local expert count (their mean, not any one expert's), which change with every receive: under EP with the routing, at `ep_size` 1 with the micro-batch's token count. The weight gradient is ragged along its contraction, so its tile follows the weight's shape alone. Other dtypes and other architectures take a per-group matmul loop that reads the offsets back to the host. CUDA loads a kernel on its first launch, so the EP warm-up runs the expert FFN on both sides of the switch before the first dispatch ([Expert Parallelism](../parallelism/expert-parallelism.md#kernels)).
 
+### QuACK on Hopper
+
+On sm_90 a bf16 grouped GEMM over at least `QUACK_MIN_ROWS` (16,384) rows, with both weight widths at least `QUACK_MIN_WIDTH` (2,048), runs QuACK's varlen GEMM (`quack-kernels`, in the images) in place of torch's: the forward and input gradient as varlen in M, the weight gradient as varlen in K. It returns torch's bits, dtype and layout, empty experts and zero-row receives included (`tests/gpu/kernels/test_grouped_mm_quack.py`), and runs 6–18% faster from 16K rows at gpt-oss-20b's expert shapes on H200.
+
+QuACK builds a launch plan per operand shape, about 60 µs of host time, and a receive's length is new on nearly every call. Below the threshold that host time outweighs the GPU saving, so torch's kernel stays. Each operand layout's first call compiles QuACK and still returns torch's result, so the EP warm-up compiles every QuACK layout training runs (1–3 s each, cached under `TMPDIR`) and loads torch's tiles as before. QuACK keeps one host plan per receive length it has seen. `HALO_QUACK_GROUPED_MM=0` keeps torch's kernel everywhere.
+
 ### Detection and disabling
 
 At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is on and `supports_grouped_mm()` (`halo/hardware.py`) holds: CUDA is available and the compute capability is 9.0 or above. A run asking for grouped GEMM on pre-SM90 hardware gets the loop path. A failing capability read raises, because the answer picks the expert weight layout, which every rank must share.
