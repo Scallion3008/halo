@@ -39,13 +39,15 @@ def test_coarse_chunked_env_flag_defaults_on_and_disables_cleanly(monkeypatch):
 
 
 def test_chunk_rows_and_triton_block_sizing():
-    assert head_ce_chunk_rows(131072, torch.bfloat16) == 4096
+    assert head_ce_chunk_rows(131072, torch.bfloat16) == 3072
     assert head_ce_chunk_rows(262144, torch.bfloat16) == 2048
     assert head_ce_chunk_rows(262144, torch.float32) == 1024
 
-    assert _triton_block_and_warps(131072) == (8192, 8)
-    assert _triton_block_and_warps(262144) == (8192, 8)
-    assert _triton_block_and_warps(2048) == (2048, 8)
+    assert _triton_block_and_warps(131072) == (4096, 4)
+    assert _triton_block_and_warps(262144) == (4096, 4)
+    assert _triton_block_and_warps(131072, has_softcap=True) == (2048, 4)
+    assert _triton_block_and_warps(262144, has_softcap=True) == (2048, 4)
+    assert _triton_block_and_warps(2048) == (2048, 4)
     assert _triton_block_and_warps(512) == (512, 4)
     assert _triton_block_and_warps(128) == (128, 2)
 

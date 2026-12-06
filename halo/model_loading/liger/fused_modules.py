@@ -13,10 +13,16 @@ from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.fused_rms_norm import (
+    fused_rms_norm,
+    should_use_fused_rms_norm,
+    warm_model_rms_norm_kernels,
+)
 from halo.kernels.rotary import resolve_fused_rope
 from halo.model_loading.liger.cross_entropy import build_composite_lce_forward, build_lce_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
 # instead of stacking subclasses.
@@ -77,16 +83,28 @@ def _norm_epsilon(module: nn.Module) -> float:
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-    """``x * rsqrt(mean(x²) + eps) * w`` through torch's fused kernel. Gemma mode multiplies the weight inside it in
-    fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
+    """``x * rsqrt(mean(x²) + eps) * w`` through the high-occupancy Blackwell Triton kernel on CUDA
+    (``HALO_BLACKWELL_RMS_NORM``) and torch's ``F.rms_norm`` on CPU or when disabled. Gemma mode multiplies
+    the weight in fp32; llama mode casts the normalized activations back first and multiplies in the activation dtype."""
     weight = self.weight if getattr(self, "with_scale", True) else None
-    shape, eps = (hidden_states.shape[-1],), _norm_epsilon(self)
+    eps = _norm_epsilon(self)
+    if should_use_fused_rms_norm(hidden_states, weight):
+        return fused_rms_norm(
+            hidden_states,
+            weight,
+            eps=eps,
+            casting_mode=self.native_rms_casting_mode,
+        )
+    shape = (hidden_states.shape[-1],)
     if self.native_rms_casting_mode == "llama":
         normed = torch.nn.functional.rms_norm(hidden_states, shape, None, eps)
         return normed if weight is None else weight * normed
     if weight is not None and weight.dtype != hidden_states.dtype:
         return torch.nn.functional.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
     return torch.nn.functional.rms_norm(hidden_states, shape, weight, eps)
+
+
+register_kernel_warmup(warm_model_rms_norm_kernels)
 
 
 def _native_rms_norm_class(original: type, *, casting_mode: str) -> type:

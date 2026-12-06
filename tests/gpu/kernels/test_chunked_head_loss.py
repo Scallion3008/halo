@@ -204,6 +204,20 @@ def run(_ctx):
             return_predicted=True,
         )
     )
+    # bf16 softcap (exercises tuned BLOCK_V=2048, num_warps=4 softcap path)
+    checks.update(
+        _check_kernel_parity(
+            "even_v_bf16_softcap",
+            n_rows=192,
+            hidden_size=128,
+            vocab_size=16384,
+            dtype=torch.bfloat16,
+            chunk_rows=64,
+            grad_scale=1.0,
+            softcap=30.0,
+            return_predicted=True,
+        )
+    )
     checks.update(_check_fused_causal_lm_routing())
     checks.update(_check_warmup())
     return {"checks": checks}

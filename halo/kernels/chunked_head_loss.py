@@ -14,27 +14,28 @@ from triton.language.extra.libdevice import tanh
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # Target byte budget for the working [chunk_rows, V] logits/dlogits buffer (1 GiB -> 2048 rows at V=262k bf16).
+# Cap at 3072 (= 16 * 192) so Blackwell 192-row 2-CTA GEMM tiles avoid M-quantization and the 1.51-wave cliff at 4096.
 _CHUNK_BYTES = 1024 * 1024 * 1024
 _MIN_CHUNK_ROWS = 512
-_MAX_CHUNK_ROWS = 4096
+_MAX_CHUNK_ROWS = 3072
 _CHUNK_ALIGN = 128
-_MAX_BLOCK_V = 8192
+_MAX_BLOCK_V = 4096
+_MAX_SOFTCAP_BLOCK_V = 2048
 _SCALE_BLOCK_SIZE = 8192
 _SCALE_MAX_BLOCKS = 2048
 _TENSOR_CORE_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def head_ce_chunk_rows(vocab_size: int, dtype: torch.dtype) -> int:
-    """Coarse row chunk size keeping the ``[chunk_rows, V]`` working buffer near 1 GiB and 128-aligned for GEMMs."""
+    """Coarse row chunk size keeping the ``[chunk_rows, V]`` working buffer <= 1 GiB and 128-aligned for GEMMs."""
     raw_rows = _CHUNK_BYTES // max(vocab_size * dtype.itemsize, 1)
     aligned = (raw_rows // _CHUNK_ALIGN) * _CHUNK_ALIGN
     return max(_MIN_CHUNK_ROWS, min(_MAX_CHUNK_ROWS, aligned))
 
 
-def _triton_block_and_warps(n_cols: int) -> tuple[int, int]:
-    block_v = min(_MAX_BLOCK_V, triton.next_power_of_2(max(n_cols, 16)))
-    if block_v >= 2048:
-        return block_v, 8
+def _triton_block_and_warps(n_cols: int, *, has_softcap: bool = False) -> tuple[int, int]:
+    cap = _MAX_SOFTCAP_BLOCK_V if has_softcap else _MAX_BLOCK_V
+    block_v = min(cap, triton.next_power_of_2(max(n_cols, 16)))
     if block_v >= 512:
         return block_v, 4
     return block_v, 2
@@ -85,10 +86,11 @@ def _scale_inplace_if_needed(tensor: torch.Tensor, scale: torch.Tensor) -> None:
     )
 
 
-# ``n_rows`` and ``n_cols`` vary across chunks and vocabularies; unaligned target slices (``labels[:, 1:]``) share
-# one compiled binary instead of recompiling per alignment.
+# ``n_rows`` varies across chunks while ``n_cols`` stays out of ``do_not_specialize`` so Triton specializes
+# divisibility-by-16 and emits 128-bit vectorized loads/stores (one binary covers every 16-aligned vocab);
+# unaligned target slices (``labels[:, 1:]``) share one compiled binary instead of recompiling per alignment.
 @triton.jit(
-    do_not_specialize=["n_rows", "n_cols"],
+    do_not_specialize=["n_rows"],
     do_not_specialize_on_alignment=["targets_ptr", "losses_ptr"],
 )
 def _softcap_ce_fwd_bwd_kernel(
@@ -116,7 +118,7 @@ def _softcap_ce_fwd_bwd_kernel(
     # int64, as n_rows * n_cols can exceed 2**31 on large vocabularies.
     row = tl.program_id(0).to(tl.int64)
     target = tl.load(targets_ptr + row).to(tl.int64)
-    row_offset = row * n_cols
+    row_ptr = logits_ptr + row * n_cols
 
     if target == ignore_index:
         tl.store(losses_ptr + row, tl.full([], 0.0, tl.float32))
@@ -127,9 +129,9 @@ def _softcap_ce_fwd_bwd_kernel(
             for col_start in range(0, n_cols, BLOCK_V):
                 cols = col_start + tl.arange(0, BLOCK_V)
                 if EVEN_V:
-                    tl.store(logits_ptr + row_offset + cols, zeros)
+                    tl.store(row_ptr + cols, zeros)
                 else:
-                    tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < n_cols)
+                    tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
     else:
         m_i = tl.full([], float("-inf"), tl.float32)
         d_i = tl.full([], 0.0, tl.float32)
@@ -137,12 +139,12 @@ def _softcap_ce_fwd_bwd_kernel(
         for col_start in range(0, n_cols, BLOCK_V):
             cols = (col_start + tl.arange(0, BLOCK_V)).to(tl.int32)
             if EVEN_V:
-                x = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                x = tl.load(row_ptr + cols).to(tl.float32)
                 if HAS_BIAS:
                     x = x + tl.load(bias_ptr + cols).to(tl.float32)
             else:
                 col_mask = cols < n_cols
-                x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
+                x = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
                 if HAS_BIAS:
                     x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
             if HAS_LOGIT_SCALE:
@@ -166,7 +168,7 @@ def _softcap_ce_fwd_bwd_kernel(
             m_i = m_new
 
         lse = m_i + tl.log(d_i)
-        target_val = tl.load(logits_ptr + row_offset + target).to(tl.float32)
+        target_val = tl.load(row_ptr + target).to(tl.float32)
         if HAS_BIAS:
             target_val = target_val + tl.load(bias_ptr + target).to(tl.float32)
         if HAS_LOGIT_SCALE:
@@ -186,9 +188,9 @@ def _softcap_ce_fwd_bwd_kernel(
                 for col_start in range(0, n_cols, BLOCK_V):
                     cols = col_start + tl.arange(0, BLOCK_V)
                     if EVEN_V:
-                        tl.store(logits_ptr + row_offset + cols, zeros)
+                        tl.store(row_ptr + cols, zeros)
                     else:
-                        tl.store(logits_ptr + row_offset + cols, zeros, mask=cols < n_cols)
+                        tl.store(row_ptr + cols, zeros, mask=cols < n_cols)
             else:
                 target_i32 = target.to(tl.int32)
                 lse_log2 = lse * LOG2E
@@ -199,12 +201,12 @@ def _softcap_ce_fwd_bwd_kernel(
                 for col_start in range(0, n_cols, BLOCK_V):
                     cols = (col_start + tl.arange(0, BLOCK_V)).to(tl.int32)
                     if EVEN_V:
-                        x = tl.load(logits_ptr + row_offset + cols).to(tl.float32)
+                        x = tl.load(row_ptr + cols).to(tl.float32)
                         if HAS_BIAS:
                             x = x + tl.load(bias_ptr + cols).to(tl.float32)
                     else:
                         col_mask = cols < n_cols
-                        x = tl.load(logits_ptr + row_offset + cols, mask=col_mask, other=0.0).to(tl.float32)
+                        x = tl.load(row_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
                         if HAS_BIAS:
                             x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
                     if HAS_LOGIT_SCALE:
@@ -230,9 +232,9 @@ def _softcap_ce_fwd_bwd_kernel(
                         else:
                             grad = probs * grad_scale
                     if EVEN_V:
-                        tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty))
+                        tl.store(row_ptr + cols, grad.to(logits_ptr.dtype.element_ty))
                     else:
-                        tl.store(logits_ptr + row_offset + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
+                        tl.store(row_ptr + cols, grad.to(logits_ptr.dtype.element_ty), mask=col_mask)
 
 
 def _compute_inv_denom(
@@ -318,11 +320,11 @@ def _chunked_head_ce_cuda_forward(
         )
         logits_buf = torch.empty((min(n_rows, rows_per_chunk), vocab_size), device=device, dtype=compute_dtype)
 
-        block_v, num_warps = _triton_block_and_warps(vocab_size)
-        even_v = vocab_size % block_v == 0
         has_bias = b_compute is not None
         has_logit_scale = logit_scale is not None
         has_softcap = softcap is not None
+        block_v, num_warps = _triton_block_and_warps(vocab_size, has_softcap=has_softcap)
+        even_v = vocab_size % block_v == 0
         logit_scale_val = 1.0 if logit_scale is None else float(logit_scale)
         softcap_val = 1.0 if softcap is None else float(softcap)
         inv_softcap_val = 1.0 / softcap_val
@@ -637,7 +639,7 @@ def warm_chunked_head_ce_kernels(
     step pays mid-run JIT compilation stalls."""
     if device.type != "cuda" or vocab_size <= 0:
         return
-    block_v, num_warps = _triton_block_and_warps(vocab_size)
+    block_v, num_warps = _triton_block_and_warps(vocab_size, has_softcap=has_softcap)
     even_v = vocab_size % block_v == 0
     logits = torch.zeros((1, vocab_size), device=device, dtype=dtype)
     bias = torch.zeros((vocab_size,), device=device, dtype=dtype) if has_bias else None
