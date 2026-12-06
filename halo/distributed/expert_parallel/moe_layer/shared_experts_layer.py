@@ -6,6 +6,12 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.kernels.moe_router import (
+    fused_moe_router_enabled,
+    fused_sigmoid_topk_routing,
+    supports_fused_sigmoid_topk,
+    warm_sigmoid_topk_kernels,
+)
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -114,8 +120,68 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
 
+    def _resolve_selection_bias(self, ref: torch.Tensor) -> torch.Tensor | None:
+        """Combined native correction bias and transient balancing bias in fp32 for selection, or None when neither
+        applies; raises if a declared required native slot is missing, matching :meth:`_selection_scores`."""
+        target = self._native_balancing_target()
+        if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+            raise AttributeError(
+                f"{type(self).__name__} declares the balancing slot "
+                f"'{self._native_balancing_attr}' as the bias its own selection applies, but this "
+                f"instance carries no such tensor — the family renamed it upstream. Routing on would "
+                f"silently drop the pretrained correction bias. Fix the declaration, or override "
+                f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
+            )
+        native = getattr(*target) if target is not None else None
+        transient = self._transient_balancing_bias(ref)
+        if native is None and transient is None:
+            return None
+        if native is None:
+            return transient.detach().float()
+        if transient is None:
+            return native.detach().float()
+        return native.detach().float() + transient.detach().float()
+
+    def _can_use_fused_sigmoid_routing(self, tensor: torch.Tensor) -> bool:
+        """Whether plain top-k sigmoid routing can run on the fused Triton kernel."""
+        return (
+            tensor.is_cuda
+            and fused_moe_router_enabled()
+            and self.n_group == 1
+            and self._forced_topk_indices is None
+            and supports_fused_sigmoid_topk(self.num_experts, self.top_k)
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and type(self)._selection_scores is EPGroupLimitedMoELayerBase._selection_scores
+            and type(self)._group_limited_topk is EPGroupLimitedMoELayerBase._group_limited_topk
+            and type(self)._renormalize_topk_weights is EPGroupLimitedMoELayerBase._renormalize_topk_weights
+        )
+
+    def _warm_fused_router(self, device: torch.device, dtype: torch.dtype) -> None:
+        if (
+            device.type == "cuda"
+            and fused_moe_router_enabled()
+            and self.n_group == 1
+            and supports_fused_sigmoid_topk(self.num_experts, self.top_k)
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+        ):
+            warm_sigmoid_topk_kernels(self.num_experts, self.top_k, device=device, split_bf16=False)
+
+    def _warm_fused_down_unpermute(self, device: torch.device, dtype: torch.dtype) -> None:
+        super()._warm_fused_down_unpermute(device, dtype)
+        self._warm_fused_router(device, dtype)
+
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""
+        if self._can_use_fused_sigmoid_routing(router_logits):
+            bias = self._resolve_selection_bias(router_logits)
+            return fused_sigmoid_topk_routing(
+                router_logits,
+                bias,
+                top_k=self.top_k,
+                norm_topk_prob=self.norm_topk_prob,
+                scaling_factor=self.routed_scaling_factor,
+                eps=self._TOPK_WEIGHT_NORM_EPS,
+            )
         scores = self._routing_scores(router_logits)
         return self._group_limited_topk(self._selection_scores(scores), scores)
 
