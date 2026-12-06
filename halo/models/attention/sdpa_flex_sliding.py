@@ -7,13 +7,20 @@ from __future__ import annotations
 
 import functools
 import logging
-from collections.abc import Iterator
-from typing import NamedTuple
+from collections.abc import Callable, Iterator
+from typing import Any, NamedTuple
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
-from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
+from transformers.masking_utils import (
+    ALL_MASK_ATTENTION_FUNCTIONS,
+    _ignore_causal_mask_sdpa,
+    causal_mask_function,
+    is_tracing,
+    prepare_padding_mask,
+    sdpa_mask,
+)
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag, env_pinned, env_str
@@ -106,6 +113,7 @@ _KEY_INTERVALS_ATTR = "_flex_sliding_key_intervals"
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
 _WINDOW_DOCUMENTS_ATTR = "_flex_sliding_window_documents"
+_LAZY_BASE_LAYOUT_ATTR = "_flex_sliding_lazy_base_layout"
 # ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
 _CAUSAL_FROM_TOP_LEFT = 1
 _WIDE_HEAD_BACKENDS = frozenset({"auto", "cute", "triton", "legacy"})
@@ -131,6 +139,332 @@ class _DocumentLayout(NamedTuple):
     cu_seqlens: torch.Tensor
     max_len: int
     single_doc_per_row: bool
+
+
+class _CausalMaskSpec(NamedTuple):
+    sliding_window: int | None
+    packed_sequence_mask: torch.Tensor | None
+
+
+_LAZY_MASK_METADATA_FUNCS = frozenset(
+    {
+        torch.Tensor.shape.__get__,
+        torch.Tensor.dtype.__get__,
+        torch.Tensor.device.__get__,
+        torch.Tensor.ndim.__get__,
+        torch.Tensor.requires_grad.__get__,
+        torch.Tensor.requires_grad.__set__,
+        torch.Tensor.is_leaf.__get__,
+        torch.Tensor.grad_fn.__get__,
+        torch.Tensor.grad.__get__,
+        torch.Tensor.retains_grad.__get__,
+        torch.Tensor.layout.__get__,
+        torch.Tensor._version.__get__,
+        torch.Tensor.is_cuda.__get__,
+        torch.Tensor.is_cpu.__get__,
+        torch.Tensor.is_meta.__get__,
+        torch.Tensor.is_quantized.__get__,
+        torch.Tensor.is_sparse.__get__,
+        torch.Tensor.is_nested.__get__,
+        torch.Tensor.size,
+        torch.Tensor.dim,
+        torch.Tensor.numel,
+        torch.Tensor.nelement,
+        torch.Tensor.element_size,
+        torch.Tensor.get_device,
+        torch.Tensor.is_contiguous,
+        torch.Tensor.is_floating_point,
+        torch.Tensor.is_complex,
+        torch.Tensor.is_signed,
+        torch.Tensor.is_inference,
+        torch.Tensor.stride,
+        torch.Tensor.storage_offset,
+    }
+)
+
+
+def lazy_causal_mask_enabled() -> bool:
+    """Whether ``sdpa_flex_sliding`` represents pure causal, sliding-window, and packed-document masks lazily without
+    materializing the ``O(B * S^2)`` dense boolean tensor unless a fallback path needs it
+    (``HALO_LAZY_CAUSAL_MASK``, default on)."""
+    return env_flag("HALO_LAZY_CAUSAL_MASK", True)
+
+
+def _closure_var(fn: Callable, name: str) -> Any:
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is None or closure is None:
+        return None
+    try:
+        idx = code.co_freevars.index(name)
+    except ValueError:
+        return None
+    return closure[idx].cell_contents
+
+
+def _match_base_causal_mask(fn: Callable) -> tuple[bool, int | None]:
+    if fn is causal_mask_function:
+        return True, None
+    if getattr(fn, "__qualname__", None) == "and_masks.<locals>.and_mask":
+        fns = _closure_var(fn, "mask_functions")
+        if (
+            isinstance(fns, tuple)
+            and len(fns) == 2
+            and getattr(fns[0], "__qualname__", None) == "sliding_window_overlay.<locals>.inner_mask"
+            and fns[1] is causal_mask_function
+        ):
+            window = _closure_var(fns[0], "sliding_window")
+            if isinstance(window, int) and window >= 2:
+                return True, window
+    return False, None
+
+
+def _match_causal_mask_spec(fn: Callable) -> _CausalMaskSpec | None:
+    """Recognize the four standard causal mask functions emitted by ``transformers.masking_utils``: pure causal,
+    sliding-window causal, and their packed-document forms. Anything else (bidirectional, custom overlays,
+    ``block_sequence_ids``) returns ``None`` and keeps dense ``sdpa_mask``."""
+    matched, window = _match_base_causal_mask(fn)
+    if matched:
+        return _CausalMaskSpec(window, None)
+    if getattr(fn, "__qualname__", None) == "and_masks.<locals>.and_mask":
+        fns = _closure_var(fn, "mask_functions")
+        if isinstance(fns, tuple) and len(fns) == 2:
+            remapped, packed_fn = fns
+            if (
+                getattr(remapped, "__qualname__", None) == "remap_positions_for_packed_sequence.<locals>.inner_mask"
+                and getattr(packed_fn, "__qualname__", None) == "packed_sequence_mask_function.<locals>.inner_mask"
+            ):
+                inner = _closure_var(remapped, "mask_function")
+                psm = _closure_var(packed_fn, "packed_sequence_mask")
+                matched, window = _match_base_causal_mask(inner)
+                if matched and isinstance(psm, torch.Tensor):
+                    return _CausalMaskSpec(window, psm)
+    return None
+
+
+def _is_full_slice(key: Any, shape: tuple[int, ...]) -> bool:
+    if not isinstance(key, tuple):
+        key = (key,)
+    if len(key) > len(shape):
+        return False
+    for idx, size in zip(key, shape, strict=False):
+        if not isinstance(idx, slice):
+            return False
+        start, stop, step = idx.indices(size)
+        if start != 0 or stop != size or step != 1:
+            return False
+    return True
+
+
+def _unwrap_lazy_masks(obj: Any) -> Any:
+    if isinstance(obj, _LazyCausalMask):
+        return obj._materialize()
+    if isinstance(obj, tuple):
+        return tuple(_unwrap_lazy_masks(x) for x in obj)
+    if isinstance(obj, list):
+        return [_unwrap_lazy_masks(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _unwrap_lazy_masks(v) for k, v in obj.items()}
+    return obj
+
+
+def _materialize_mask(attention_mask: torch.Tensor | None) -> torch.Tensor | None:
+    return attention_mask._materialize() if isinstance(attention_mask, _LazyCausalMask) else attention_mask
+
+
+class _LazyCausalMask(torch.Tensor):
+    """Zero-materialization 4D boolean mask view for pure causal, sliding-window, and packed-document masks.
+
+    Backed by a 1-byte expanded tensor with exact ``(B, 1, S, S)`` shape, dtype, and device so CuTe, Triton, FA4, FA3,
+    FA2, FlexAttention, and varlen paths read document boundaries and key intervals in ``O(B * S)`` without allocating
+    ``O(B * S^2)`` bytes. Any fallback tensor op materializes the exact ``sdpa_mask`` output lazily on first access.
+    """
+
+    @staticmethod
+    def __new__(
+        cls,
+        *,
+        batch_size: int,
+        seq_len: int,
+        device: torch.device,
+        sliding_window: int | None,
+        packed_sequence_mask: torch.Tensor | None,
+        sdpa_kwargs: dict[str, Any],
+    ) -> _LazyCausalMask:
+        base = torch.empty(1, dtype=torch.bool, device=device).expand(batch_size, 1, seq_len, seq_len)
+        obj = torch.Tensor._make_subclass(cls, base, require_grad=False)
+        obj._lazy_shape = (batch_size, 1, seq_len, seq_len)
+        obj._sliding_window = sliding_window
+        obj._packed_sequence_mask = packed_sequence_mask
+        obj._sdpa_kwargs = sdpa_kwargs
+        obj._dense: torch.Tensor | None = None
+        return obj
+
+    def _materialize(self) -> torch.Tensor:
+        if self._dense is None:
+            self._dense = sdpa_mask(**self._sdpa_kwargs)
+        return self._dense
+
+    def __repr__(self) -> str:
+        return (
+            f"_LazyCausalMask(shape={self._lazy_shape}, device={self.device}, "
+            f"sliding_window={self._sliding_window}, packed={self._packed_sequence_mask is not None}, "
+            f"materialized={self._dense is not None})"
+        )
+
+    @classmethod
+    def __torch_function__(cls, func, types, args=(), kwargs=None):
+        if func in _LAZY_MASK_METADATA_FUNCS:
+            return super().__torch_function__(func, types, args, kwargs)
+        if func is torch.Tensor.detach and args and isinstance(args[0], _LazyCausalMask):
+            return args[0]
+        if (
+            func is torch.Tensor.__getitem__
+            and len(args) == 2
+            and isinstance(args[0], _LazyCausalMask)
+            and _is_full_slice(args[1], args[0]._lazy_shape)
+        ):
+            return args[0]
+        new_args = _unwrap_lazy_masks(args)
+        new_kwargs = _unwrap_lazy_masks(kwargs) if kwargs else {}
+        return func(*new_args, **new_kwargs)
+
+
+def sdpa_flex_sliding_mask(
+    batch_size: int,
+    q_length: int,
+    kv_length: int,
+    q_offset: int = 0,
+    kv_offset: int = 0,
+    mask_function: Callable = causal_mask_function,
+    attention_mask: torch.Tensor | None = None,
+    local_size: int | None = None,
+    allow_is_causal_skip: bool = True,
+    allow_is_bidirectional_skip: bool = False,
+    use_vmap: bool = False,
+    device: torch.device | str = "cpu",
+    **kwargs,
+) -> torch.Tensor | None:
+    """Mask interface for ``sdpa_flex_sliding``: avoids ``O(B * S^2)`` boolean mask allocation for unpadded causal,
+    sliding-window causal, and packed-document causal training batches while delegating every other pattern (padding,
+    KV-cache decoding, bidirectional, custom overlays) to :func:`sdpa_mask`."""
+    sdpa_kwargs = {
+        "batch_size": batch_size,
+        "q_length": q_length,
+        "kv_length": kv_length,
+        "q_offset": q_offset,
+        "kv_offset": kv_offset,
+        "mask_function": mask_function,
+        "attention_mask": attention_mask,
+        "local_size": local_size,
+        "allow_is_causal_skip": allow_is_causal_skip,
+        "allow_is_bidirectional_skip": allow_is_bidirectional_skip,
+        "use_vmap": use_vmap,
+        "device": device,
+        **kwargs,
+    }
+    if (
+        not lazy_causal_mask_enabled()
+        or use_vmap
+        or batch_size < 1
+        or q_length < 1
+        or q_length != kv_length
+        or isinstance(q_offset, torch.Tensor)
+        or isinstance(kv_offset, torch.Tensor)
+        or q_offset != 0
+        or kv_offset != 0
+        or torch.jit.is_tracing()
+        or torch.compiler.is_exporting()
+    ):
+        return sdpa_mask(**sdpa_kwargs)
+
+    spec = _match_causal_mask_spec(mask_function)
+    if spec is None or spec.sliding_window != local_size:
+        return sdpa_mask(**sdpa_kwargs)
+
+    padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
+    if allow_is_causal_skip and _ignore_causal_mask_sdpa(
+        padding_mask, q_length, kv_length, q_offset, kv_offset, local_size
+    ):
+        return None
+    if padding_mask is not None and (
+        is_tracing(padding_mask)
+        or padding_mask.ndim != 2
+        or padding_mask.shape != (batch_size, kv_length)
+        or not bool(padding_mask.all())
+    ):
+        return sdpa_mask(**sdpa_kwargs)
+
+    psm = spec.packed_sequence_mask
+    if psm is not None and (is_tracing(psm) or psm.ndim != 2 or psm.shape != (batch_size, q_length)):
+        return sdpa_mask(**sdpa_kwargs)
+
+    target_device = torch.device(device)
+    if psm is not None and psm.device != target_device:
+        psm = psm.to(target_device)
+
+    materialize_kwargs = {**sdpa_kwargs, "allow_is_causal_skip": False, "device": target_device}
+    return _LazyCausalMask(
+        batch_size=batch_size,
+        seq_len=q_length,
+        device=target_device,
+        sliding_window=spec.sliding_window,
+        packed_sequence_mask=psm,
+        sdpa_kwargs=materialize_kwargs,
+    )
+
+
+def _lazy_document_layout(mask: _LazyCausalMask, sliding_window: int | None = None) -> _DocumentLayout | None:
+    """Derive ``_DocumentLayout`` in ``O(B * S)`` from a ``_LazyCausalMask`` without materializing its dense tensor."""
+    batch, _, seq, _ = mask._lazy_shape
+    base_layout = getattr(mask, _LAZY_BASE_LAYOUT_ATTR, None)
+    if base_layout is None:
+        device = mask.device
+        psm = mask._packed_sequence_mask
+        if psm is None:
+            cu_seqlens = torch.arange(0, (batch + 1) * seq, seq, dtype=torch.int32, device=device)
+            base_layout = _DocumentLayout(cu_seqlens, seq, True)
+        else:
+            begins = torch.ones((batch, seq), dtype=torch.bool, device=device)
+            if seq > 1:
+                begins[:, 1:] = psm[:, 1:] != psm[:, :-1]
+            flat_starts = begins.view(-1).nonzero(as_tuple=False).squeeze(-1).to(torch.int32)
+            cu_seqlens = torch.cat([flat_starts, flat_starts.new_tensor([batch * seq])])
+            max_len = int(cu_seqlens.diff().max())
+            base_layout = _DocumentLayout(cu_seqlens, max_len, cu_seqlens.numel() == batch + 1)
+        setattr(mask, _LAZY_BASE_LAYOUT_ATTR, base_layout)
+
+    mask_w = mask._sliding_window
+    if mask_w == sliding_window:
+        return base_layout
+    eff_mask_w = None if (mask_w is None or base_layout.max_len <= mask_w) else mask_w
+    eff_req_w = None if (sliding_window is None or base_layout.max_len <= sliding_window) else sliding_window
+    return base_layout if eff_mask_w == eff_req_w else None
+
+
+def _lazy_row_key_intervals(mask: _LazyCausalMask) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Derive exact per-row ``(first, last)`` key intervals in ``O(B * S)`` for FlexAttention block-mask building."""
+    batch, _, seq, _ = mask._lazy_shape
+    device = mask.device
+    positions = torch.arange(seq, dtype=torch.int32, device=device)
+    window = mask._sliding_window
+    psm = mask._packed_sequence_mask
+    if psm is None:
+        first = (
+            torch.clamp_min(positions - (window - 1), 0)
+            if window is not None
+            else torch.zeros_like(positions)
+        )
+        return [(first, positions) for _ in range(batch)]
+    rows: list[tuple[torch.Tensor, torch.Tensor]] = []
+    for b in range(batch):
+        begins = torch.ones(seq, dtype=torch.bool, device=device)
+        if seq > 1:
+            begins[1:] = psm[b, 1:] != psm[b, :-1]
+        doc_start = torch.where(begins, positions, 0).cummax(dim=0).values
+        first = torch.maximum(doc_start, positions - (window - 1)) if window is not None else doc_start
+        rows.append((first, positions))
+    return rows
 
 
 def _wide_head_attn_backend() -> str:
@@ -262,6 +596,10 @@ def _row_key_intervals(attention_mask: torch.Tensor) -> list[tuple[torch.Tensor,
     cached = getattr(attention_mask, _KEY_INTERVALS_ATTR, None)
     if cached is not None:
         return cached or None
+    if isinstance(attention_mask, _LazyCausalMask):
+        rows = _lazy_row_key_intervals(attention_mask)
+        setattr(attention_mask, _KEY_INTERVALS_ATTR, rows)
+        return rows
     rows: list[tuple[torch.Tensor, torch.Tensor]] = []
     for row in attention_mask.to(torch.bool):
         intervals = key_intervals(row[0])
@@ -291,6 +629,8 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
 def _causal_document_layout(attention_mask: torch.Tensor, sliding_window: int | None = None) -> _DocumentLayout | None:
     """Document boundaries when each query attends causally within its own document (optionally bounded by
     ``sliding_window``), or ``None`` for any other mask. Cached per ``sliding_window`` on the mask tensor."""
+    if isinstance(attention_mask, _LazyCausalMask):
+        return _lazy_document_layout(attention_mask, sliding_window)
     cache = getattr(attention_mask, _DOCUMENTS_ATTR, None)
     if cache is None:
         cache = {}
@@ -343,6 +683,9 @@ def sliding_documents(attention_mask: torch.Tensor, window: int) -> tuple[torch.
     """``(cu_seqlens, max_len)`` when each query attends exactly the last ``window`` keys of its own document, up to
     itself (FlashAttention's causal ``window_size=(window - 1, 0)`` over those documents); ``None`` for any other mask.
     Built once per mask tensor, which every sliding layer of a forward shares."""
+    if isinstance(attention_mask, _LazyCausalMask):
+        layout = _lazy_document_layout(attention_mask, window) if window >= 1 else None
+        return None if layout is None else (layout.cu_seqlens, layout.max_len)
     if hasattr(attention_mask, _WINDOW_DOCUMENTS_ATTR):
         return getattr(attention_mask, _WINDOW_DOCUMENTS_ATTR)
     batch, _, seq, kv_len = attention_mask.shape
@@ -1205,7 +1548,7 @@ def flex_sliding_attention(
                     )
 
     if mem_efficient_only and matmul_within_budget:
-        return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
+        return _matmul_global_attention(query, key, value, _materialize_mask(attention_mask), scale, causal), None
     if (
         eligible
         and query.shape[0] * query.shape[-2] >= FA3_SLIDING_MIN_ROWS
@@ -1226,14 +1569,22 @@ def flex_sliding_attention(
         if documents is not None:
             return _varlen_causal_attention(query, key, value, documents, scale), None
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
-        module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
+        module,
+        query,
+        key,
+        value,
+        _materialize_mask(attention_mask),
+        dropout=dropout,
+        scaling=scaling,
+        is_causal=is_causal,
+        **kwargs,
     )
 
 
 def register_flex_sliding_attention() -> str:
     if SDPA_FLEX_SLIDING not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_attention)
-        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
+        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_flex_sliding_mask)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
             "documents) on compiled block-sparse FlexAttention, sliding windows on FA3 on Hopper, mem-efficient-only "
