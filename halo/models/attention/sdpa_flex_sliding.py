@@ -9,13 +9,15 @@ import logging
 from typing import NamedTuple
 
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_pinned, env_str
 from halo.hardware import is_blackwell_gpu
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.kernels.split_head_attention import (
     SUPPORTED_DTYPES as SPLIT_HEAD_DTYPES,
 )
@@ -25,12 +27,19 @@ from halo.kernels.split_head_attention import (
     warm_split_head_kernels,
 )
 from halo.log import warn_once
+from halo.models.attention.backend_setup import (
+    FA4_BWD_PACK_GQA_ENV,
+    WARMUP_MIN_SEQ_LEN,
+    _FA4_QUERY_TILE_ROWS,
+    _fa4_bwd_pack_gqa_choices,
+)
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_attention_deterministic,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
@@ -77,6 +86,8 @@ _DOCUMENTS_ATTR = "_flex_sliding_documents"
 _CAUSAL_FROM_TOP_LEFT = 1
 _WIDE_HEAD_BACKENDS = frozenset({"triton", "legacy"})
 _SLIDING_BACKENDS = frozenset({"auto", "flex", "triton", "fa2"})
+# Head widths served by FA4's SM100 windowless causal CuTe kernel when ``seq_len <= sliding_window``.
+_FA4_SHORT_CAUSAL_HEAD_DIMS = frozenset({128, 256})
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -132,6 +143,20 @@ def _fa2_available() -> bool:
     except ImportError:
         return False
     return flash_attn_func is not None and flash_attn_varlen_func is not None
+
+
+@functools.lru_cache(maxsize=1)
+def _fa4_func():
+    try:
+        ensure_fa4_kernel_cache_env()
+        from flash_attn.cute import flash_attn_func  # noqa: PLC0415 - optional dependency
+    except ImportError:
+        return None
+    return flash_attn_func
+
+
+def _fa4_available() -> bool:
+    return _fa4_func() is not None
 
 
 def _effective_sliding_backend(head_dim: int) -> str:
@@ -332,12 +357,14 @@ def _fa2_sliding_attention(
     window_size: int | None,
     cu_seqlens: torch.Tensor | None,
     max_seqlen: int | None,
+    deterministic: bool | None = None,
 ) -> torch.Tensor:
     """FA2 dense or varlen causal sliding-window attention for ``[B, H, S, D]`` inputs, returning ``[B, S, H, D]``."""
     from flash_attn import flash_attn_func, flash_attn_varlen_func  # noqa: PLC0415 - optional dependency
 
     window = (window_size - 1, 0) if window_size else (-1, -1)
-    deterministic = torch.are_deterministic_algorithms_enabled()
+    if deterministic is None:
+        deterministic = torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
     q_bshd, k_bshd, v_bshd = (
         t if t.stride(-1) == 1 else t.contiguous()
         for t in (query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
@@ -371,6 +398,148 @@ def _fa2_sliding_attention(
             deterministic=deterministic,
         )
         return out.view(batch, seq, heads, dim)
+
+
+def _fa4_short_causal_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """FA4 dense windowless causal attention for ``[B, H, S, D]`` inputs, returning ``[B, S, H, D]``."""
+    flash_attn_func = _fa4_func()
+    q_bshd, k_bshd, v_bshd = (
+        t if t.stride(-1) == 1 else t.contiguous()
+        for t in (query.transpose(1, 2), key.transpose(1, 2), value.transpose(1, 2))
+    )
+    with torch.autocast(query.device.type, enabled=False):
+        out = flash_attn_func(
+            q_bshd,
+            k_bshd,
+            v_bshd,
+            softmax_scale=scale,
+            causal=True,
+            deterministic=False,
+        )
+    return out[0] if isinstance(out, tuple) else out
+
+
+def _sdpa_flash_causal_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    scale: float,
+) -> torch.Tensor:
+    """Local FlashAttention SDPA with native GQA (bypassing wide-head process-global mem-efficient pin) for
+    ``[B, H, S, D]`` inputs, returning ``[B, S, H, D]``."""
+    with torch.autocast(query.device.type, enabled=False), sdpa_kernel([SDPBackend.FLASH_ATTENTION]):
+        out = torch.nn.functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=None,
+            is_causal=True,
+            scale=scale,
+            enable_gqa=query.shape[1] != key.shape[1],
+        )
+    return out.transpose(1, 2).contiguous()
+
+
+def _try_short_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    *,
+    attention_mask: torch.Tensor | None,
+    scale: float,
+    causal: bool,
+    sliding_window: int,
+) -> torch.Tensor | None:
+    """Fast causal / document-causal path for sliding-window calls with ``seq_len <= sliding_window``.
+
+    Every query sits within ``sliding_window`` of key 0, so the window masks no causal key and pure causal / varlen
+    FlashAttention computes the exact same result without hitting the process-global mem-efficient SDPA pin.
+    """
+    q_in, k_in, v_in = to_autocast_dtype(query, key, value)
+    if q_in.dtype not in SPLIT_HEAD_DTYPES:
+        return None
+    head_dim = q_in.shape[-1]
+    q_heads, kv_heads = q_in.shape[1], k_in.shape[1]
+    if kv_heads < 1 or q_heads % kv_heads != 0:
+        return None
+    resolved = _causal_or_varlen_layout(q_in, k_in, attention_mask, causal, sliding_window)
+    if resolved is None:
+        return None
+    _, cu_seqlens, max_len = resolved
+    backend = _sliding_attn_backend()
+
+    if backend == "triton":
+        if split_head_unsupported(q_in.dtype, q_in.device, head_dim, q_heads, kv_heads) is None:
+            with torch.autocast(q_in.device.type, enabled=False):
+                return split_head_attention(
+                    q_in,
+                    k_in,
+                    v_in,
+                    scale=scale,
+                    window_size=None,
+                    cu_seqlens=cu_seqlens,
+                    max_seqlen=max_len if cu_seqlens is not None else None,
+                )
+        return None
+
+    if backend == "flex":
+        return None
+
+    deterministic = torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
+    if cu_seqlens is None:
+        if (
+            backend == "auto"
+            and is_blackwell_gpu()
+            and not deterministic
+            and head_dim in _FA4_SHORT_CAUSAL_HEAD_DIMS
+            and _fa4_available()
+        ):
+            return _fa4_short_causal_attention(q_in, k_in, v_in, scale=scale)
+        if _fa2_available() and head_dim % 8 == 0:
+            return _fa2_sliding_attention(
+                q_in,
+                k_in,
+                v_in,
+                scale=scale,
+                window_size=None,
+                cu_seqlens=None,
+                max_seqlen=None,
+                deterministic=deterministic,
+            )
+        if backend == "auto" and head_dim % 8 == 0:
+            return _sdpa_flash_causal_attention(q_in, k_in, v_in, scale=scale)
+        return None
+
+    if _fa2_available() and head_dim % 8 == 0:
+        return _fa2_sliding_attention(
+            q_in,
+            k_in,
+            v_in,
+            scale=scale,
+            window_size=None,
+            cu_seqlens=cu_seqlens,
+            max_seqlen=max_len,
+            deterministic=deterministic,
+        )
+    if backend == "auto" and split_head_unsupported(q_in.dtype, q_in.device, head_dim, q_heads, kv_heads) is None:
+        with torch.autocast(q_in.device.type, enabled=False):
+            return split_head_attention(
+                q_in,
+                k_in,
+                v_in,
+                scale=scale,
+                window_size=None,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_len,
+            )
+    return None
 
 
 class _Fp32ScoreMatmul(torch.autograd.Function):
@@ -650,6 +819,26 @@ def flex_sliding_attention(
     if (
         eligible
         and sliding_window is not None
+        and query.shape[-2] <= sliding_window
+        and same_shape_self
+        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.device.type == "cuda"
+    ):
+        out = _try_short_sliding_attention(
+            query,
+            key,
+            value,
+            attention_mask=attention_mask,
+            scale=scale,
+            causal=causal,
+            sliding_window=sliding_window,
+        )
+        if out is not None:
+            return out, None
+
+    if (
+        eligible
+        and sliding_window is not None
         and query.shape[-2] > sliding_window
         and same_shape_self
         and query.shape[-1] <= FLASH_MAX_HEAD_DIM
@@ -782,18 +971,78 @@ def split_head_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     return calls
 
 
+def fa4_short_causal_calls(model: torch.nn.Module) -> set[AttentionCall]:
+    """The sliding-window calls whose windowless FA4 kernel the warm-up compiles for ``seq_len <= window``."""
+    if (
+        _sliding_attn_backend() != "auto"
+        or not is_blackwell_gpu()
+        or not _fa4_available()
+        or torch.are_deterministic_algorithms_enabled()
+        or flash_attention_deterministic()
+    ):
+        return set()
+    return {
+        call
+        for call in attention_calls(model)
+        if call.window is not None
+        and call.softcap is None
+        and call.head_dim == call.v_head_dim
+        and call.head_dim in _FA4_SHORT_CAUSAL_HEAD_DIMS
+        and call.kv_heads >= 1
+        and call.heads % call.kv_heads == 0
+    }
+
+
+def _warm_fa4_short_causal_kernels(
+    calls: set[AttentionCall], *, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Warm FA4's windowless dense causal kernels for short sliding calls, covering forward-only, training across
+    ``FLASH_ATTENTION_BWD_PACK_GQA`` choices, and single-tile rows so no rank JIT-compiles mid-run."""
+    try:
+        pack_choices = _fa4_bwd_pack_gqa_choices()
+        geometries: dict[tuple[int, int, int, float | None], int] = {}
+        for call in sorted(calls, key=str):
+            key = (call.heads, call.kv_heads, call.head_dim, call.scaling)
+            geometries[key] = max(geometries.get(key, 0), call.window or WARMUP_MIN_SEQ_LEN)
+        warmed = 0
+        for (heads, kv_heads, head_dim, scaling), max_window in geometries.items():
+            scale = head_dim**-0.5 if scaling is None else scaling
+            lengths = sorted({min(max_window, WARMUP_MIN_SEQ_LEN), min(max_window, _FA4_QUERY_TILE_ROWS)})
+            for length in lengths:
+                q = torch.randn(1, heads, length, head_dim, device=device, dtype=dtype)
+                k = torch.randn(1, kv_heads, length, head_dim, device=device, dtype=dtype)
+                v = torch.randn(1, kv_heads, length, head_dim, device=device, dtype=dtype)
+                with torch.no_grad():
+                    _fa4_short_causal_attention(q, k, v, scale=scale)
+                q, k, v = (t.requires_grad_() for t in (q, k, v))
+                for choice in pack_choices:
+                    with env_pinned(FA4_BWD_PACK_GQA_ENV, choice):
+                        out = _fa4_short_causal_attention(q, k, v, scale=scale)
+                        out.sum().backward()
+                warmed += 1
+        if warmed:
+            torch.cuda.synchronize()
+            logger.info(
+                f"Compiled the {SDPA_FLEX_SLIDING} FA4 short-causal kernels of {len(geometries)} geometry(s) "
+                f"(dtype={dtype}, bwd_pack_gqa={pack_choices}, lengths={warmed})"
+            )
+    except Exception as e:
+        logger.warning(f"FA4 short-causal kernel warmup skipped (non-fatal): {type(e).__name__}: {e}")
+
+
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call and the Triton binaries of each wide-head or
-    Triton-served sliding call, so no rank compiles mid-run, and record the deterministic mode FlexAttention compiled
-    under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call and the Triton / FA4 short-causal binaries of
+    each served call, so no rank compiles mid-run, and record the deterministic mode FlexAttention compiled under.
+    Rank-local; the caller fences it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
     triton_calls = split_head_attention_calls(model)
-    if not calls and not triton_calls:
+    fa4_calls = fa4_short_causal_calls(model)
+    if not calls and not triton_calls and not fa4_calls:
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
@@ -831,6 +1080,8 @@ def warm_flex_sliding_kernels(
                 warmed += 1
         if warmed:
             logger.info(f"Compiled the {SDPA_FLEX_SLIDING} Triton split-head kernels of {warmed} call(s)")
+    if fa4_calls and device.type == "cuda" and dtype in SPLIT_HEAD_DTYPES:
+        _warm_fa4_short_causal_kernels(fa4_calls, dtype=dtype, device=device)
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:
