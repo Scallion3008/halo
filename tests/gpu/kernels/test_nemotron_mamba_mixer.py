@@ -4,10 +4,12 @@ here: documents equal themselves alone, each GC mode equals no GC, the grouped b
 stays under its per-token memory bar."""
 
 import functools
+import os
 import statistics
 import time
 
 import torch
+from peft import LoraConfig, get_peft_model
 from torch.utils.checkpoint import checkpoint
 from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
@@ -173,6 +175,50 @@ def _loss_and_grads(
     return loss.detach(), {name: param.grad.clone() for name, param in block.named_parameters()}
 
 
+def test_fused_conv_ssd_matches_unfused_and_lora(device: torch.device) -> None:
+    """Fused conv1d+SSD path eliminates SplitWithSizesBackward0 and matches unfused gradients with seq_idx and LoRA."""
+    lengths = _DOCUMENTS["skewed"]
+    seq_idx = _seq_idx(lengths, device)
+    hidden0 = _hidden(sum(lengths), device)
+
+    def run_block(fused: bool, with_lora: bool):
+        block = _block(device)
+        if with_lora:
+            block = get_peft_model(block, LoraConfig(r=4, target_modules=["in_proj", "out_proj"]))
+            with torch.no_grad():
+                for name, param in block.named_parameters():
+                    if "lora_B" in name:
+                        param.normal_(std=0.05)
+        hidden = hidden0.clone().requires_grad_(True)
+        prev = os.environ.get("HALO_NEMOTRON_FUSED_CONV_SSD")
+        os.environ["HALO_NEMOTRON_FUSED_CONV_SSD"] = "1" if fused else "0"
+        try:
+            out = block(hidden, seq_idx=seq_idx)
+            names = _graph_names(out)
+            loss = out.float().pow(2).mean()
+            loss.backward()
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_NEMOTRON_FUSED_CONV_SSD", None)
+            else:
+                os.environ["HALO_NEMOTRON_FUSED_CONV_SSD"] = prev
+        grads = {name: param.grad.clone() for name, param in block.named_parameters() if param.grad is not None}
+        return out.detach(), hidden.grad.clone(), grads, names
+
+    for with_lora in (False, True):
+        out_unfused, dx_unfused, grads_unfused, names_unfused = run_block(False, with_lora)
+        out_fused, dx_fused, grads_fused, names_fused = run_block(True, with_lora)
+        assert "SplitWithSizesBackward0" in names_unfused, sorted(names_unfused)
+        assert "SplitWithSizesBackward0" not in names_fused, sorted(names_fused)
+        assert any("CausalConv1d" in name for name in names_fused), sorted(names_fused)
+        assert fro_rel_err(out_fused, out_unfused) <= 1e-3
+        assert fro_rel_err(dx_fused, dx_unfused) <= 2e-3
+        assert grads_fused.keys() == grads_unfused.keys()
+        for name, expected in grads_unfused.items():
+            rel = fro_rel_err(grads_fused[name], expected)
+            assert rel <= 2e-3, f"lora={with_lora} {name}: rel={rel:.3e}"
+
+
 def test_every_gc_mode_equals_no_gc(
     device: torch.device, use_reentrant: bool, lengths: tuple[int, ...] | None
 ) -> None:
@@ -239,6 +285,11 @@ def run(ctx):
     )
     record_check(
         checks, "the_grouped_body_equals_upstreams", lambda: test_the_grouped_body_equals_upstreams(device, stock_scan)
+    )
+    record_check(
+        checks,
+        "fused_conv_ssd_matches_unfused_and_lora",
+        lambda: test_fused_conv_ssd_matches_unfused_and_lora(device),
     )
     for use_reentrant in (True, False):
         for name, lengths in (("whole_row", None), ("documents", _DOCUMENTS["even"])):
