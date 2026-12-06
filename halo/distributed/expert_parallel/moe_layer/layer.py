@@ -13,6 +13,13 @@ from typing import ClassVar
 import torch
 import torch.nn as nn
 
+try:
+    import triton
+    import triton.language as tl
+except ImportError:  # pragma: no cover — CPU-only environments without triton
+    triton = None
+    tl = None
+
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.deepep.dispatcher import DeepEPDispatcher
 from halo.distributed.expert_parallel.moe_layer.balancing_bias import EPBalancingBiasMixin
@@ -24,6 +31,7 @@ from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
 from halo.env import env_flag
 from halo.hardware import current_device
+from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -31,6 +39,133 @@ logger = logging.getLogger(__name__)
 
 # Per-device side stream for overlapping shared/dense MLPs with DeepEP dispatch/combine.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_STRIDED_ADD_BLOCK_C = 1024
+_STRIDED_ADD_ROWS = 4
+_STRIDED_ADD_ALIGN_ELEMS = 8
+_warmed_strided_add: set[tuple[int, int, int, torch.dtype]] = set()
+
+if triton is not None:
+
+    @triton.jit(do_not_specialize=["n_rows", "row_stride"])
+    def _strided_add_kernel(
+        a_ptr,
+        b_ptr,
+        out_ptr,
+        n_rows,
+        hidden,
+        row_stride,
+        ALIGNED_STRIDE: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+        ROWS: tl.constexpr,
+    ):
+        row0 = tl.program_id(0).to(tl.int64) * ROWS
+        cols = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        col_mask = cols < hidden
+        hidden_i64 = hidden.to(tl.int64)
+        row_stride_i64 = row_stride.to(tl.int64)
+        if ALIGNED_STRIDE:
+            stride_units = row_stride_i64 // 8
+            hidden_units = hidden_i64 // 8
+        for r in tl.static_range(ROWS):
+            row = row0 + r
+            row_valid = row < n_rows
+            if ALIGNED_STRIDE:
+                a_row_off = (row * stride_units) * 8
+                b_row_off = (row * hidden_units) * 8
+            else:
+                a_row_off = row * row_stride_i64
+                b_row_off = row * hidden_i64
+            mask = row_valid & col_mask
+            a = tl.load(a_ptr + a_row_off + cols, mask=mask)
+            b = tl.load(b_ptr + b_row_off + cols, mask=mask)
+            tl.store(out_ptr + b_row_off + cols, (a.to(tl.float32) + b.to(tl.float32)).to(a.dtype), mask=mask)
+
+
+def _row_strided_layout(t: torch.Tensor) -> tuple[int, int, int] | None:
+    """Return ``(n_rows, hidden, row_stride)`` if ``t`` is a non-contiguous row-strided view whose outer dimensions
+    flatten cleanly over ``row_stride`` (e.g. a wire-padded DeepEP combine slice); else ``None``."""
+    if t.is_contiguous() or t.ndim < 2 or t.stride(-1) != 1:
+        return None
+    hidden = t.shape[-1]
+    row_stride = t.stride(-2)
+    expected = row_stride
+    n_rows = t.shape[-2]
+    for dim in range(t.ndim - 3, -1, -1):
+        size = t.shape[dim]
+        if size > 1:
+            expected *= t.shape[dim + 1]
+            if t.stride(dim) != expected:
+                return None
+        n_rows *= size
+    return n_rows, hidden, row_stride
+
+
+def _launch_strided_add(a: torch.Tensor, b: torch.Tensor, n_rows: int, hidden: int, row_stride: int) -> torch.Tensor:
+    out = torch.empty_like(b)
+    if n_rows > 0:
+        aligned = (row_stride % _STRIDED_ADD_ALIGN_ELEMS == 0) and (hidden % _STRIDED_ADD_ALIGN_ELEMS == 0)
+        grid = (triton.cdiv(n_rows, _STRIDED_ADD_ROWS), triton.cdiv(hidden, _STRIDED_ADD_BLOCK_C))
+        _strided_add_kernel[grid](
+            a,
+            b,
+            out,
+            n_rows,
+            hidden,
+            row_stride,
+            ALIGNED_STRIDE=aligned,
+            BLOCK_C=_STRIDED_ADD_BLOCK_C,
+            ROWS=_STRIDED_ADD_ROWS,
+            num_warps=4,
+        )
+    return out
+
+
+class _StridedAddFunction(torch.autograd.Function):
+    """Vectorized ``a + b`` where ``a`` is row-strided and ``b`` is contiguous; backward is identity."""
+
+    @staticmethod
+    def forward(ctx, a: torch.Tensor, b: torch.Tensor, n_rows: int, hidden: int, row_stride: int) -> torch.Tensor:
+        return _launch_strided_add(a, b, n_rows, hidden, row_stride)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        return grad_out, grad_out, None, None, None
+
+
+def _add_routed_shared(routed: torch.Tensor, shared: torch.Tensor) -> torch.Tensor:
+    """Add a wire-padded row-strided ``routed`` tensor and contiguous ``shared`` tensor using 128-bit vector loads,
+    avoiding PyTorch's 4-element unvectorized ``elementwise_kernel`` fallback on strided views."""
+    if (
+        triton is not None
+        and routed.is_cuda
+        and shared.is_cuda
+        and shared.is_contiguous()
+        and routed.shape == shared.shape
+        and routed.dtype == shared.dtype
+        and routed.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and not torch.compiler.is_compiling()
+    ):
+        layout = _row_strided_layout(routed)
+        if layout is not None:
+            n_rows, hidden, row_stride = layout
+            return _StridedAddFunction.apply(routed, shared, n_rows, hidden, row_stride)
+    return routed + shared
+
+
+def _warm_strided_add(hidden: int, padded_hidden: int, device: torch.device, dtype: torch.dtype) -> None:
+    """Precompile :func:`_strided_add_kernel` before the first DeepEP dispatch so no JIT runs inside the EP span."""
+    if triton is None or device.type != "cuda" or padded_hidden <= hidden:
+        return
+    if dtype not in (torch.bfloat16, torch.float16, torch.float32):
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (dev_idx, hidden, padded_hidden, dtype)
+    if key in _warmed_strided_add:
+        return
+    wide = torch.zeros((16, padded_hidden), device=device, dtype=dtype)
+    rhs = torch.zeros((16, hidden), device=device, dtype=dtype)
+    _launch_strided_add(wide[:, :hidden], rhs, 16, hidden, padded_hidden)
+    _warmed_strided_add.add(key)
 
 
 def shared_overlap_enabled() -> bool:
@@ -126,12 +261,14 @@ def run_with_side_stream(
     current = torch.cuda.current_stream(device)
     # Applied on ``current`` so ``_SideStreamFork.backward`` runs on ``current`` and joins ``side`` back to it.
     forked = _SideStreamFork.apply(side, current, x, *extra_side_inputs)
+    main_out = main_fn()
+    # Enqueue ``side_fn`` after ``main_fn`` so its full-SM GEMMs do not stall ``dispatch``'s leading pad/all-to-all
+    # under ``CUDA_DEVICE_MAX_CONNECTIONS=1``; instead it runs concurrently with ``combine_impl``, which is async on
+    # CPU and longer than ``dispatch_impl``.
     with torch.cuda.stream(side):
         side_out = side_fn(*forked)
-    main_out = main_fn()
-    # Applied on ``side`` so ``_SideStreamJoin.backward`` is tagged with ``side``: autograd syncs ``current`` ->
-    # ``side`` right after the downstream add's backward, before ``main_fn``'s backward launches on ``current``.
-    with torch.cuda.stream(side):
+        # Applied on ``side`` so ``_SideStreamJoin.backward`` is tagged with ``side``: autograd syncs ``current`` ->
+        # ``side`` right after the downstream add's backward, overlapping ``side_fn`` backward with DeepEP backward.
         side_out = _SideStreamJoin.apply(side_out, side, current)
     return main_out, side_out
 
@@ -312,6 +449,10 @@ class EPMoELayerBase(
         self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
         # Cleared when activation offloading is active, whose saved-tensor hooks assume the default stream.
         self._allow_shared_overlap: bool = True
+        # Transient per-call coordination for combine-side overlap and reentrant-GC deferred shared recompute.
+        self._pending_combine_side_stream: torch.cuda.Stream | None = None
+        self._capture_combine_slots: list[dict] | None = None
+        self._pending_deferred_side: tuple | None = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -418,22 +559,87 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if (
-            self.can_overlap_shared(flat)
-            and side_inputs
-            and (not torch.is_grad_enabled() or any(tensor.requires_grad for tensor in side_inputs))
-        ):
-            routed, shared = run_with_side_stream(
-                side_inputs[0],
-                shared_fn,
-                lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
-                flat.device,
-                *side_inputs[1:],
-            )
-            return routed + shared
+        scope = active_recompute_scope()
+        slot_shared = scope.slot(self, "shared_replay") if scope is not None else None
 
+        if slot_shared is not None and scope.is_recompute and slot_shared.get("deferred", False):
+            side = _side_stream_for(flat.device)
+            current = torch.cuda.current_stream(flat.device)
+            # Applied before ``_dispatch_compute_combine`` so its lower ``sequence_nr`` makes autograd pop
+            # ``_SideStreamFork.backward`` only after ``dispatch_backward`` is enqueued, avoiding stalling experts bwd.
+            forked = _SideStreamFork.apply(side, current, *side_inputs)
+            self._pending_deferred_side = (side, current, shared_fn, forked, slot_shared["moe_out"])
+            try:
+                moe_out = self._dispatch_compute_combine(flat, experts, weights, input_dtype)
+                if self._pending_deferred_side is not None:
+                    raise RuntimeError(
+                        f"{type(self).__name__}: deferred shared-expert recompute was armed for checkpoint replay, "
+                        "but dispatcher.combine did not consume it."
+                    )
+                return moe_out.view(*orig_shape)
+            finally:
+                self._pending_deferred_side = None
+
+        can_overlap = (
+            self.can_overlap_shared(flat)
+            and bool(side_inputs)
+            and (not torch.is_grad_enabled() or any(tensor.requires_grad for tensor in side_inputs))
+        )
+        if can_overlap:
+            # Reentrant GC Pass 1 runs under ``no_grad`` with ``scope.grad_enabled=True``; non-reentrant Pass 1 runs
+            # with grad enabled and must keep normal recompute so ``saved_tensors_hooks`` can repopulate.
+            is_reentrant_pass1 = (
+                slot_shared is not None
+                and not scope.is_recompute
+                and scope.grad_enabled
+                and not torch.is_grad_enabled()
+            )
+            gate_combine = scope is None or not scope.is_recompute
+            captured_slots: list[dict] = []
+            if gate_combine:
+                self._pending_combine_side_stream = _side_stream_for(flat.device)
+            if is_reentrant_pass1:
+                self._capture_combine_slots = captured_slots
+            try:
+                routed, shared = run_with_side_stream(
+                    side_inputs[0],
+                    shared_fn,
+                    lambda: self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape),
+                    flat.device,
+                    *side_inputs[1:],
+                )
+            finally:
+                self._pending_combine_side_stream = None
+                self._capture_combine_slots = None
+            moe_out = _add_routed_shared(routed, shared)
+            if slot_shared is not None and not scope.is_recompute:
+                # Only fuse when nothing between ``dispatcher.combine`` and ``+ shared`` transformed ``combined``
+                # (e.g. ``fc2_latent_proj`` is Identity and ``expert_tp_size == 1``), so ``routed`` aliases ``combined``.
+                slot_combine = captured_slots[0] if len(captured_slots) == 1 else None
+                cached_combined = slot_combine.get("combined") if slot_combine is not None else None
+                can_defer = (
+                    is_reentrant_pass1
+                    and self.expert_tp_size == 1
+                    and cached_combined is not None
+                    and routed.data_ptr() == cached_combined.data_ptr()
+                    and routed.numel() == cached_combined.numel()
+                    and routed.dtype == cached_combined.dtype
+                    and shared.shape == orig_shape
+                    and moe_out.shape == orig_shape
+                )
+                if can_defer:
+                    slot_shared["deferred"] = True
+                    slot_shared["moe_out"] = moe_out.detach()
+                    # Drop the (often wire-padded) raw combine tensor so peak replay memory shrinks rather than grows.
+                    slot_combine["combined"] = None
+                else:
+                    slot_shared["deferred"] = False
+            return moe_out
+
+        if slot_shared is not None and not scope.is_recompute:
+            slot_shared["deferred"] = False
         routed = self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
-        return routed + shared_fn(*side_inputs)
+        return _add_routed_shared(routed, shared_fn(*side_inputs))
 
     def _dispatch_compute_combine(
         self, flat: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor, input_dtype: torch.dtype
@@ -443,6 +649,9 @@ class EPMoELayerBase(
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
         self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        backend = self.dispatcher.backend
+        if backend is not None and getattr(backend, "_needs_pad", False):
+            _warm_strided_add(self.hidden_dim, backend._padded_hidden, flat.device, input_dtype)
 
         self._record_expert_load(experts)
 
@@ -469,6 +678,11 @@ class EPMoELayerBase(
             )
 
         with self._perf("ep.combine"):
+            side = self._pending_combine_side_stream
+            if side is not None:
+                # Gate ``side`` after expert compute and before ``combine`` waits on DeepEP so ``side_fn`` starts right
+                # alongside ``combine_impl`` even when ``CUDA_DEVICE_MAX_CONNECTIONS > 1``.
+                side.wait_stream(torch.cuda.current_stream(output.device))
             combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         if self.expert_tp_size > 1:
