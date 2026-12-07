@@ -231,7 +231,9 @@ def test_etp_storage_does_not_depend_on_the_compute_path(layout):
             assert torch.equal(grouped_state[name], upstream), f"rank {rank}: {name} is not upstream's ETP slice"
 
 
-def test_grouped_gemm_outside_etp_reads_the_gmm_pair():
+def test_grouped_gemm_outside_etp_reads_the_gmm_pair(monkeypatch):
+    # On a Hopper host the layer would take the fused expert FFN's interleaved layout instead.
+    monkeypatch.setenv("HALO_GPTOSS_FUSED_EXPERT_FFN", "0")
     block = _block()
     for rank in range(LAYOUTS["ep2"][0]):
         layer = _rank_layer(block, "ep2", rank, grouped_at_build=True)

@@ -452,7 +452,9 @@ expert adapters on even when that first forward has them off. Its backward takes
 parameters as well as the tokens', so it also runs the expert-bias gather's backward, which sits off the tokens'
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
 receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
-also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`).
+also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`). A gpt-oss layer on the
+[fused expert FFN](../optimization/grouped-gemm.md#fused-gpt-oss-expert-ffn) also runs it once, at one row per expert,
+which compiles its QuACK kernels for every receive length, as QuACK compiles per operand layout.
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.

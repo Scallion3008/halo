@@ -189,10 +189,20 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 
+def expert_bias_grad(grad_out: torch.Tensor, eids: torch.Tensor, num_experts: int) -> torch.Tensor:
+    """The gradient of an expert bias gathered to expert-sorted tokens, ``[num_experts, N]``: the one GEMM
+    ``onehot(eids)ᵀ @ grad_out``, accumulated in fp32 (on the tensor cores for a bf16 ``grad_out``). The default
+    index_add_ is a bf16 atomic scatter that serializes, as all of an expert's tokens hit one bias row."""
+    # onehot[t, e] = 1 where token t routed to expert e; (onehotᵀ [E, N] @ [N, I]) sums grad per expert. Stored
+    # token-major over the experts rounded up to 8, no leading dimension is the receive's length, which off a
+    # multiple of 8 sends cuBLAS to an unaligned kernel three times slower.
+    experts = torch.arange(-(-num_experts // 8) * 8, device=eids.device)
+    onehot = (eids.unsqueeze(1) == experts).to(grad_out.dtype)
+    return (onehot.T @ grad_out)[:num_experts]
+
+
 class MoEExpertBiasGather(torch.autograd.Function):
-    """``bias[eids]`` to expert-sorted tokens. The default index_add_ backward is a bf16 atomic scatter that
-    serializes, as all of an expert's tokens hit one bias row; here ``grad_bias`` is the one GEMM
-    ``onehot(eids)ᵀ @ grad_out``, accumulated in fp32 (on the tensor cores for a bf16 bias)."""
+    """``bias[eids]`` to expert-sorted tokens, with :func:`expert_bias_grad` as its backward."""
 
     @staticmethod
     def forward(ctx, bias: torch.Tensor, eids: torch.Tensor):
@@ -203,12 +213,7 @@ class MoEExpertBiasGather(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         (eids,) = ctx.saved_tensors
-        # onehot[t, e] = 1 where token t routed to expert e; (onehotᵀ [E, N] @ [N, I]) sums grad per expert. Stored
-        # token-major over the experts rounded up to 8, no leading dimension is the receive's length, which off a
-        # multiple of 8 sends cuBLAS to an unaligned kernel three times slower.
-        experts = torch.arange(-(-ctx.num_experts // 8) * 8, device=eids.device)
-        onehot = (eids.unsqueeze(1) == experts).to(grad_out.dtype)
-        return (onehot.T @ grad_out)[: ctx.num_experts], None
+        return expert_bias_grad(grad_out, eids, ctx.num_experts), None
 
 
 def warm_permute_kernels(num_tokens: int, hidden: int, top_k: int, device: torch.device, dtype: torch.dtype) -> None:

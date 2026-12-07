@@ -29,6 +29,7 @@ _KNOBS_AT_DEFAULT = {
     "DIST_FS_PROBE_TIMEOUT_SECONDS": "60",
     "HALO_FLEX_SLIDING": "1",
     "HALO_FP32_MATMUL_PRECISION": "highest",
+    "HALO_GPTOSS_FUSED_EXPERT_FFN": "1",
 }
 
 
@@ -138,6 +139,14 @@ def test_the_attention_backend_and_matmul_precision_knobs_are_compared(monkeypat
     assert default["HALO_FP32_MATMUL_PRECISION"] == "highest"
     assert _settings_with(monkeypatch, {"HALO_FLEX_SLIDING": "0"}) != default
     assert _settings_with(monkeypatch, {"HALO_FP32_MATMUL_PRECISION": "high"}) != default
+
+
+def test_the_gptoss_expert_layout_knob_is_compared(monkeypatch):
+    """A rank holding gpt-oss's interleaved experts runs fewer gathers in a save or weight sync than a de-interleaved
+    peer, which waits on the missing ones."""
+    default = _settings_with(monkeypatch, {})
+    assert default["HALO_GPTOSS_FUSED_EXPERT_FFN"] is True
+    assert _settings_with(monkeypatch, {"HALO_GPTOSS_FUSED_EXPERT_FFN": "0"}) != default
 
 
 def test_an_invalid_matmul_precision_compares_as_its_fallback(monkeypatch):

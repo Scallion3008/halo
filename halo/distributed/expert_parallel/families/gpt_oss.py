@@ -7,11 +7,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.hardware import current_device
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
+from halo.kernels.gptoss_expert_ffn import (
+    FUSED_EXPERT_FFN_MIN_ROWS,
+    fused_expert_ffn,
+    supports_fused_expert_ffn,
+    warm_fused_expert_ffn,
+)
+from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.models.moe.expert_layout import split_interleaved_gate_up
 from halo.models.moe.family_specs import GPT_OSS
+
+# The fused expert FFN's operands, in its argument order.
+_FUSED_FFN_PARAMS = ("gate_up_proj", "gate_up_proj_bias", "down_proj", "down_proj_bias")
 
 
 class EPGptOssMoELayer(EPMoELayerBase):
@@ -21,6 +32,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
     SUPPORTS_BIAS_BALANCING = True
 
     _ROUTER_ATTR = "router"
+    # Whether the experts sit in the fused expert FFN's interleaved layout; adoption decides, low precision undoes it.
+    _fused_expert_ffn = False
 
     def _adopt_expert_compute(self, original_layer: nn.Module, experts: nn.Module) -> None:
         """GptOss latches its own interleaved clamped-SwiGLU combine instead of an activation. ``alpha`` and ``limit``
@@ -28,8 +41,9 @@ class EPGptOssMoELayer(EPMoELayerBase):
         self._gptoss_glu = GluCombine.gptoss(experts.alpha, experts.limit)
 
     def _adopt_expert_params(self, experts: nn.Module, weights_already_sharded: bool = False):
-        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``. Grouped GEMM and ETP store it de-interleaved, because
-        stride-2 slicing on grouped_mm outputs gives NaN backward gradients. Expert biases are optional."""
+        """``gate_up_proj`` is interleaved ``[g0,u0,g1,u1,...]``, as the fused expert FFN and the loop read it. The
+        unfused grouped GEMM and ETP store it de-interleaved, because stride-2 slicing on grouped_mm outputs gives NaN
+        backward gradients. Expert biases are optional."""
         self._require_fused_experts(experts)
         start, end = self._local_expert_range(weights_already_sharded)
 
@@ -38,22 +52,51 @@ class EPGptOssMoELayer(EPMoELayerBase):
             return
 
         local_gate_up = experts.gate_up_proj.data[start:end]
-        if self._use_grouped_mm:
-            gate, up = split_interleaved_gate_up(local_gate_up)
-            self.gate_proj_gmm = nn.Parameter(gate.contiguous())
-            self.up_proj_gmm = nn.Parameter(up.contiguous())
-            if getattr(experts, "gate_up_proj_bias", None) is not None:
-                gate_bias, up_bias = split_interleaved_gate_up(experts.gate_up_proj_bias.data[start:end])
-                self.gate_proj_gmm_bias = nn.Parameter(gate_bias.contiguous())
-                self.up_proj_gmm_bias = nn.Parameter(up_bias.contiguous())
+        local_gate_up_bias = None
+        if getattr(experts, "gate_up_proj_bias", None) is not None:
+            local_gate_up_bias = experts.gate_up_proj_bias.data[start:end]
+        self._fused_expert_ffn = self._supports_fused_expert_ffn(experts)
+        if self._use_grouped_mm and not self._fused_expert_ffn:
+            self._store_deinterleaved_gate_up(local_gate_up, local_gate_up_bias, requires_grad=True)
         else:
             self.gate_up_proj = nn.Parameter(local_gate_up.clone())
-            if getattr(experts, "gate_up_proj_bias", None) is not None:
-                self.gate_up_proj_bias = nn.Parameter(experts.gate_up_proj_bias.data[start:end].clone())
+            if local_gate_up_bias is not None:
+                self.gate_up_proj_bias = nn.Parameter(local_gate_up_bias.clone())
 
         self.down_proj = nn.Parameter(experts.down_proj.data[start:end].clone())
         if getattr(experts, "down_proj_bias", None) is not None:
             self.down_proj_bias = nn.Parameter(experts.down_proj_bias.data[start:end].clone())
+
+    def _supports_fused_expert_ffn(self, experts: nn.Module) -> bool:
+        """Grouped GEMM across EP ranks, whose experts are plain tensors outside FSDP, with both expert biases and no
+        expert LoRA, which adapts gate and up apart; then the kernel's own device and knob check."""
+        if not (self._use_grouped_mm and self.ep_size > 1 and self.ep_config.expert_lora is None):
+            return False
+        if getattr(experts, "gate_up_proj_bias", None) is None or getattr(experts, "down_proj_bias", None) is None:
+            return False
+        return supports_fused_expert_ffn(current_device(), self._gptoss_glu.alpha, self._gptoss_glu.limit)
+
+    def _store_deinterleaved_gate_up(
+        self, gate_up: torch.Tensor, gate_up_bias: torch.Tensor | None, *, requires_grad: bool
+    ) -> None:
+        gate, up = split_interleaved_gate_up(gate_up)
+        self.gate_proj_gmm = nn.Parameter(gate.contiguous(), requires_grad=requires_grad)
+        self.up_proj_gmm = nn.Parameter(up.contiguous(), requires_grad=requires_grad)
+        if gate_up_bias is not None:
+            gate_bias, up_bias = split_interleaved_gate_up(gate_up_bias)
+            self.gate_proj_gmm_bias = nn.Parameter(gate_bias.contiguous(), requires_grad=requires_grad)
+            self.up_proj_gmm_bias = nn.Parameter(up_bias.contiguous(), requires_grad=requires_grad)
+
+    def set_lowp_compute(self, lowp: LowpSpec, *, weight_cacheable: bool) -> bool:
+        """Low precision runs the unfused grouped GEMMs, so a fused-layout layer returns to their de-interleaved layout
+        first, where gate and up are quantized as they always were. The loader applies it before any expert weight is
+        registered for gradient sync or with the optimizer."""
+        if self._fused_expert_ffn:
+            gate_up, gate_up_bias = self.gate_up_proj, self.gate_up_proj_bias
+            del self.gate_up_proj, self.gate_up_proj_bias
+            self._store_deinterleaved_gate_up(gate_up.data, gate_up_bias.data, requires_grad=gate_up.requires_grad)
+            self._fused_expert_ffn = False
+        return super().set_lowp_compute(lowp, weight_cacheable=weight_cacheable)
 
     def _adopt_expert_params_tp(self, experts: nn.Module, start: int, end: int):
         """ETP-sharded params: de-interleave gate_up, shard the intermediate dim; ``down_proj`` shards on dim 1."""
@@ -78,6 +121,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
     def _glu_combine_name(self) -> str:
         """Never reaches the base GLU seam; every path calls its latched combine, eager under ``HALO_FUSED_GLU=0``."""
         return self._gptoss_glu.name if fused_glu_enabled() else "eager"
+
+    def _init_summary_extras(self, original_layer: nn.Module) -> tuple[str, ...]:
+        fused = ("expert_ffn=fused",) if self._fused_expert_ffn else ()
+        return (*super()._init_summary_extras(original_layer), *fused)
 
     def _gate_weights_at(self, router_logits: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
         """``GptOssTopKRouter`` weights at ``indices``: the softmax over the selected logits."""
@@ -143,12 +190,33 @@ class EPGptOssMoELayer(EPMoELayerBase):
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """Three grouped GEMM calls (gate, up, down) with de-interleaved weights, each plus its expert bias."""
-        gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
-        gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
-        up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
+        """Grouped GEMMs, each plus its expert bias, around the clamped SwiGLU. On the interleaved layout a bf16 receive
+        of :data:`FUSED_EXPERT_FFN_MIN_ROWS` rows or more runs the fused expert FFN; a shorter one splits the gate/up
+        GEMM's output into contiguous halves, since a stride-2 view of a grouped_mm output gives NaN gradients."""
+        if self._fused_expert_ffn:
+            if sorted_tokens.shape[0] >= FUSED_EXPERT_FFN_MIN_ROWS and output_dtype == torch.bfloat16:
+                weights = (getattr(self, name).to(output_dtype) for name in _FUSED_FFN_PARAMS)
+                glu = self._gptoss_glu
+                return fused_expert_ffn(
+                    sorted_tokens.to(output_dtype), *weights, offs, sorted_expert_ids, alpha=glu.alpha, limit=glu.limit
+                )
+            gate_up = self._grouped_proj_with_bias(
+                sorted_tokens, "gate_up_proj", offs, output_dtype, sorted_expert_ids
+            )
+            gate, up = (half.contiguous() for half in split_interleaved_gate_up(gate_up))
+        else:
+            gate_attr, up_attr = self._deinterleaved_gate_up_attrs()
+            gate = self._grouped_proj_with_bias(sorted_tokens, gate_attr, offs, output_dtype, sorted_expert_ids)
+            up = self._grouped_proj_with_bias(sorted_tokens, up_attr, offs, output_dtype, sorted_expert_ids)
         gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
+
+    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
+        """Also compiles the fused expert FFN, which the base warm-up's few rows per expert never reach."""
+        super()._warm_expert_gemm(device, dtype, hidden)
+        if self._fused_expert_ffn and dtype == torch.bfloat16:
+            weights = (getattr(self, name).to(dtype) for name in _FUSED_FFN_PARAMS)
+            warm_fused_expert_ffn(*weights, alpha=self._gptoss_glu.alpha, limit=self._gptoss_glu.limit)
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor

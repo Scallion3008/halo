@@ -28,15 +28,21 @@ _quack_layouts: set[tuple] = set()
 
 
 @functools.cache
-def _quack_gemm(device: torch.device):
-    """QuACK's GEMM where ``device`` is sm_90 and the knob is on, else ``None``."""
-    if not env_flag("HALO_QUACK_GROUPED_MM", True) or torch.cuda.get_device_capability(device) != (9, 0):
+def find_quack_gemm(device: torch.device):
+    """QuACK's varlen GEMM where ``device`` is an sm_90 GPU and QuACK imports, else ``None``."""
+    if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
         return None
     try:
         from quack.gemm_interface import gemm  # noqa: PLC0415 — optional dep, absent off the CUDA images
     except ImportError:
         return None
     return gemm
+
+
+@functools.cache
+def _quack_gemm(device: torch.device):
+    """:func:`find_quack_gemm` where ``HALO_QUACK_GROUPED_MM`` is on, else ``None``."""
+    return find_quack_gemm(device) if env_flag("HALO_QUACK_GROUPED_MM", True) else None
 
 
 def _route(kind: str, a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor | None, rows: int, widths: tuple[int, int]):
