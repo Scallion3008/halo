@@ -316,6 +316,46 @@ def test_deferred_replica_average_uses_the_replica_group_when_there_is_one():
     assert (1, replica_group) in reduced, f"the sharded non-expert grad must average over the replicas: {reduced}"
 
 
+def _fsdp_norm_reduce_groups(host, params) -> list:
+    host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
+    groups: list = []
+    with patch(
+        "halo.trainers.parallelism.grad_clipping.dist.all_reduce", lambda t, op=None, group=None: groups.append(group)
+    ):
+        DistributedTrainerMixin._compute_global_grad_norm(host, params)
+    return groups
+
+
+class _FakeShardParam(_FakeDTensor):
+    def __init__(self, mesh_name: str, grad: torch.Tensor | None):
+        self.device_mesh = mesh_name
+        self.requires_grad = True
+        self.grad = grad
+
+
+def test_the_fsdp_norm_reduce_takes_the_group_of_the_first_clipped_non_expert_shard():
+    """Picked off the clipped parameters in order, not off grad presence, which differs across ranks and would split
+    them over two groups. The host has no model: the norm runs every step and must not walk one."""
+    expert = _FakeShardParam("expert", torch.ones(2))
+    gradless = _FakeShardParam("first", None)
+    with_grad = _FakeShardParam("second", torch.ones(2))
+    shard_groups = {"expert": object(), "first": object(), "second": object()}
+    host = SimpleNamespace(
+        _pp_stage_group=object(),
+        _pp_chain_group=None,
+        _device_mesh=None,
+        _fsdp_wrapped=True,
+        _ep_config=None,
+        _get_sharded_expert_param_ids=lambda: {id(expert)},
+        _tp_sharded_plain_param_ids=lambda: set(),
+        _fsdp_shard_group=shard_groups.__getitem__,
+    )
+    plain = nn.Parameter(torch.ones(2))
+    with patch("halo.trainers.parallelism.grad_clipping.DTensor", _FakeDTensor):
+        groups = _fsdp_norm_reduce_groups(host, [plain, expert, gradless, with_grad])
+    assert groups == [shard_groups["first"]]
+
+
 def test_the_fsdp_norm_reduce_falls_back_to_the_stage_not_the_world():
     """The world group would count other stages' norms a second time in the chain reduction."""
     stage_group = object()
@@ -326,18 +366,11 @@ def test_the_fsdp_norm_reduce_falls_back_to_the_stage_not_the_world():
         _device_mesh=None,
         _fsdp_wrapped=True,
         _ep_config=None,
-        _top_level_model=lambda: model,
         _get_sharded_expert_param_ids=lambda: set(),
         _tp_sharded_plain_param_ids=lambda: set(),
         _fsdp_shard_group=lambda mesh: pytest.fail("no DTensor param exists to derive a group from"),
     )
-    host._bucket_grad_shards = MethodType(DistributedTrainerMixin._bucket_grad_shards, host)
-    groups: list = []
-    with patch(
-        "halo.trainers.parallelism.grad_clipping.dist.all_reduce", lambda t, op=None, group=None: groups.append(group)
-    ):
-        DistributedTrainerMixin._compute_global_grad_norm(host, list(model.parameters()))
-    assert groups == [stage_group]
+    assert _fsdp_norm_reduce_groups(host, list(model.parameters())) == [stage_group]
 
 
 def test_each_run_sweeps_its_own_first_step():
