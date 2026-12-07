@@ -345,7 +345,11 @@ in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, ex
 
 A local norm is wrong when expert params are sharded, so the mixin patches
 `accelerator.clip_grad_norm_` to reconstruct the global norm from separate expert and non-expert
-norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
+norms. The EP and TP clips share one norm, `_compute_global_grad_norm`. Each bucket's local squared norm,
+and the PP clip's, comes from `local_grad_norm_sq`, accumulated in fp32. A shard of
+`PER_TENSOR_NORM_MIN_NUMEL` (2^24) elements or more takes its own reduction, because `_foreach_norm`'s
+launches hold a large shard near 2.3 TB/s on H200. The smaller shards share one `_foreach_norm`. The reduces
+then run per bucket:
 
 - DTensor params (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
   over the group that tiles them into the non-expert norm.

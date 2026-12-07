@@ -15,6 +15,10 @@ from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
+# _foreach_norm's launches take at most 320 chunks of 64K elements, which caps a large shard near 2.3 TB/s on H200; a
+# reduction of its own takes one gpt-oss-20b ep2 rank's gradients from 9.1 ms to 6.0 ms there.
+PER_TENSOR_NORM_MIN_NUMEL = 1 << 24
+
 
 def require_l2(norm_type, path: str) -> None:
     """Every distributed clip sums squared L2 shard norms across ranks, so any other norm would come back silently
@@ -47,10 +51,19 @@ def local_grad_shards(params) -> list[torch.Tensor]:
 
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
+    empty list returns a zero, since every caller reduces the result across ranks. A shard of
+    :data:`PER_TENSOR_NORM_MIN_NUMEL` elements or more takes its own reduction, the rest one ``_foreach_norm``."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
-    norms = torch._foreach_norm(shards, dtype=torch.float32)
+    small = [shard for shard in shards if shard.numel() < PER_TENSOR_NORM_MIN_NUMEL]
+    small_norms = iter(torch._foreach_norm(small, dtype=torch.float32) if small else ())
+    # In the shards' order, the order a stack of every shard's _foreach_norm sums them in.
+    norms = [
+        next(small_norms)
+        if shard.numel() < PER_TENSOR_NORM_MIN_NUMEL
+        else torch.linalg.vector_norm(shard, dtype=torch.float32)
+        for shard in shards
+    ]
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
 
