@@ -139,7 +139,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_HC_KERNELS` | on | `0` leaves upstream's hyper-connection and decoder-layer forwards on GLM-5 Next and DeepSeek-V4 instead of the [hyper-connection kernels](../optimization/hyper-connection-kernels.md): the A/B, and the switch for a GPU where one fails to build. Read when the family's patches apply, at load. |
 | `HALO_LORA_ADDMM_MIN_TOKENS` | `2048` | Minimum token count (`B * S`) for dispatching single-adapter PEFT LoRA B projection + scaling + add through `_LoRABAddmmFn`; below this threshold, falls back to in-place `result.add_(lora_out, alpha=scaling)`. |
 | `HALO_MUSE_GLIMMER_FUSED_MLP` | on | `0` leaves `MuseGlimmerTextMLP.forward` on upstream eager SwiGLU instead of Halo's fused Triton GLU kernel. |
-| `HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS` | `1024` | Minimum token count (`B * S`) for dispatching `MuseGlimmerTextMLP` through the fused Triton GLU kernel. |
+| `HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS` | `2048` | Minimum token count (`B * S`) for dispatching `MuseGlimmerTextMLP` through the fused Triton GLU kernel. |
 | `HALO_MUSE_GLIMMER_FUSED_NORM` | on | `0` leaves Muse Glimmer RMSNorm modules on upstream eager forwards instead of Halo's fused Triton/native kernels. |
 | `HALO_MUSE_GLIMMER_FUSED_ATTN_GLUE` | on | `0` leaves Muse Glimmer attention QK-norm/RoPE/output-gate glue on upstream eager ops instead of Halo's fused Triton kernels. |
 | `HALO_MUSE_GLIMMER_FUSED_POSTNORM_RES` | on | `0` leaves Muse Glimmer post-attention and post-FFN centered RMSNorm + residual adds unfused. |

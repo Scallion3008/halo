@@ -12,7 +12,7 @@ from halo.models.peft_lora_fast import try_joint_lora_2
 
 UPSTREAM_MLP_FORWARD = modeling_muse_glimmer.MuseGlimmerTextMLP.forward
 _GLU_MUL_ATTR = "_halo_glimmer_glu_mul"
-_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS", 1024)
+_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_MLP_MIN_TOKENS", 2048)
 
 
 def _fused_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
