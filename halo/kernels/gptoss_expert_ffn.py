@@ -15,14 +15,13 @@ from halo.env import env_flag
 from halo.kernels.grouped_mm import find_quack_gemm
 from halo.kernels.moe_permute import expert_bias_grad
 
-# QuACK keys a host launch plan on every operand's shape, about 0.3 ms to build for each of the FFN's six GEMMs, and a
-# receive's length is new on nearly every call. Padded to a multiple of this many rows, a receive reuses the plans of
-# earlier ones; the padding costs only its memory, as no GEMM's per-expert groups reach it.
+# QuACK keys a host launch plan on every operand's shape, and a receive's length is new on nearly every call: cold, the
+# six GEMMs' plans cost about 0.4 ms of host time per forward and backward on H200. Padded to a multiple of this many
+# rows, a receive reuses the plans of earlier ones; the padding costs only its memory, as no GEMM's groups reach it.
 FUSED_EXPERT_FFN_ROW_MULTIPLE = 256
-# Only a receive below this many rows is padded. From 16K rows a rank on gpt-oss-20b at ep2 on H200 the fused FFN beat
-# the unfused kernels even with every plan cold, so padding a larger receive would only raise the largest batches' peak
-# memory.
-FUSED_EXPERT_FFN_PADDED_MAX_ROWS = 24576
+# Only a receive below this many rows is padded. A larger one has GPU time enough that warm plans gain under 1%
+# (gpt-oss-20b at ep2 on H200, 4k x1), and the max-batch points it comes from must not grow their peak memory.
+FUSED_EXPERT_FFN_PADDED_MAX_ROWS = 12288
 
 
 class _FusedKernels(NamedTuple):
