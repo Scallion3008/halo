@@ -1,8 +1,6 @@
-"""Fused Triton norms, attention glue, fixed-length FA3, post-norm residuals and supervised head CE for Muse Glimmer."""
+"""Fused Triton norms, attention glue, post-norm residuals and cached supervised head CE for Muse Glimmer."""
 
 from __future__ import annotations
-
-import weakref
 
 import torch
 from liger_kernel.transformers import LigerRMSNorm
@@ -15,8 +13,6 @@ from halo.kernels.centered_rmsnorm import centered_rmsnorm_add_frozen_weight, ce
 from halo.kernels.fused_mul_sigmoid import fused_mul_sigmoid
 from halo.kernels.fused_qk_norm_rope import fused_qk_norm_rope
 from halo.kernels.strided_rmsnorm import strided_rmsnorm_unscaled
-from halo.models.attention.packed_position_ids import get_stashed_position_ids
-from halo.models.attention.selection import flash_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import resolve_head_transform
 from halo.models.peft_lora_fast import try_joint_lora_3
@@ -35,39 +31,10 @@ UPSTREAM_COND_GEN_CLS = getattr(modeling_muse_glimmer, "MuseGlimmerForConditiona
 UPSTREAM_COND_GEN_FORWARD = UPSTREAM_COND_GEN_CLS.forward if UPSTREAM_COND_GEN_CLS is not None else None
 _SUPERVISED_HEAD_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_SUPERVISED_HEAD_MIN_TOKENS", 2048)
 _FUSED_HEAD_CE_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_HEAD_CE_MIN_TOKENS", 16384)
-_FIXED_LEN_FA3 = env_flag("HALO_MUSE_GLIMMER_FIXED_LEN_FA3", True)
+_HEAD_TRANSFORM_ATTR = "_halo_glimmer_head_transform"
 _MAX_PERSISTENT_COLS = 16384
 _MAX_STRIDED_RMS_COLS = 1024
 _MAX_ROPE_DIM = 512
-_FA3_FIXED_FN: object = False
-_POSIDS_CACHE: tuple[weakref.ref[torch.Tensor], int, int, bool] | None = None
-
-
-def _get_fa3_fixed_fn():
-    global _FA3_FIXED_FN
-    if _FA3_FIXED_FN is False:
-        try:
-            _FA3_FIXED_FN = flash_kernel("flash_attention_3", varlen=False)
-        except ImportError:
-            _FA3_FIXED_FN = None
-    return _FA3_FIXED_FN
-
-
-def _is_plain_position_ids(position_ids: torch.Tensor | None, seq_len: int) -> bool:
-    global _POSIDS_CACHE
-    if position_ids is None:
-        return True
-    if position_ids.ndim != 2 or position_ids.shape[-1] != seq_len:
-        return False
-    version = position_ids._version
-    if _POSIDS_CACHE is not None:
-        ref, cached_ver, cached_seq, cached_ok = _POSIDS_CACHE
-        if ref() is position_ids and cached_ver == version and cached_seq == seq_len:
-            return cached_ok
-    expected = torch.arange(seq_len, device=position_ids.device, dtype=position_ids.dtype)
-    is_plain = bool((position_ids == expected).all().item())
-    _POSIDS_CACHE = (weakref.ref(position_ids), version, seq_len, is_plain)
-    return is_plain
 
 
 def _norm_eps(module: torch.nn.Module) -> float:
@@ -168,47 +135,24 @@ def _fused_attn_glue_forward(
         q_bsh, k_bsh, cos, sin, _norm_eps(self.qk_norm), float(self.qk_scale_factor)
     )
 
-    fa3_fn = _get_fa3_fixed_fn() if _FIXED_LEN_FA3 else None
-    if (
-        fa3_fn is not None
-        and self.config._attn_implementation == "flash_attention_3"
-        and attention_mask is None
-        and cache is None
-        and (not self.training or self.attention_dropout == 0.0)
-        and get_stashed_position_ids(self) is None
-        and "cu_seq_lens_q" not in kwargs
-        and _is_plain_position_ids(kwargs.get("position_ids"), input_shape[-1])
-    ):
-        win = (int(self.sliding_window) - 1, 0) if self.sliding_window is not None else (-1, -1)
-        res = fa3_fn(
-            query_states.transpose(1, 2),
-            key_states.transpose(1, 2),
-            v_bsh,
-            softmax_scale=self.scaling,
-            causal=True,
-            window_size=win,
-        )
-        attn_output = res[0] if isinstance(res, tuple) else res
-        attn_weights = None
-    else:
-        value_states = v_bsh.transpose(1, 2)
-        if cache is not None:
-            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+    value_states = v_bsh.transpose(1, 2)
+    if cache is not None:
+        key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
-        attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
-            self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
-        )
-        attn_output, attn_weights = attention_interface(
-            self,
-            query_states,
-            key_states,
-            value_states,
-            attention_mask,
-            dropout=self.attention_dropout if self.training else 0.0,
-            scaling=self.scaling,
-            sliding_window=self.sliding_window,
-            **kwargs,
-        )
+    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+        self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+    )
+    attn_output, attn_weights = attention_interface(
+        self,
+        query_states,
+        key_states,
+        value_states,
+        attention_mask,
+        dropout=self.attention_dropout if self.training else 0.0,
+        scaling=self.scaling,
+        sliding_window=self.sliding_window,
+        **kwargs,
+    )
 
     attn_output = attn_output.reshape(*input_shape, -1)
     if not attn_output.is_contiguous():
@@ -296,7 +240,10 @@ def _fused_cond_gen_forward(self, *args, **kwargs):
     if not hidden.is_cuda:
         return UPSTREAM_COND_GEN_FORWARD(self, *args, **kwargs)
 
-    transform = resolve_head_transform(self)
+    transform = getattr(self, _HEAD_TRANSFORM_ATTR, None)
+    if transform is None:
+        transform = resolve_head_transform(self)
+        setattr(self, _HEAD_TRANSFORM_ATTR, transform)
     weight, bias = transform.kept_rows(head.weight, head.bias)
     weight = weight.detach()
     scaled_hidden = transform.scale_hidden(hidden)
