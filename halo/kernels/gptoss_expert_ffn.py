@@ -15,10 +15,14 @@ from halo.env import env_flag
 from halo.kernels.grouped_mm import find_quack_gemm
 from halo.kernels.moe_permute import expert_bias_grad
 
-# QuACK builds a host launch plan per receive length, about 0.2 ms per call over the FFN's six QuACK GEMMs, which a
-# host-bound step pays in full. On gpt-oss-20b at ep2 on H200 the fused FFN loses at 8K rows per rank and wins from
-# 16K, so below this the layer keeps its unfused kernels.
-FUSED_EXPERT_FFN_MIN_ROWS = 12288
+# QuACK keys a host launch plan on every operand's shape, about 0.3 ms to build for each of the FFN's six GEMMs, and a
+# receive's length is new on nearly every call. Padded to a multiple of this many rows, a receive reuses the plans of
+# earlier ones; the padding costs only its memory, as no GEMM's per-expert groups reach it.
+FUSED_EXPERT_FFN_ROW_MULTIPLE = 256
+# Only a receive below this many rows is padded. From 16K rows a rank on gpt-oss-20b at ep2 on H200 the fused FFN beat
+# the unfused kernels even with every plan cold, so padding a larger receive would only raise the largest batches' peak
+# memory.
+FUSED_EXPERT_FFN_PADDED_MAX_ROWS = 24576
 
 
 class _FusedKernels(NamedTuple):
@@ -80,7 +84,7 @@ class _FusedExpertFFN(Function):
         out = kernels.gemm(postact, down, bias=down_bias, cu_seqlens_m=cu_seqlens, tuned=False)
         ctx.save_for_backward(tokens, gate_up, down, preact, postact, cu_seqlens, expert_ids)
         ctx.kernels = kernels
-        return out
+        return _zero_padding(out, expert_ids.shape[0])
 
     @staticmethod
     def backward(ctx, grad_out):
@@ -90,17 +94,33 @@ class _FusedExpertFFN(Function):
         grad_pre = kernels.down_dgrad_dact(
             grad_out, down.transpose(-2, -1), preact, cu_seqlens_m=cu_seqlens, tuned=False
         )["D"]
-        experts = gate_up.shape[0]
+        experts, receive = gate_up.shape[0], expert_ids.shape[0]
         grads = (
-            kernels.gemm(grad_pre, gate_up.transpose(-2, -1), cu_seqlens_m=cu_seqlens, tuned=False)
+            _zero_padding(
+                kernels.gemm(grad_pre, gate_up.transpose(-2, -1), cu_seqlens_m=cu_seqlens, tuned=False), receive
+            )
             if needs[0]
             else None,
             kernels.gemm(tokens.T, grad_pre, cu_seqlens_k=cu_seqlens, tuned=False) if needs[1] else None,
-            expert_bias_grad(grad_pre, expert_ids, experts) if needs[2] else None,
+            expert_bias_grad(grad_pre[:receive], expert_ids, experts) if needs[2] else None,
             kernels.gemm(postact.T, grad_out, cu_seqlens_k=cu_seqlens, tuned=False) if needs[3] else None,
-            expert_bias_grad(grad_out, expert_ids, experts) if needs[4] else None,
+            expert_bias_grad(grad_out[:receive], expert_ids, experts) if needs[4] else None,
         )
         return *grads, None, None, None
+
+
+def _zero_padding(rows: torch.Tensor, receive: int) -> torch.Tensor:
+    """``rows`` with those past the ``receive`` sorted ones, which no varlen GEMM writes, zeroed."""
+    if rows.shape[0] > receive:
+        rows[receive:].zero_()
+    return rows
+
+
+def resolve_fused_expert_ffn_rows(receive: int) -> int:
+    """The rows :func:`fused_expert_ffn` takes a receive of ``receive`` sorted rows in, padding past them included."""
+    if receive >= FUSED_EXPERT_FFN_PADDED_MAX_ROWS:
+        return receive
+    return -(-receive // FUSED_EXPERT_FFN_ROW_MULTIPLE) * FUSED_EXPERT_FFN_ROW_MULTIPLE
 
 
 def fused_expert_ffn(
@@ -116,30 +136,12 @@ def fused_expert_ffn(
     limit: float,
 ) -> torch.Tensor:
     """``down(swiglu(tokens @ gate_up + gate_up_bias)) + down_bias`` per expert over expert-sorted bf16 ``tokens``
-    ``[T, H]``, where ``offs`` ends each expert's rows and ``expert_ids`` names each row's: ``gate_up`` ``[E, H, 2M]``
-    and its bias ``[E, 2M]`` interleaved, ``down`` ``[E, M, H]``. Needs :func:`supports_fused_expert_ffn`."""
+    ``[R, H]``: ``offs`` ends each expert's rows and ``expert_ids`` names the expert of each of the first ``offs[-1]``;
+    ``gate_up`` ``[E, H, 2M]`` and its bias ``[E, 2M]`` are interleaved, ``down`` is ``[E, M, H]``. The rows after
+    ``offs[-1]`` are padding, in no expert's group and zero in the output and in the tokens' gradient. Needs
+    :func:`supports_fused_expert_ffn`."""
     kernels = _fused_kernels(tokens.device, alpha, limit)
     cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
     return _FusedExpertFFN.apply(
         tokens.contiguous(), gate_up, gate_up_bias, down, down_bias, cu_seqlens, expert_ids, kernels
     )
-
-
-def warm_fused_expert_ffn(
-    gate_up: torch.Tensor,
-    gate_up_bias: torch.Tensor,
-    down: torch.Tensor,
-    down_bias: torch.Tensor,
-    *,
-    alpha: float,
-    limit: float,
-) -> None:
-    """Call with grad enabled. Runs :func:`fused_expert_ffn` forward and backward over zero tokens, one row per expert,
-    compiling every kernel it launches; the weights receive no gradient."""
-    experts, hidden = gate_up.shape[:2]
-    device = gate_up.device
-    tokens = torch.zeros((experts, hidden), device=device, dtype=gate_up.dtype, requires_grad=True)
-    weights = [w.detach().requires_grad_() for w in (gate_up, gate_up_bias, down, down_bias)]
-    offs = torch.arange(1, experts + 1, device=device, dtype=torch.int32)
-    out = fused_expert_ffn(tokens, *weights, offs, torch.arange(experts, device=device), alpha=alpha, limit=limit)
-    torch.autograd.grad(out.sum(), (tokens, *weights))
