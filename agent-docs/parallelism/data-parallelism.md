@@ -103,6 +103,16 @@ ZeRO-3 (`fsdp_reshard_after_forward: true`) keeps one decoder layer per group. F
 the one its prefetch gathers, so units of two would gather four layers at the backward's peak instead of two, the
 memory ZeRO-3 is chosen to save.
 
+Under ZeRO-2 each group's forward all-gathers the next group after its own (`_install_forward_prefetch`,
+`halo/distributed/fsdp.py`): the root gathers the group that embeds the input ids, that group the first unit, and
+each unit the next. FSDP2 alone gathers a group from that group's own pre-forward, which the host reaches only once a
+sync in the layer before has let the device drain. An EP layer's dispatch is such a sync: it waits for its receive
+counts. On gpt-oss-20b ep2 on 2× H200, each unit's 0.23 ms all-gather would run with no kernel beside it. ZeRO-2
+holds every group gathered until its backward anyway, so the early gather adds only the next unit's gather buffer
+during the unit before it, and the peak stays where it was. ZeRO-3 would hold one more group through the forward, so
+it keeps FSDP2's order. A recompute in the backward prefetches nothing, because the next group's backward has already
+resharded it.
+
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
 `halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's
 forward, and each later layer casts its inputs as its own group would. transformers' `GradientCheckpointingLayer`

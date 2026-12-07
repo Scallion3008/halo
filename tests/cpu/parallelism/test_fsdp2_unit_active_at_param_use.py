@@ -282,7 +282,11 @@ def _owning_units(model: nn.Module, layers_per_unit: int) -> dict[int, tuple[nn.
         modules = tuple(module) if isinstance(module, list) else (module,)
         calls.append((modules, kwargs.get("ignored_params") or IdentityParamSet()))
 
-    with patch.object(fsdp, "fully_shard", side_effect=record), patch.object(fsdp, "_install_unit_hooks"):
+    with (
+        patch.object(fsdp, "fully_shard", side_effect=record),
+        patch.object(fsdp, "_install_unit_hooks"),
+        patch.object(fsdp, "_install_forward_prefetch"),
+    ):
         fsdp.apply_fsdp2_per_layer(
             model,
             dp_mesh=None,
