@@ -2,6 +2,7 @@
 multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 internals of the installed torch."""
 
 import functools
+import itertools
 import logging
 from collections.abc import Sequence
 
@@ -279,6 +280,23 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     last.register_forward_hook(last_post_forward)
 
 
+def _prefetch_in_forward(group: FSDPParamGroup, _module: nn.Module, _args: tuple) -> None:
+    # A recompute in backward would gather a group its own backward already resharded, and nothing would wait on it.
+    if not is_bw():
+        FSDPParamGroup._prefetch_unshard(group, "forward")
+
+
+def _install_forward_prefetch(chain: Sequence[nn.Module]) -> None:
+    """Have each module of ``chain``, the first module of each shard group in forward order, all-gather the next group
+    from its forward pre-hook, after its own group's. FSDP2 otherwise gathers a group from that group's pre-forward,
+    which runs alone on the device whenever a host sync in the layer before (EP's dispatch waits for its receive
+    counts) holds the host back until the device has drained."""
+    for module, target in itertools.pairwise(chain):
+        group = target._get_fsdp_state()._fsdp_param_group
+        if group is not None:
+            module.register_forward_pre_hook(disable_if_config_true(functools.partial(_prefetch_in_forward, group)))
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -335,7 +353,8 @@ def apply_fsdp2_per_layer(
     """Apply FSDP2 per unit of consecutive decoder layers, then to the backbone and the root; returns the group count.
     A layer mixing trainable dtypes first gets nested groups. An MTP head is a unit of its own on either placement: it
     runs past every trunk layer from the backbone's forward hook, and in a shared group a reshard frees the weights its
-    backward reads before the gradient reaches the hidden state that would re-gather them."""
+    backward reads before the gradient reaches the hidden state that would re-gather them. Under ZeRO-2 each group's
+    forward gathers the next trunk group ahead of it."""
     _warn_fp32_pins_cast_by_policy(model, mp_policy)
     underlying_model = backbone_with_layers(model) or model
 
@@ -368,6 +387,8 @@ def apply_fsdp2_per_layer(
 
     sharded = 0
     split_off: list[str] = []
+    # The first module of each shard group a forward runs, in order; the MTP head runs only on a forward with labels.
+    forward_order: list[nn.Module] = [] if model is embed_backbone else [model]
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -377,6 +398,7 @@ def apply_fsdp2_per_layer(
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
         units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        forward_order += [embed_backbone, *(trunk[unit[0]] for unit in units)]
         if head is not None:
             units.append([len(trunk)])
         for unit in units:
@@ -404,6 +426,11 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+
+    # ZeRO-2 holds every group gathered from its forward to its backward, so gathering one group early leaves the peak
+    # where it was; under ZeRO-3 the forward would hold one more group.
+    if not reshard_after_forward:
+        _install_forward_prefetch(forward_order)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

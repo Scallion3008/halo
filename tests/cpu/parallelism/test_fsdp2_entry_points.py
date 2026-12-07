@@ -77,6 +77,7 @@ def _record_wrap(entry, *args, **kwargs) -> list[tuple[str, int, torch.dtype | N
         _fake_world(),
         patch.object(fsdp, "fully_shard", side_effect=fake_fully_shard),
         patch.object(fsdp, "_install_unit_hooks"),
+        patch.object(fsdp, "_install_forward_prefetch"),
         patch.object(fsdp, "build_dp_mesh", return_value=_FakeMesh(4)),
     ):
         entry(model, *args, **kwargs)
@@ -232,6 +233,7 @@ def test_the_ep_tp_wrap_runs_the_shared_body_with_its_ep_modules_left_out():
         _fake_world(),
         patch.object(fsdp, "fully_shard", side_effect=fake_fully_shard),
         patch.object(fsdp, "_install_unit_hooks"),
+        patch.object(fsdp, "_install_forward_prefetch"),
     ):
         _EPTPHost(model, [expert])._apply_ep_tp_fsdp2()
 

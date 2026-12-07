@@ -7,8 +7,10 @@ import dataclasses
 import datetime
 import functools
 import hashlib
+import itertools
 import json
 import math
+import re
 from pathlib import Path
 from unittest.mock import patch
 
@@ -21,7 +23,7 @@ from peft import LoraConfig, get_peft_model
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 from torch.distributed.fsdp._fully_shard import _fsdp_param_group, _fsdp_state
-from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
+from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, is_bw
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
 
@@ -111,6 +113,7 @@ SHAPE_CASES = [
     Case(family="moe", variant="ep_ignored", layers=3),
 ]
 CASES = DENSE_CASES + PARTIAL_GC_CASES + SHAPE_CASES
+PREFETCH_CASES = [case for case in CASES if not case.raf]
 MESH_4_CASES = [Case(layers=3, gc=gc) for gc in ("nonreentrant", "reentrant")]
 
 
@@ -217,13 +220,29 @@ def _layout(model: nn.Module) -> list[list]:
     ]
 
 
-class _ReductionLog:
-    """Issued after the backward means by the final callback or the trainer's completion, so nothing overlaps it."""
+def _layer_index(fqn: str) -> int | None:
+    match = re.search(r"\blayers\.(\d+)\.", fqn)
+    return int(match[1]) if match else None
+
+
+class _CollectiveLog:
+    """A step's reduce-scatters and all-gathers, and where each decoder layer starts computing. A reduce issued after the
+    backward comes from the final callback or the trainer's completion, so nothing overlaps it."""
 
     def __init__(self):
         self.reduces: list[tuple[bool, bool]] = []
+        # ("gather" | "compute", decoder layer index or None, in backward)
+        self.events: list[tuple[str, int | None, bool]] = []
         self.completed = 0
         self._after_backward = False
+
+    def watch_layers(self, model: nn.Module) -> None:
+        for name, module in model.named_modules():
+            if match := re.search(r"\blayers\.(\d+)\.input_layernorm$", name):
+                module.register_forward_pre_hook(functools.partial(self._computes, int(match[1])))
+
+    def _computes(self, index: int, _module: nn.Module, _args: tuple) -> None:
+        self.events.append(("compute", index, is_bw()))
 
     @contextlib.contextmanager
     def after_backward(self):
@@ -236,11 +255,16 @@ class _ReductionLog:
     @contextlib.contextmanager
     def watch(self):
         real_reduce = _fsdp_param_group.foreach_reduce
+        real_gather = _fsdp_param_group.foreach_all_gather
         real_callback = _fsdp_state.FSDPState._root_post_backward_final_callback
 
         def foreach_reduce(fsdp_params, *args, **kwargs):
             self.reduces.append((self._after_backward, ".layers." in fsdp_params[0]._param_fqn))
             return real_reduce(fsdp_params, *args, **kwargs)
+
+        def foreach_all_gather(fsdp_params, *args, **kwargs):
+            self.events.append(("gather", _layer_index(fsdp_params[0]._param_fqn), is_bw()))
+            return real_gather(fsdp_params, *args, **kwargs)
 
         def callback(state):
             with self.after_backward():
@@ -248,15 +272,20 @@ class _ReductionLog:
 
         with (
             patch.object(_fsdp_param_group, "foreach_reduce", foreach_reduce),
+            patch.object(_fsdp_param_group, "foreach_all_gather", foreach_all_gather),
             patch.object(_fsdp_state.FSDPState, "_root_post_backward_final_callback", callback),
         ):
             yield
 
-    def take(self) -> tuple[int, int, int]:
+    def take(self) -> tuple[int, int, int, list[int], list[list]]:
+        """Reduces, layer reduces after the backward, completions, [forward, backward] gathers, the forward's events."""
+        gathers = [sum(kind == "gather" and in_bw == bw for kind, _, in_bw in self.events) for bw in (False, True)]
+        order = [[kind, index] for kind, index, in_bw in self.events if not in_bw]
         counts = (len(self.reduces), sum(after and layer for after, layer in self.reduces), self.completed)
         self.reduces.clear()
+        self.events.clear()
         self.completed = 0
-        return counts
+        return (*counts, gathers, order)
 
 
 def _set_window_end(model: nn.Module, case: Case, is_last: bool) -> None:
@@ -285,7 +314,7 @@ def _pipeline_backward(model: nn.Module, losses: list[torch.Tensor]) -> None:
     state._root_post_backward_final_callback()
 
 
-def _step(case: Case, model: nn.Module, step: int, log: _ReductionLog) -> float:
+def _step(case: Case, model: nn.Module, step: int, log: _CollectiveLog) -> float:
     rank = dist.get_rank()
     groups = fsdp.fsdp2_param_groups(model)
     with log.watch():
@@ -317,21 +346,40 @@ def _settled(model: nn.Module) -> bool:
     )
 
 
+def _unit_starts(model: nn.Module) -> list[int]:
+    """The first decoder layer of each shard group, in layer order."""
+    layers = sorted(
+        (int(match[1]), module)
+        for name, module in model.named_modules()
+        if (match := re.search(r"\blayers\.(\d+)$", name))
+    )
+    states = [layer._get_fsdp_state() for _, layer in layers]
+    return [
+        index
+        for position, (index, _) in enumerate(layers)
+        if not position or states[position] is not states[position - 1]
+    ]
+
+
 def _train(case: Case, unit: int, mesh, tp_mesh=None) -> dict:
     model, groups = _wrap(case, unit, mesh, tp_mesh)
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = torch.optim.SGD(params, lr=LR)
-    log = _ReductionLog()
+    log = _CollectiveLog()
+    log.watch_layers(model)
     record = {"groups": groups, "param_groups": len(fsdp.fsdp2_param_groups(model)), "loss": [], "grads": []}
     record |= {"weights": [], "reduces": [], "layer_reduces_after_backward": [], "completed": [], "settled": []}
+    record |= {"gathers": [], "forward_order": [], "unit_starts": _unit_starts(model)}
     for step in range(STEPS):
         record["loss"].append(_step(case, model, step, log))
         record["settled"].append(_settled(model))
         record["grads"].append([_digest(p.grad) if p.grad is not None else None for p in params])
-        reduces, after, completed = log.take()
+        reduces, after, completed, gathers, order = log.take()
         record["reduces"].append(reduces)
         record["layer_reduces_after_backward"].append(after)
         record["completed"].append(completed)
+        record["gathers"].append(gathers)
+        record["forward_order"].append(order)
         optimizer.step()
         model.zero_grad()
         record["weights"].append([_digest(p) for p in params])
@@ -376,6 +424,22 @@ def _dtype_blind_units_case(mesh) -> dict:
         return _attempt(_train, Case(variant="odd_layer"), 2, mesh)
 
 
+def _no_prefetch_case(case: Case, mesh) -> dict:
+    with patch.object(fsdp, "_install_forward_prefetch", lambda chain: None):
+        return _attempt(_train, case, 2, mesh)
+
+
+def _torch_forward_prefetch_case(mesh) -> dict:
+    """Negative control: FSDP2's own forward prefetch, which a recompute running the hooks takes too."""
+
+    def torch_prefetch(chain):
+        for module, target in itertools.pairwise(chain):
+            module.set_modules_to_forward_prefetch([target])
+
+    with patch.object(fsdp, "_install_forward_prefetch", torch_prefetch):
+        return _attempt(_train, Case(placement="call"), 2, mesh)
+
+
 def _resume_case(mesh, tmp: Path) -> dict:
     case = Case(layers=3)
     rank = dist.get_rank()
@@ -386,7 +450,7 @@ def _resume_case(mesh, tmp: Path) -> dict:
         return torch.optim.AdamW(model.parameters(), lr=1e-2, foreach=False)
 
     def adamw_step(model: nn.Module, optimizer: torch.optim.Optimizer, step: int) -> None:
-        _step(case, model, step, _ReductionLog())
+        _step(case, model, step, _CollectiveLog())
         optimizer.step()
         model.zero_grad()
 
@@ -435,6 +499,8 @@ def _worker(rank: int, out: str) -> None:
     results["torch_group_hooks"] = _torch_group_hooks_case(mesh)
     results["no_recompute_registration"] = _no_recompute_registration_case(mesh)
     results["dtype_blind_units"] = _dtype_blind_units_case(mesh)
+    results["no_prefetch"] = {case.name: _no_prefetch_case(case, mesh) for case in PREFETCH_CASES}
+    results["torch_forward_prefetch"] = _torch_forward_prefetch_case(mesh)
     results["resume"] = _attempt(_resume_case, mesh, Path(f"{out}.checkpoints"))
     with open(f"{out}.{rank}", "w") as fh:
         json.dump(results, fh)
@@ -572,6 +638,45 @@ def test_negative_control_a_unit_mixing_dtypes_fails_fsdp2s_dtype_check(runs):
     for rank_runs in runs:
         error = rank_runs["dtype_blind_units"].get("error", "")
         assert "uniform original parameter dtype" in error, rank_runs["dtype_blind_units"]
+
+
+@pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
+def test_each_unit_is_gathered_while_the_one_before_computes_under_zero2_only(runs, case):
+    """Under ZeRO-2 a group's forward gathers the next unit before the group's first layer computes; under ZeRO-3 a unit
+    is gathered after the last layer before it has computed."""
+    pairs = 0
+    for rank_runs in runs:
+        for unit in (1, *UNIT_SIZES):
+            run = _ok(rank_runs["cases"][f"{case.name}|{unit}"], case.name)
+            order = [tuple(event) for event in run["forward_order"][0]]
+            for before, start in itertools.pairwise(run["unit_starts"]):
+                pairs += 1
+                gathered = order.index(("gather", start))
+                if case.raf:
+                    assert gathered > order.index(("compute", start - 1)), (unit, start, order)
+                else:
+                    assert gathered < order.index(("compute", before)), (unit, start, order)
+    assert pairs, "no case had two units"
+
+
+@pytest.mark.parametrize("case", PREFETCH_CASES, ids=lambda case: case.name)
+def test_the_prefetch_changes_neither_training_nor_how_often_a_step_gathers(runs, case):
+    """The same gathers, forward and backward, and the same losses, gradients and weights as without it."""
+    for rank_runs in runs:
+        run = _ok(rank_runs["cases"][f"{case.name}|2"], case.name)
+        control = _ok(rank_runs["no_prefetch"][case.name], f"{case.name} without the prefetch")
+        for key in ("loss", "grads", "weights", "layout", "gathers", "reduces"):
+            assert run[key] == control[key], f"{case.name}: {key} differs without the prefetch"
+
+
+def test_negative_control_torchs_own_forward_prefetch_gathers_in_a_recompute(runs):
+    """FSDP2 prefetches from its pre-forward, which a recompute running the hooks reaches after the next unit's backward
+    resharded it."""
+    for rank_runs in runs:
+        run = _ok(rank_runs["cases"][f"{Case(placement='call').name}|2"], "call")
+        torch_prefetch = _ok(rank_runs["torch_forward_prefetch"], "torch_forward_prefetch")
+        assert [backward for _, backward in run["gathers"]] == [0] * STEPS, run["gathers"]
+        assert all(backward > 0 for _, backward in torch_prefetch["gathers"]), torch_prefetch["gathers"]
 
 
 def test_the_saved_checkpoint_is_the_same_at_every_unit_size(runs):
