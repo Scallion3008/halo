@@ -90,8 +90,16 @@ def _lora_bwd_branch(
     need_wb: bool,
     dx: torch.Tensor | None,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
-    grad_wb = torch.mm(g_2d.t(), h * scaling) if need_wb else None
-    grad_h = torch.mm(g_2d, w_b).mul_(scaling) if (need_x or need_wa) else None
+    if need_wb:
+        grad_wb = torch.empty((g_2d.shape[1], h.shape[1]), device=g_2d.device, dtype=g_2d.dtype)
+        grad_wb.addmm_(g_2d.t(), h, beta=0.0, alpha=scaling)
+    else:
+        grad_wb = None
+    if need_x or need_wa:
+        grad_h = torch.empty((g_2d.shape[0], w_b.shape[1]), device=g_2d.device, dtype=g_2d.dtype)
+        grad_h.addmm_(g_2d, w_b, beta=0.0, alpha=scaling)
+    else:
+        grad_h = None
     grad_wa = torch.mm(grad_h.t(), x_drop) if need_wa else None
     if need_x and dx is not None:
         if mask is not None:
