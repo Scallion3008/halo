@@ -648,9 +648,15 @@ def dispatched_receive_counts(layer, experts: torch.Tensor) -> tuple[int, ...] |
     return receive_counts(experts, layer.experts_per_rank) if layer.ep_size > 1 else None
 
 
-def nonzero_grouped_sort(layer, tokens: torch.Tensor, experts: torch.Tensor, weights: torch.Tensor):
+def nonzero_grouped_sort(
+    layer,
+    tokens: torch.Tensor,
+    experts: torch.Tensor,
+    weights: torch.Tensor,
+    rows: Callable[[int], int] | None = None,
+):
     """Grouped sort compacting DeepEP's padding with a device-sized ``nonzero``: the reference the counted compaction
-    must match bitwise."""
+    must match bitwise, ``rows`` sizing the sorted tokens as it does there."""
     N, width = experts.shape
     flat_indices = experts.reshape(-1)
     flat_weights = weights.reshape(-1)
@@ -667,7 +673,8 @@ def nonzero_grouped_sort(layer, tokens: torch.Tensor, experts: torch.Tensor, wei
     counts = sync_free_bincount(sorted_expert_ids, layer.experts_per_rank, dtype=torch.long)
     offs = torch.cumsum(counts, dim=0).to(torch.int32)
     inv_map = build_inv_map(sorted_token_idx, N, width)
-    sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
+    length = rows(sorted_token_idx.shape[0]) if rows is not None else None
+    sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, length)
     return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
 

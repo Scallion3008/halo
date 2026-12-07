@@ -10,10 +10,9 @@ from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
 from halo.hardware import current_device
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled
 from halo.kernels.gptoss_expert_ffn import (
-    FUSED_EXPERT_FFN_MIN_ROWS,
     fused_expert_ffn,
+    resolve_fused_expert_ffn_rows,
     supports_fused_expert_ffn,
-    warm_fused_expert_ffn,
 )
 from halo.kernels.lowp.spec import LowpSpec
 from halo.kernels.moe_permute import MoEExpertBiasGather
@@ -191,15 +190,15 @@ class EPGptOssMoELayer(EPMoELayerBase):
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
         """Grouped GEMMs, each plus its expert bias, around the clamped SwiGLU. On the interleaved layout a bf16 receive
-        of :data:`FUSED_EXPERT_FFN_MIN_ROWS` rows or more runs the fused expert FFN; a shorter one splits the gate/up
-        GEMM's output into contiguous halves, since a stride-2 view of a grouped_mm output gives NaN gradients."""
+        runs the fused expert FFN; another splits the gate/up GEMM's output into contiguous halves, since a stride-2 view
+        of a grouped_mm output gives NaN gradients."""
+        if self._runs_fused_expert_ffn(output_dtype):
+            weights = (getattr(self, name).to(output_dtype) for name in _FUSED_FFN_PARAMS)
+            glu = self._gptoss_glu
+            return fused_expert_ffn(
+                sorted_tokens.to(output_dtype), *weights, offs, sorted_expert_ids, alpha=glu.alpha, limit=glu.limit
+            )
         if self._fused_expert_ffn:
-            if sorted_tokens.shape[0] >= FUSED_EXPERT_FFN_MIN_ROWS and output_dtype == torch.bfloat16:
-                weights = (getattr(self, name).to(output_dtype) for name in _FUSED_FFN_PARAMS)
-                glu = self._gptoss_glu
-                return fused_expert_ffn(
-                    sorted_tokens.to(output_dtype), *weights, offs, sorted_expert_ids, alpha=glu.alpha, limit=glu.limit
-                )
             gate_up = self._grouped_proj_with_bias(
                 sorted_tokens, "gate_up_proj", offs, output_dtype, sorted_expert_ids
             )
@@ -211,12 +210,12 @@ class EPGptOssMoELayer(EPMoELayerBase):
         gated = self._gptoss_glu(gate, up)
         return self._grouped_proj_with_bias(gated.to(output_dtype), "down_proj", offs, output_dtype, sorted_expert_ids)
 
-    def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
-        """Also compiles the fused expert FFN, which the base warm-up's few rows per expert never reach."""
-        super()._warm_expert_gemm(device, dtype, hidden)
-        if self._fused_expert_ffn and dtype == torch.bfloat16:
-            weights = (getattr(self, name).to(dtype) for name in _FUSED_FFN_PARAMS)
-            warm_fused_expert_ffn(*weights, alpha=self._gptoss_glu.alpha, limit=self._gptoss_glu.limit)
+    def _runs_fused_expert_ffn(self, output_dtype: torch.dtype) -> bool:
+        return self._fused_expert_ffn and output_dtype == torch.bfloat16
+
+    def _receive_rows(self, receive: int, output_dtype: torch.dtype) -> int:
+        """The fused expert FFN's, which pads a small receive so QuACK's host launch plans repeat."""
+        return resolve_fused_expert_ffn_rows(receive) if self._runs_fused_expert_ffn(output_dtype) else receive
 
     def _grouped_proj_with_bias(
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype, eids: torch.Tensor

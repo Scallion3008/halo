@@ -1096,8 +1096,6 @@ MANIFEST: dict[str, TestSpec] = {
             Row("--family nemotron_h --no-latent", markers=("gpu", "core", "2gpu", "ep", "moe", "nemotron")),
             # Every pick on rank 0's experts: rank 1 reduces Muse Spark's post-expert norm from an empty receive.
             Row("--family muse_spark --empty-rank", markers=("gpu", "core", "2gpu", "ep", "moe", "muse")),
-            # Every gpt-oss expert call through the fused expert FFN, which a tiny model's receives never reach.
-            Row("--family gpt_oss --fused-expert-ffn", markers=("gpu", "core", "2gpu", "ep", "moe", "gptoss")),
             Row(
                 "--family nemotron_h --no-latent --expert-tp-size 2",
                 nproc=4,
