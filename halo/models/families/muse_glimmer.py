@@ -1,17 +1,25 @@
-"""Persistent Triton centered RMSNorm (skipping frozen dW) + native F.rms_norm for Muse Glimmer."""
+"""Fused Triton norms, attention glue, fixed-length FA3, post-norm residuals and supervised head CE for Muse Glimmer."""
 
 from __future__ import annotations
 
+import weakref
+
 import torch
 from liger_kernel.transformers import LigerRMSNorm
+from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
+from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_int
 from halo.kernels.centered_rmsnorm import centered_rmsnorm_add_frozen_weight, centered_rmsnorm_frozen_weight
 from halo.kernels.fused_mul_sigmoid import fused_mul_sigmoid
 from halo.kernels.fused_qk_norm_rope import fused_qk_norm_rope
 from halo.kernels.strided_rmsnorm import strided_rmsnorm_unscaled
+from halo.models.attention.packed_position_ids import get_stashed_position_ids
+from halo.models.attention.selection import flash_kernel
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.head_transform import resolve_head_transform
+from halo.models.peft_lora_fast import try_joint_lora_3
 
 UPSTREAM_CENTERED_RMS_NORM_FORWARD = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm.forward
 UPSTREAM_RMS_NORM_CLS = getattr(modeling_muse_glimmer, "MuseGlimmerRMSNorm", None) or getattr(
@@ -23,9 +31,43 @@ UPSTREAM_DECODER_LAYER_CLS = getattr(modeling_muse_glimmer, "MuseGlimmerTextDeco
 UPSTREAM_DECODER_LAYER_FORWARD = (
     UPSTREAM_DECODER_LAYER_CLS.forward if UPSTREAM_DECODER_LAYER_CLS is not None else None
 )
+UPSTREAM_COND_GEN_CLS = getattr(modeling_muse_glimmer, "MuseGlimmerForConditionalGeneration", None)
+UPSTREAM_COND_GEN_FORWARD = UPSTREAM_COND_GEN_CLS.forward if UPSTREAM_COND_GEN_CLS is not None else None
+_SUPERVISED_HEAD_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_SUPERVISED_HEAD_MIN_TOKENS", 2048)
+_FUSED_HEAD_CE_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_HEAD_CE_MIN_TOKENS", 16384)
+_FIXED_LEN_FA3 = env_flag("HALO_MUSE_GLIMMER_FIXED_LEN_FA3", True)
 _MAX_PERSISTENT_COLS = 16384
 _MAX_STRIDED_RMS_COLS = 1024
 _MAX_ROPE_DIM = 512
+_FA3_FIXED_FN: object = False
+_POSIDS_CACHE: tuple[weakref.ref[torch.Tensor], int, int, bool] | None = None
+
+
+def _get_fa3_fixed_fn():
+    global _FA3_FIXED_FN
+    if _FA3_FIXED_FN is False:
+        try:
+            _FA3_FIXED_FN = flash_kernel("flash_attention_3", varlen=False)
+        except ImportError:
+            _FA3_FIXED_FN = None
+    return _FA3_FIXED_FN
+
+
+def _is_plain_position_ids(position_ids: torch.Tensor | None, seq_len: int) -> bool:
+    global _POSIDS_CACHE
+    if position_ids is None:
+        return True
+    if position_ids.ndim != 2 or position_ids.shape[-1] != seq_len:
+        return False
+    version = position_ids._version
+    if _POSIDS_CACHE is not None:
+        ref, cached_ver, cached_seq, cached_ok = _POSIDS_CACHE
+        if ref() is position_ids and cached_ver == version and cached_seq == seq_len:
+            return cached_ok
+    expected = torch.arange(seq_len, device=position_ids.device, dtype=position_ids.dtype)
+    is_plain = bool((position_ids == expected).all().item())
+    _POSIDS_CACHE = (weakref.ref(position_ids), version, seq_len, is_plain)
+    return is_plain
 
 
 def _norm_eps(module: torch.nn.Module) -> float:
@@ -111,31 +153,62 @@ def _fused_attn_glue_forward(
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
 
-    q_bsh = self.q_proj(hidden_states).view(hidden_shape)
-    k_bsh = self.k_proj(hidden_states).view(hidden_shape)
-    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+    joint = try_joint_lora_3(hidden_states, self.q_proj, self.k_proj, self.v_proj, self.training)
+    if joint is not None:
+        q_raw, k_raw, v_raw = joint
+        q_bsh = q_raw.view(hidden_shape)
+        k_bsh = k_raw.view(hidden_shape)
+        v_bsh = v_raw.view(hidden_shape)
+    else:
+        q_bsh = self.q_proj(hidden_states).view(hidden_shape)
+        k_bsh = self.k_proj(hidden_states).view(hidden_shape)
+        v_bsh = self.v_proj(hidden_states).view(hidden_shape)
 
     query_states, key_states = fused_qk_norm_rope(
         q_bsh, k_bsh, cos, sin, _norm_eps(self.qk_norm), float(self.qk_scale_factor)
     )
 
-    if cache is not None:
-        key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+    fa3_fn = _get_fa3_fixed_fn() if _FIXED_LEN_FA3 else None
+    if (
+        fa3_fn is not None
+        and self.config._attn_implementation == "flash_attention_3"
+        and attention_mask is None
+        and cache is None
+        and (not self.training or self.attention_dropout == 0.0)
+        and get_stashed_position_ids(self) is None
+        and "cu_seq_lens_q" not in kwargs
+        and _is_plain_position_ids(kwargs.get("position_ids"), input_shape[-1])
+    ):
+        win = (int(self.sliding_window) - 1, 0) if self.sliding_window is not None else (-1, -1)
+        res = fa3_fn(
+            query_states.transpose(1, 2),
+            key_states.transpose(1, 2),
+            v_bsh,
+            softmax_scale=self.scaling,
+            causal=True,
+            window_size=win,
+        )
+        attn_output = res[0] if isinstance(res, tuple) else res
+        attn_weights = None
+    else:
+        value_states = v_bsh.transpose(1, 2)
+        if cache is not None:
+            key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
 
-    attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
-        self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
-    )
-    attn_output, attn_weights = attention_interface(
-        self,
-        query_states,
-        key_states,
-        value_states,
-        attention_mask,
-        dropout=self.attention_dropout if self.training else 0.0,
-        scaling=self.scaling,
-        sliding_window=self.sliding_window,
-        **kwargs,
-    )
+        attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+        )
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=self.attention_dropout if self.training else 0.0,
+            scaling=self.scaling,
+            sliding_window=self.sliding_window,
+            **kwargs,
+        )
 
     attn_output = attn_output.reshape(*input_shape, -1)
     if not attn_output.is_contiguous():
@@ -191,6 +264,118 @@ def _fused_decoder_layer_forward(
     return centered_rmsnorm_add_frozen_weight(hidden_states, residual, post_ffn.weight, _norm_eps(post_ffn))
 
 
+def _fused_cond_gen_forward(self, *args, **kwargs):
+    labels = kwargs.get("labels")
+    shift_labels = kwargs.get("shift_labels")
+    head = getattr(self, "lm_head", None)
+    logits_to_keep = kwargs.get("logits_to_keep", 0)
+    if (
+        not self.training
+        or not torch.is_grad_enabled()
+        or (labels is None and shift_labels is None)
+        or not isinstance(head, torch.nn.Linear)
+        or type(head).forward is not torch.nn.Linear.forward
+        or head.bias is not None
+        or head.weight.requires_grad
+        or not head.weight.is_cuda
+        or logits_to_keep != 0
+        or kwargs.get("return_dict", True) is False
+    ):
+        return UPSTREAM_COND_GEN_FORWARD(self, *args, **kwargs)
+
+    model_kwargs = dict(kwargs)
+    labels = model_kwargs.pop("labels", None)
+    shift_labels = model_kwargs.pop("shift_labels", None)
+    num_items_in_batch = model_kwargs.pop("num_items_in_batch", None)
+    return_token_accuracy = bool(model_kwargs.pop("return_token_accuracy", False))
+    model_kwargs.pop("logits_to_keep", None)
+    model_kwargs["return_dict"] = True
+
+    outputs = self.model(*args, **model_kwargs)
+    hidden = outputs.last_hidden_state
+    if not hidden.is_cuda:
+        return UPSTREAM_COND_GEN_FORWARD(self, *args, **kwargs)
+
+    transform = resolve_head_transform(self)
+    weight, bias = transform.kept_rows(head.weight, head.bias)
+    weight = weight.detach()
+    scaled_hidden = transform.scale_hidden(hidden)
+    flat_hidden = scaled_hidden.reshape(-1, scaled_hidden.shape[-1])
+    if shift_labels is None:
+        flat_targets = torch.nn.functional.pad(labels, (0, 1), value=-100)[:, 1:].reshape(-1)
+    else:
+        flat_targets = shift_labels.reshape(-1)
+
+    n_tokens = flat_hidden.shape[0]
+    n_valid: int | None = None
+    if n_tokens >= _SUPERVISED_HEAD_MIN_TOKENS:
+        valid_idx = torch.nonzero(flat_targets != -100, as_tuple=False).squeeze(-1)
+        n_valid = int(valid_idx.numel())
+        if n_valid == 0:
+            out = CausalLMOutputWithPast(
+                loss=hidden.sum() * 0.0,
+                logits=None,
+                past_key_values=getattr(outputs, "past_key_values", None),
+                hidden_states=getattr(outputs, "hidden_states", None),
+                attentions=getattr(outputs, "attentions", None),
+            )
+            if return_token_accuracy:
+                out.token_accuracy = torch.zeros((), device=hidden.device, dtype=torch.float32)
+            return out
+        if n_valid < n_tokens:
+            flat_hidden = flat_hidden.index_select(0, valid_idx)
+            flat_targets = flat_targets.index_select(0, valid_idx)
+
+    pred_tokens = None
+    if flat_hidden.shape[0] >= _FUSED_HEAD_CE_MIN_TOKENS:
+        liger_hidden = flat_hidden * transform.logit_scale if transform.logit_scale is not None else flat_hidden
+        res = liger_fused_linear_cross_entropy(
+            liger_hidden,
+            weight,
+            flat_targets,
+            bias,
+            ignore_index=-100,
+            reduction="sum",
+            softcap=transform.softcap,
+            accum_dtype=torch.float32,
+            return_predicted_tokens=return_token_accuracy,
+        )
+        loss_sum = res.loss if hasattr(res, "loss") else (res[0] if isinstance(res, tuple) else res)
+        pred_tokens = (
+            getattr(res, "predicted_tokens", None)
+            if hasattr(res, "loss")
+            else (res[1] if isinstance(res, tuple) and len(res) > 1 else None)
+        )
+    else:
+        logits = torch.nn.functional.linear(flat_hidden, weight, bias)
+        logits = transform.scale_logits(logits)
+        loss_sum = torch.nn.functional.cross_entropy(
+            logits.float(), flat_targets, ignore_index=-100, reduction="sum"
+        )
+        if return_token_accuracy:
+            pred_tokens = logits.detach().argmax(dim=-1)
+
+    if num_items_in_batch is not None:
+        loss = loss_sum / num_items_in_batch
+    elif n_valid is not None:
+        loss = loss_sum / max(n_valid, 1)
+    else:
+        valid = (flat_targets != -100).sum().clamp(min=1)
+        loss = loss_sum / valid
+
+    out = CausalLMOutputWithPast(
+        loss=loss,
+        logits=None,
+        past_key_values=getattr(outputs, "past_key_values", None),
+        hidden_states=getattr(outputs, "hidden_states", None),
+        attentions=getattr(outputs, "attentions", None),
+    )
+    if return_token_accuracy and pred_tokens is not None:
+        valid_mask = flat_targets != -100
+        out.token_accuracy = ((pred_tokens == flat_targets) & valid_mask).sum().float() / valid_mask.sum().clamp(min=1)
+    return out
+
+
 def apply_muse_glimmer_patches() -> None:
     """Idempotent. Controlled by ``HALO_MUSE_GLIMMER_FUSED_*`` env vars (default on)."""
     if env_flag("HALO_MUSE_GLIMMER_FUSED_NORM", True):
@@ -209,3 +394,9 @@ def apply_muse_glimmer_patches() -> None:
         and UPSTREAM_DECODER_LAYER_CLS.forward is not _fused_decoder_layer_forward
     ):
         patch_layer_forward(UPSTREAM_DECODER_LAYER_CLS, _fused_decoder_layer_forward)
+    if (
+        env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD_CE", True)
+        and UPSTREAM_COND_GEN_CLS is not None
+        and UPSTREAM_COND_GEN_CLS.forward is not _fused_cond_gen_forward
+    ):
+        patch_layer_forward(UPSTREAM_COND_GEN_CLS, _fused_cond_gen_forward)
