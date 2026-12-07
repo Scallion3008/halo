@@ -6,6 +6,7 @@ import pytest
 import torch
 import torch.distributed as dist
 
+from halo.trainers.parallelism import grad_clipping
 from halo.trainers.parallelism.grad_clipping import local_grad_norm_sq
 from tests.common.gloo import run_gloo_ranks
 
@@ -53,6 +54,28 @@ def test_local_value_matches_the_per_tensor_reference(topology):
         torch.testing.assert_close(got[name], _reference_norm_sq(shards), rtol=1e-6, atol=0)
     for empty in (name for name, shards in buckets.items() if not shards):
         assert got[empty].item() == 0.0
+
+
+@pytest.mark.parametrize("cutoff", [1, 10, 10**9], ids=["every shard alone", "both routes", "one foreach"])
+def test_large_shards_skip_the_foreach_norm(monkeypatch, cutoff):
+    """At or past the cutoff a shard takes its own reduction, since ``_foreach_norm``'s launches hold a large one to a
+    fraction of the bandwidth; the shards below it still share one ``_foreach_norm``, and the value is the same."""
+    monkeypatch.setattr(grad_clipping, "PER_TENSOR_NORM_MIN_NUMEL", cutoff)
+    foreach_norm = torch._foreach_norm
+    lists: list[list[int]] = []
+
+    def recording_foreach_norm(tensors, *args, **kwargs):
+        lists.append([id(t) for t in tensors])
+        return foreach_norm(tensors, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "_foreach_norm", recording_foreach_norm)
+    shards = _shards(0, "other", 0)  # 20, 9, 12 and 7 elements, bf16 and fp32 mixed, one transposed
+
+    got = local_grad_norm_sq(shards, device="cpu")
+
+    small = [id(s) for s in shards if s.numel() < cutoff]
+    assert lists == ([small] if small else [])
+    torch.testing.assert_close(got, _reference_norm_sq(shards), rtol=1e-6, atol=0)
 
 
 def _worker(rank: int, out: str) -> None:
