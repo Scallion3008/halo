@@ -3,6 +3,9 @@ warm-up checks."""
 
 from __future__ import annotations
 
+import os
+from unittest import mock
+
 import torch
 from torch import nn
 from transformers.models.gpt_oss.configuration_gpt_oss import GptOssConfig
@@ -68,9 +71,11 @@ def gemm_layer(family: str, layout: str, variant: str, device: torch.device | st
     for parameter in block.parameters():
         nn.init.normal_(parameter, std=0.02)
     world_size, ep_size = GEMM_LAYOUTS[layout]
-    layer = stubbed_rank_ep_layer(
-        layer_cls, block.to(torch.bfloat16), world_size, ep_size, 0, grouped=True, **GEMM_VARIANTS[variant]
-    ).to(device)
+    # On Hopper GptOss would take the fused expert FFN, whose QuACK GEMMs are not the grouped GEMM these layers test.
+    with mock.patch.dict(os.environ, {"HALO_GPTOSS_FUSED_EXPERT_FFN": "0"}):
+        layer = stubbed_rank_ep_layer(
+            layer_cls, block.to(torch.bfloat16), world_size, ep_size, 0, grouped=True, **GEMM_VARIANTS[variant]
+        ).to(device)
     if variant == "mxfp8":
         layer.set_lowp_compute(LowpSpec(precision="fp8"), weight_cacheable=True)
     return layer
