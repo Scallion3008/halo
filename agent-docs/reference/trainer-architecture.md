@@ -349,6 +349,9 @@ norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 
 - DTensor params (TP, EP+TP): take the local shard via `._local_tensor` and all-reduce shard norms
   over the group that tiles them into the non-expert norm.
+- FSDP2 without a device mesh (EP, EP+CP): the group is the shard group of the first non-expert DTensor
+  among the clipped parameters, picked by their order, never by which grads exist, so every rank joins
+  the same reduce; with no such parameter, the pipeline stage group.
 - ETP: all-reduce expert shard norms within `expert_tp_group` first.
 - All EP topologies: all-reduce expert norms within the dispatch (sub-EP) group.
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
