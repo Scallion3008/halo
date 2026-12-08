@@ -149,6 +149,7 @@ class _DocumentLayout(NamedTuple):
 class _CausalMaskSpec(NamedTuple):
     sliding_window: int | None
     packed_sequence_mask: torch.Tensor | None
+    from_vmap_vision_overlay: bool = False
 
 
 _LAZY_MASK_METADATA_FUNCS = frozenset(
@@ -182,8 +183,20 @@ _LAZY_MASK_METADATA_FUNCS = frozenset(
         torch.Tensor.is_complex,
         torch.Tensor.is_signed,
         torch.Tensor.is_inference,
+        torch.Tensor.is_conj,
+        torch.Tensor.is_neg,
+        torch.Tensor.is_pinned,
         torch.Tensor.stride,
         torch.Tensor.storage_offset,
+        torch.Tensor.record_stream,
+        # Module-level metadata predicates (e.g. FSDP2 _cast_fp_tensor calls torch.is_floating_point(x)).
+        torch.is_floating_point,
+        torch.is_complex,
+        torch.is_signed,
+        torch.is_conj,
+        torch.is_neg,
+        torch.is_inference,
+        torch.numel,
     }
 )
 
@@ -207,30 +220,55 @@ def _closure_var(fn: Callable, name: str) -> Any:
     return closure[idx].cell_contents
 
 
-def _match_base_causal_mask(fn: Callable) -> tuple[bool, int | None]:
+def _is_noop_blockwise_overlay(fn: Callable) -> bool:
+    """True when ``fn`` is ``blockwise_overlay(block_sequence_ids)`` with every token marked causal (``-1``)."""
+    if getattr(fn, "__qualname__", None) != "blockwise_overlay.<locals>.inner_mask":
+        return False
+    block_ids = _closure_var(fn, "block_sequence_ids")
+    return isinstance(block_ids, torch.Tensor) and not is_tracing(block_ids) and bool((block_ids == -1).all())
+
+
+def _match_base_causal_mask(fn: Callable) -> tuple[bool, int | None, bool]:
     if fn is causal_mask_function:
-        return True, None
+        return True, None, False
     if getattr(fn, "__qualname__", None) == "and_masks.<locals>.and_mask":
         fns = _closure_var(fn, "mask_functions")
-        if (
-            isinstance(fns, tuple)
-            and len(fns) == 2
-            and getattr(fns[0], "__qualname__", None) == "sliding_window_overlay.<locals>.inner_mask"
-            and fns[1] is causal_mask_function
-        ):
-            window = _closure_var(fns[0], "sliding_window")
-            if isinstance(window, int) and window >= 2:
-                return True, window
-    return False, None
+        if isinstance(fns, tuple) and len(fns) == 2:
+            if (
+                getattr(fns[0], "__qualname__", None) == "sliding_window_overlay.<locals>.inner_mask"
+                and fns[1] is causal_mask_function
+            ):
+                window = _closure_var(fns[0], "sliding_window")
+                if isinstance(window, int) and window >= 2:
+                    return True, window, False
+            # Gemma4Model.create_masks_for_vision_model emits AND(OR(causal, blockwise_overlay), sliding_window)
+            # with use_vmap=True, local_size=None; when block_sequence_ids is all -1 (text-only), the OR is pure causal.
+            if (
+                getattr(fns[0], "__qualname__", None) == "or_masks.<locals>.or_mask"
+                and getattr(fns[1], "__qualname__", None) == "sliding_window_overlay.<locals>.inner_mask"
+            ):
+                or_fns = _closure_var(fns[0], "mask_functions")
+                window = _closure_var(fns[1], "sliding_window")
+                if (
+                    isinstance(or_fns, tuple)
+                    and len(or_fns) == 2
+                    and or_fns[0] is causal_mask_function
+                    and isinstance(window, int)
+                    and window >= 2
+                    and _is_noop_blockwise_overlay(or_fns[1])
+                ):
+                    return True, window, True
+    return False, None, False
 
 
 def _match_causal_mask_spec(fn: Callable) -> _CausalMaskSpec | None:
-    """Recognize the four standard causal mask functions emitted by ``transformers.masking_utils``: pure causal,
-    sliding-window causal, and their packed-document forms. Anything else (bidirectional, custom overlays,
-    ``block_sequence_ids``) returns ``None`` and keeps dense ``sdpa_mask``."""
-    matched, window = _match_base_causal_mask(fn)
+    """Recognize the standard causal mask functions emitted by ``transformers.masking_utils``: pure causal,
+    sliding-window causal, their packed-document forms, and text-only ``create_masks_for_vision_model`` sliding
+    overlays whose ``block_sequence_ids`` are all ``-1``. Anything else (bidirectional, vision spans, custom overlays)
+    returns ``None`` and keeps dense ``sdpa_mask``."""
+    matched, window, from_vision = _match_base_causal_mask(fn)
     if matched:
-        return _CausalMaskSpec(window, None)
+        return _CausalMaskSpec(window, None, from_vision)
     if getattr(fn, "__qualname__", None) == "and_masks.<locals>.and_mask":
         fns = _closure_var(fn, "mask_functions")
         if isinstance(fns, tuple) and len(fns) == 2:
@@ -241,9 +279,9 @@ def _match_causal_mask_spec(fn: Callable) -> _CausalMaskSpec | None:
             ):
                 inner = _closure_var(remapped, "mask_function")
                 psm = _closure_var(packed_fn, "packed_sequence_mask")
-                matched, window = _match_base_causal_mask(inner)
+                matched, window, from_vision = _match_base_causal_mask(inner)
                 if matched and isinstance(psm, torch.Tensor):
-                    return _CausalMaskSpec(window, psm)
+                    return _CausalMaskSpec(window, psm, from_vision)
     return None
 
 
@@ -259,6 +297,33 @@ def _is_full_slice(key: Any, shape: tuple[int, ...]) -> bool:
         if start != 0 or stop != size or step != 1:
             return False
     return True
+
+
+def _is_noop_to(mask: _LazyCausalMask, args: tuple[Any, ...], kwargs: dict[str, Any] | None) -> bool:
+    """Whether ``mask.to(*args[1:], **kwargs)`` keeps the same device, ``torch.bool`` dtype, and ``copy=False``."""
+    kw = kwargs or {}
+    if kw.get("copy", False):
+        return False
+    if kw.get("memory_format") is not None:
+        return False
+    target_device = kw.get("device")
+    target_dtype = kw.get("dtype")
+    for arg in args[1:]:
+        if isinstance(arg, torch.Tensor):
+            target_device = arg.device
+            target_dtype = arg.dtype
+        elif isinstance(arg, torch.dtype):
+            target_dtype = arg
+        elif isinstance(arg, (torch.device, str, int)):
+            target_device = arg
+        elif isinstance(arg, bool):
+            # Positional non_blocking / copy: be conservative if ambiguous.
+            return False
+        else:
+            return False
+    if target_dtype is not None and target_dtype != torch.bool:
+        return False
+    return target_device is None or torch.device(target_device) == mask.device
 
 
 def _unwrap_lazy_masks(obj: Any) -> Any:
@@ -323,6 +388,8 @@ class _LazyCausalMask(torch.Tensor):
             return super().__torch_function__(func, types, args, kwargs)
         if func is torch.Tensor.detach and args and isinstance(args[0], _LazyCausalMask):
             return args[0]
+        if func is torch.Tensor.to and args and isinstance(args[0], _LazyCausalMask) and _is_noop_to(args[0], args, kwargs):
+            return args[0]
         if (
             func is torch.Tensor.__getitem__
             and len(args) == 2
@@ -370,7 +437,6 @@ def sdpa_flex_sliding_mask(
     }
     if (
         not lazy_causal_mask_enabled()
-        or use_vmap
         or batch_size < 1
         or q_length < 1
         or q_length != kv_length
@@ -384,12 +450,17 @@ def sdpa_flex_sliding_mask(
         return sdpa_mask(**sdpa_kwargs)
 
     spec = _match_causal_mask_spec(mask_function)
-    if spec is None or spec.sliding_window != local_size:
+    if spec is None:
+        return sdpa_mask(**sdpa_kwargs)
+    if spec.from_vmap_vision_overlay:
+        if local_size is not None and local_size != spec.sliding_window:
+            return sdpa_mask(**sdpa_kwargs)
+    elif use_vmap or spec.sliding_window != local_size:
         return sdpa_mask(**sdpa_kwargs)
 
     padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
     if allow_is_causal_skip and _ignore_causal_mask_sdpa(
-        padding_mask, q_length, kv_length, q_offset, kv_offset, local_size
+        padding_mask, q_length, kv_length, q_offset, kv_offset, spec.sliding_window
     ):
         return None
     if padding_mask is not None and (
