@@ -14,6 +14,7 @@ from halo.kernels.cute_attention import (
     _hd256_qkv_view,
     _use_hd256_fused_bwd,
 )
+from halo.models.attention import sdpa_flex_sliding as sfs
 
 
 @pytest.mark.cpu
@@ -153,6 +154,64 @@ def test_hd256_backward_dispatches_to_fused_when_eligible(monkeypatch: pytest.Mo
         needs_v=True,
     )
     assert called == ["fused"]
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("packed", [False, True])
+def test_short_sliding_hd256_packable_gqa_routes_to_cute_on_blackwell(
+    monkeypatch: pytest.MonkeyPatch, packed: bool
+):
+    called: list[dict] = []
+
+    def fake_cute(q, k, v, *, scale, window_size=None, cu_seqlens=None, max_seqlen=None):
+        called.append({"window_size": window_size, "cu_seqlens": cu_seqlens, "max_seqlen": max_seqlen})
+        return q.transpose(1, 2).contiguous()
+
+    def fail_fa4(*args, **kwargs):
+        raise AssertionError("FA4 short causal should not run for packable-GQA head_dim=256 on Blackwell")
+
+    monkeypatch.setattr(sfs, "is_blackwell_gpu", lambda: True)
+    monkeypatch.setattr(sfs, "cute_attention_unsupported", lambda *args, **kwargs: None)
+    monkeypatch.setattr(sfs, "cute_attention", fake_cute)
+    monkeypatch.setattr(sfs, "_fa4_short_causal_attention", fail_fa4)
+
+    q = torch.zeros(1, 16, 1024, 256, dtype=torch.bfloat16)
+    k = torch.zeros(1, 8, 1024, 256, dtype=torch.bfloat16)
+    v = torch.zeros(1, 8, 1024, 256, dtype=torch.bfloat16)
+    if packed:
+        cu = torch.tensor([0, 600, 1024], dtype=torch.int32)
+        monkeypatch.setattr(sfs, "_causal_or_varlen_layout", lambda *args, **kwargs: (False, cu, 600))
+    else:
+        monkeypatch.setattr(sfs, "_causal_or_varlen_layout", lambda *args, **kwargs: (True, None, 1024))
+
+    out = sfs._try_short_sliding_attention(
+        q, k, v, attention_mask=None, scale=256**-0.5, causal=True, sliding_window=1024
+    )
+    assert out is not None and out.shape == (1, 1024, 16, 256)
+    assert len(called) == 1
+    assert called[0]["window_size"] is None
+    if packed:
+        assert called[0]["cu_seqlens"] is not None and called[0]["max_seqlen"] == 600
+    else:
+        assert called[0]["cu_seqlens"] is None and called[0]["max_seqlen"] is None
+
+
+@pytest.mark.cpu
+def test_short_sliding_hd256_mha_keeps_fa4_on_blackwell(monkeypatch: pytest.MonkeyPatch):
+    called: list[str] = []
+    monkeypatch.setattr(sfs, "is_blackwell_gpu", lambda: True)
+    monkeypatch.setattr(sfs, "_fa4_available", lambda: True)
+    monkeypatch.setattr(sfs, "flash_attention_deterministic", lambda: False)
+    monkeypatch.setattr(sfs, "_fa4_short_causal_attention", lambda q, k, v, *, scale: (called.append("fa4"), q.transpose(1, 2))[1])
+
+    q = torch.zeros(1, 8, 1024, 256, dtype=torch.bfloat16)
+    k = torch.zeros(1, 8, 1024, 256, dtype=torch.bfloat16)
+    v = torch.zeros(1, 8, 1024, 256, dtype=torch.bfloat16)
+    out = sfs._try_short_sliding_attention(
+        q, k, v, attention_mask=None, scale=256**-0.5, causal=True, sliding_window=1024
+    )
+    assert out is not None
+    assert called == ["fa4"]
 
 
 if __name__ == "__main__":

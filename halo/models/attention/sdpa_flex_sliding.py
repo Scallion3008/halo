@@ -27,6 +27,7 @@ from halo.env import env_flag, env_pinned, env_str
 from halo.hardware import is_blackwell_gpu, is_hopper_gpu
 from halo.kernels.cute_attention import (
     _cute_stack_available,
+    _use_hd256_fused_bwd,
     cute_attention,
     cute_attention_unsupported,
     warm_cute_attention_kernels,
@@ -1047,6 +1048,39 @@ def _try_short_sliding_attention(
     if backend == "flex":
         return None
 
+    # On Blackwell, route short sliding calls (S <= sliding_window) for packable-GQA head_dim=256 directly to
+    # cute_attention (which uses cached _HD256FusedBackwardSm100 instead of FA4's slower 2-pass backward and works
+    # identically for dense, varlen, and deterministic runs).
+    if (
+        backend in ("auto", "cute")
+        and is_blackwell_gpu()
+        and (
+            backend == "cute"
+            or (
+                head_dim == _TUNED_HEAD_DIM
+                and _use_hd256_fused_bwd(
+                    q_heads,
+                    kv_heads,
+                    q_in.shape[-2],
+                    window_size=None,
+                    is_varlen=cu_seqlens is not None,
+                    max_seqlen=max_len,
+                )
+            )
+        )
+        and cute_attention_unsupported(q_in.dtype, q_in.device, head_dim, q_heads, kv_heads, window_size=None) is None
+    ):
+        with torch.autocast(q_in.device.type, enabled=False):
+            return cute_attention(
+                q_in,
+                k_in,
+                v_in,
+                scale=scale,
+                window_size=None,
+                cu_seqlens=cu_seqlens,
+                max_seqlen=max_len if cu_seqlens is not None else None,
+            )
+
     deterministic = torch.are_deterministic_algorithms_enabled() or flash_attention_deterministic()
     if cu_seqlens is None:
         if (
@@ -1844,6 +1878,13 @@ def fa4_short_causal_calls(model: torch.nn.Module) -> set[AttentionCall]:
         and call.head_dim in _FA4_SHORT_CAUSAL_HEAD_DIMS
         and call.kv_heads >= 1
         and call.heads % call.kv_heads == 0
+        and not (
+            call.head_dim == _TUNED_HEAD_DIM
+            and _cute_stack_available()
+            and _use_hd256_fused_bwd(
+                call.heads, call.kv_heads, call.window, window_size=None, is_varlen=False, max_seqlen=None
+            )
+        )
     }
 
 
