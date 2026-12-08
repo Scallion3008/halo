@@ -202,13 +202,15 @@ class _CountingSort(torch.autograd.Function):
         return grad.view(ctx.weights_shape), None, None, None
 
 
-# Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
-# that change every step.
-@torch.compiler.disable
 def _counting_sort(
     experts: torch.Tensor, weights: torch.Tensor, num_local_experts: int, counts: tuple[int, ...] | None
 ):
     return _CountingSort.apply(weights, experts, num_local_experts, counts)
+
+
+# Eager under torch.compile, as its kernels are already fused and, traced, the host counts would become graph inputs
+# that change every step. Only a compiled caller takes it: called eagerly it costs a dynamo context per call.
+_counting_sort_outside_compile = torch.compiler.disable(_counting_sort)
 
 
 def _argsort_routing(
@@ -252,6 +254,8 @@ def sort_routing_by_expert(
     if counts is not None and len(counts) != num_local_experts:
         raise ValueError(f"{len(counts)} receive counts for {num_local_experts} local experts")
     if experts.is_cuda:
+        if torch.compiler.is_compiling():
+            return _counting_sort_outside_compile(experts, weights, num_local_experts, counts)
         return _counting_sort(experts, weights, num_local_experts, counts)
     return _argsort_routing(experts, weights, num_local_experts, counts)
 

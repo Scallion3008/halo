@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
+from contextlib import nullcontext
 
 import torch
 import torch.nn as nn
@@ -254,7 +255,11 @@ class EPExpertComputeMixin:
             )
         )
 
-        with torch.amp.autocast("cuda", dtype=output_dtype):
+        with (
+            torch.amp.autocast("cuda", dtype=output_dtype)
+            if self._expert_ffn_autocasts(output_dtype)
+            else nullcontext()
+        ):
             expert_out = self._grouped_expert_ffn(sorted_tokens, offs, sorted_expert_ids, output_dtype)
 
         return MoEWeightedUnpermute.apply(
@@ -271,6 +276,11 @@ class EPExpertComputeMixin:
         """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends, and the rows past the last
         are the padding :meth:`_receive_rows` asks for."""
         return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
+
+    def _expert_ffn_autocasts(self, output_dtype: torch.dtype) -> bool:
+        """Whether :meth:`_grouped_expert_ffn` runs under autocast to ``output_dtype``; a family whose FFN runs no op
+        autocast casts skips the context."""
+        return True
 
     def _receive_rows(self, receive: int, output_dtype: torch.dtype) -> int:
         """The rows :meth:`_grouped_expert_ffn` takes a receive of ``receive`` sorted rows in. A row past them is zero

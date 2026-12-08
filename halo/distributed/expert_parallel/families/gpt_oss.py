@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -146,7 +148,8 @@ class EPGptOssMoELayer(EPMoELayerBase):
         flat = hidden_states.view(-1, H)
 
         bias = getattr(self, BALANCING_BIASES_ATTR, None)
-        with torch.amp.autocast("cuda", enabled=False):
+        # Entering a disabled autocast with autocast already off changes nothing and costs a context per layer.
+        with torch.amp.autocast("cuda", enabled=False) if torch.is_autocast_enabled("cuda") else nullcontext():
             router_input = self._router_input(flat)
             if bias is not None:
                 logits, weights, experts = self._route_with_bias(router_input)
@@ -212,6 +215,10 @@ class EPGptOssMoELayer(EPMoELayerBase):
 
     def _runs_fused_expert_ffn(self, output_dtype: torch.dtype) -> bool:
         return self._fused_expert_ffn and output_dtype == torch.bfloat16
+
+    def _expert_ffn_autocasts(self, output_dtype: torch.dtype) -> bool:
+        """The fused expert FFN runs no op autocast casts: QuACK's GEMMs launch outside the dispatcher."""
+        return not self._runs_fused_expert_ffn(output_dtype)
 
     def _receive_rows(self, receive: int, output_dtype: torch.dtype) -> int:
         """The fused expert FFN's, which pads a small receive so QuACK's host launch plans repeat."""
