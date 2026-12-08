@@ -66,6 +66,7 @@ def _fast_epilogues(alpha: float, limit: float) -> tuple[Callable, None, Callabl
 def _exact_epilogues(alpha: float, limit: float) -> tuple[Callable, Callable, Callable]:
     """The unfused path's numerics bit for bit, but in a rare one-ulp case."""
     import cutlass  # noqa: PLC0415 — optional dep, absent off the CUDA images
+    from cutlass.cute import arch as cute_arch  # noqa: PLC0415
     from cutlass.cute import math as cute_math  # noqa: PLC0415
     from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
     from quack.epilogue.math import pack, unpack  # noqa: PLC0415
@@ -83,10 +84,14 @@ def _exact_epilogues(alpha: float, limit: float) -> tuple[Callable, Callable, Ca
         return x.to(cutlass.BFloat16).to(cutlass.Float32)
 
     def sigmoid(x):
-        """``tl.sigmoid`` as Triton lowers it: ``1 / (1 + exp(-x))``, the exp an ``ex2.approx`` of ``-x * log2(e)``,
-        the quotient a ``div.full``."""
-        exp = cute_math.exp2(mul(-x, math.log2(math.e)), approx=True)
-        return cute_math.div(cutlass.Float32(1.0), add(exp, 1.0), full=True)
+        """``tl.sigmoid`` as Triton lowers it, ``1 / (1 + exp(-x))`` with the exp an ``ex2.approx`` of ``-x * log2(e)``
+        and the quotient a ``div.full``, in fewer instructions. Flushing an exp below 2**-126 to zero leaves ``1 + exp``
+        at 1, and ``div.full`` of 1 by a denominator above 2**126 is a quarter of the reciprocal of a quarter of it."""
+        denom = add(cute_math.exp2(mul(-x, math.log2(math.e)), approx=True, ftz=True), 1.0)
+        scale = cutlass.Float32(
+            cutlass.select_(denom > 2.0**126, cutlass.Float32(0.25).ir_value(), cutlass.Float32(1.0).ir_value())
+        )
+        return mul(cute_math.rcp(mul(denom, scale), approx=True, ftz=True), scale)
 
     def indicator(inside):
         """1.0 where ``inside`` holds, else 0.0: multiplied into a gradient as Triton does, keeping a masked zero's
@@ -98,8 +103,9 @@ def _exact_epilogues(alpha: float, limit: float) -> tuple[Callable, Callable, Ca
     def clamped_glu_terms(gate, up):
         """fused_glu's ``_clamped_glu_terms`` with ``UP_PLUS_ONE``: the clamped ``up + 1``, the clamped gate times
         ``alpha``, the sigmoid of that and the GLU."""
-        up_g = add(cute_math.min(cute_math.max(up, -limit), limit), 1.0)
-        gate_a = cute_math.min(gate, limit)
+        # One min.f32 or max.f32 each, as Triton emits; the DSL's own min and max compile to compares and selects.
+        up_g = add(cute_arch.fmin(cute_arch.fmax(up, -limit), limit), 1.0)
+        gate_a = cute_arch.fmin(gate, limit)
         gate_alpha = mul(gate_a, alpha)
         s = sigmoid(gate_alpha)
         return up_g, gate_alpha, s, mul(gate_a, s)

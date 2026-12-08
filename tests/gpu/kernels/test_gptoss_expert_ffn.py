@@ -249,6 +249,46 @@ def test_fused_ffn_rounds_where_the_unfused_path_does():
         log("  " + "; ".join(report))
 
 
+def test_exact_epilogues_match_the_glu_kernel_on_every_bf16_value():
+    """The exact epilogues' activation and its gradient equal fused_glu's Triton kernels' bit for bit on every finite
+    bf16 gate, each paired with a shuffled finite up: the clamp bounds, both tails of the sigmoid and the subnormals,
+    which random rows rarely reach. Identity tokens and incoming gradients make each accumulator one stored value. A
+    gate past -2e38 overflows ``alpha`` times it to -inf, and both kernels' gradient there is NaN."""
+    device = torch.device(DEV, torch.cuda.current_device())
+    kernels = _fused_kernels(device, ALPHA, LIMIT, True)
+    finite = torch.arange(-(2**15), 2**15, dtype=torch.int16, device=DEV).view(torch.bfloat16)
+    finite = finite[finite.isfinite()]
+    gate = F.pad(finite, (0, 2**16 - finite.numel())).view(256, 256)
+    shuffle = torch.randperm(gate.numel(), generator=torch.Generator(DEV).manual_seed(5), device=DEV)
+    up = gate.flatten()[shuffle].view_as(gate)
+    eye = torch.eye(256, dtype=torch.bfloat16, device=DEV)
+    cu_seqlens = torch.tensor([0, 256], dtype=torch.int32, device=DEV)
+    fc1 = kernels.gate_up_act(
+        eye,
+        _interleave(gate, up).unsqueeze(0),
+        cu_seqlens_m=cu_seqlens,
+        bias=torch.zeros(1, 512, dtype=torch.bfloat16, device=DEV),
+        tuned=False,
+    )
+    gate_pre, up_pre = (t.contiguous().requires_grad_() for t in split_interleaved_gate_up(fc1["D"]))
+    act = GluCombine.gptoss(ALPHA, LIMIT)(gate_pre, up_pre)
+    dout = torch.randn(256, 256, generator=torch.Generator(DEV).manual_seed(6), device=DEV).to(torch.bfloat16)
+    act.backward(dout)
+    grad_pre = kernels.down_dgrad_dact(
+        eye, dout.T.contiguous().unsqueeze(0).transpose(-2, -1), fc1["D"], cu_seqlens_m=cu_seqlens, tuned=False
+    )["D"]
+    gate_grad, up_grad = split_interleaved_gate_up(grad_pre)
+    pairs = {
+        "postact": (fc1["postact"], act.detach()),
+        "gate_grad": (gate_grad, gate_pre.grad),
+        "up_grad": (up_grad, up_pre.grad),
+    }
+    for name, (got, want) in pairs.items():
+        differ = ((got.view(torch.int16) != want.view(torch.int16)) & ~(got.isnan() & want.isnan())).sum().item()
+        log(f"  {name}: {differ} of {got.numel()} values differ from Triton's bits")
+        assert differ == 0, f"{name}: {differ} values differ from fused_glu's Triton kernel"
+
+
 def test_a_receive_takes_the_epilogues_its_length_selects():
     """A padded receive runs the exact epilogues and a longer one the fast: the exact set at 12,288 rows and above would
     cost the long rows their speed, and the fast set below would cost the short rows their match with the unfused
@@ -319,6 +359,9 @@ def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     record_check(checks, "as_accurate_as_the_unfused_path", test_fused_ffn_is_as_accurate_as_the_unfused_path)
     record_check(checks, "rounds_where_the_unfused_path_does", test_fused_ffn_rounds_where_the_unfused_path_does)
+    record_check(
+        checks, "every_bf16_value_matches_triton", test_exact_epilogues_match_the_glu_kernel_on_every_bf16_value
+    )
     record_check(checks, "a_receive_takes_its_epilogues", test_a_receive_takes_the_epilogues_its_length_selects)
     record_check(checks, "each_alpha_and_limit_runs_its_own_kernel", test_each_alpha_and_limit_runs_its_own_kernel)
     record_check(
