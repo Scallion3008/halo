@@ -303,6 +303,8 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._deferred_param_classes = None
+        self._clip_parameters_of = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -538,6 +540,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._deferred_param_classes = None
+        self._clip_parameters_of = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,

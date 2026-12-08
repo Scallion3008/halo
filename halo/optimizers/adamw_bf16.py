@@ -23,6 +23,8 @@ from halo.optimizers.stochastic_rounding import (
     sr_param_index,
     sr_round_to_bf16,
     sr_seed_pair,
+    sr_seed_pair_at,
+    sr_step_key,
     stochastic_round_to_bf16,
 )
 from halo.runtime.dtensor import to_local
@@ -205,6 +207,8 @@ class _FusedUpdate(NamedTuple):
     hparams: tuple[float, float, float, float, float, float, float, float]  # _ROW_BETA1 .. _ROW_ONE_MINUS_BETA2
     seed: int
     divisible: tuple[bool, bool, bool, bool, bool]  # _divisibility(tensors)
+    # Each tensor's data_ptr(), read once where the step builds the update; None reads them at launch.
+    ptrs: tuple[int, int, int, int] | None = None
 
     @property
     def group_key(self) -> tuple:
@@ -249,21 +253,44 @@ def _specialization(divisible: Iterable[tuple[bool, ...]]) -> dict[str, bool]:
     return dict(zip(_DIVISIBILITY_FLAGS, distinct.pop(), strict=True))
 
 
-def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
-    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
-    step = state["step"]
-    # The kernel derives both noise streams from the first seed.
-    seed = sr_seed_pair(_SR_KEY, step, sr_param_index(name))[0]
+def _fused_hparams(group: dict, step: int) -> tuple[float, float, float, float, float, float, float, float]:
+    """In ``_ROW_BETA1 .. _ROW_ONE_MINUS_BETA2`` order."""
     beta1, beta2 = group["betas"]
-    hparams = (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
-    return _FusedUpdate(p, tensors, hparams, seed, _divisibility(tensors))
+    return (*_step_hparams(group, step), 1.0 - beta1, 1.0 - beta2)
+
+
+def _fused_update(p: Tensor, name: str, state: dict, group: dict) -> _FusedUpdate:
+    step = state["step"]
+    return _fused_update_at(p, name, state, _fused_hparams(group, step), sr_step_key(_SR_KEY, step))
+
+
+def _fused_update_at(p: Tensor, name: str, state: dict, hparams: tuple, step_key: int) -> _FusedUpdate:
+    """:func:`_fused_update` from the hyperparameters and :func:`sr_step_key` its group shares at its step, each
+    pointer read once: the step builds one update per parameter on the host while the device waits."""
+    tensors = (to_local(p), to_local(p.grad), to_local(state["exp_avg"]), to_local(state["exp_avg_sq"]))
+    ptrs = (tensors[0].data_ptr(), tensors[1].data_ptr(), tensors[2].data_ptr(), tensors[3].data_ptr())
+    divisor = _DIVISIBILITY.value
+    divisible = (
+        tensors[0].numel() % divisor == 0,
+        ptrs[0] % divisor == 0,
+        ptrs[1] % divisor == 0,
+        ptrs[2] % divisor == 0,
+        ptrs[3] % divisor == 0,
+    )
+    # The kernel derives both noise streams from the first seed.
+    seed = sr_seed_pair_at(step_key, sr_param_index(name))[0]
+    return _FusedUpdate(p, tensors, hparams, seed, divisible, ptrs)
+
+
+def _data_ptrs(update: _FusedUpdate) -> Sequence[int]:
+    return update.ptrs if update.ptrs is not None else [tensor.data_ptr() for tensor in update.tensors]
 
 
 def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int]:
     """The int64 index table, the fp32 scalar table (rounded from Python floats as the launcher rounds a float
     argument) and the total program count. An empty update owns no program."""
     # One launch shares each role's dtype, so the first update's tensors give every role's base and element size.
-    bases = [tensor.data_ptr() for tensor in updates[0].tensors]
+    bases = _data_ptrs(updates[0])
     sizes = [tensor.element_size() for tensor in updates[0].tensors]
     per_program = SR_BLOCK_SIZE * _BLOCKS_PER_PROGRAM
     rows: list[list[int]] = [[] for _ in range(_INDEX_ROWS)]
@@ -275,8 +302,9 @@ def _launch_tables(updates: Sequence[_FusedUpdate]) -> tuple[Tensor, Tensor, int
         first_programs.append(num_programs)
         numels.append(n)
         seeds.append(update.seed)
-        for column, tensor, base, size in zip(offsets, update.tensors, bases, sizes, strict=True):
-            byte_offset = tensor.data_ptr() - base
+        ptrs = _data_ptrs(update)
+        for column, tensor, ptr, base, size in zip(offsets, update.tensors, ptrs, bases, sizes, strict=True):
+            byte_offset = ptr - base
             if tensor.numel() != n or not tensor.is_contiguous() or byte_offset % size:
                 raise ValueError(
                     f"AdamWBF16 steps contiguous, element-aligned local shards: got a {tuple(tensor.shape)} "
@@ -468,6 +496,8 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         for group in self.param_groups:
             # They carry the group's hyperparameters, so they live per group (and dtype).
             flagged_operands: dict[torch.dtype, tuple[Tensor, ...]] = {}
+            # A fused update's hyperparameters and seed mix at each step count the group's parameters reach.
+            shared_at_step: dict[int, tuple[tuple, int]] = {}
             for p, name in zip(group["params"], group["param_names"], strict=True):
                 # A param with no grad counts too, so replicas whose grad presence differs agree on its seed's step.
                 state = self.state[p]
@@ -492,14 +522,28 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
 
                 if p.dtype == torch.bfloat16 and self._use_triton and p.is_cuda:
                     fused_params.append(p)
-                    update = _fused_update(p, name, state, group)
-                    if not update.tensors[0].numel():
+                    step = state["step"]
+                    shared = shared_at_step.get(step)
+                    if shared is None:
+                        shared = shared_at_step[step] = (_fused_hparams(group, step), sr_step_key(_SR_KEY, step))
+                    update = _fused_update_at(p, name, state, *shared)
+                    local_p, grad, exp_avg, exp_avg_sq = update.tensors
+                    if not local_p.numel():
                         continue
-                    group_key = update.group_key if factor is None else (update.group_key, factor)
+                    device = local_p.device
+                    # update.group_key, spelled out.
+                    update_key = (
+                        (device, local_p.dtype),
+                        (grad.device, grad.dtype),
+                        (exp_avg.device, exp_avg.dtype),
+                        (exp_avg_sq.device, exp_avg_sq.dtype),
+                        update.divisible,
+                    )
+                    group_key = update_key if factor is None else (update_key, factor)
                     launch = pending[group_key]
                     launch_scales[group_key] = scale
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(update.tensors[0].device):
+                    if len(launch) == _tensors_per_launch(device):
                         _fused_adam_bf16_step(launch, scale, skip)
                         launch.clear()
                     continue

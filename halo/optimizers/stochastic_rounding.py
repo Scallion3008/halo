@@ -42,7 +42,17 @@ def require_param_names(param_groups: list[dict], optimizer: str) -> None:
 
 def sr_seed_pair(key: int, step: int, index: int) -> tuple[int, int]:
     """Nothing is drawn, so the zero-LR step that materializes state before a restore consumes no later noise."""
-    mixed = _splitmix64(_splitmix64(key ^ step) ^ index)
+    return sr_seed_pair_at(sr_step_key(key, step), index)
+
+
+def sr_step_key(key: int, step: int) -> int:
+    """The half of :func:`sr_seed_pair` every parameter at ``step`` shares, mixed once per step."""
+    return _splitmix64(key ^ step)
+
+
+def sr_seed_pair_at(step_key: int, index: int) -> tuple[int, int]:
+    """:func:`sr_seed_pair` from its :func:`sr_step_key`."""
+    mixed = _splitmix64(step_key ^ index)
     return mixed & _SR_SEED_MASK, (mixed >> 32) & _SR_SEED_MASK
 
 

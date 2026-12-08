@@ -43,11 +43,13 @@ class DeviceStepSkipMixin:
     def _take_step_skip(self, param_groups: list[dict]) -> Tensor | None:
         """A flagged step first records the state of ``param_groups``' parameters for :meth:`settle_step`."""
         flag, self._armed_skip = self._armed_skip, None
+        # One lookup per parameter: ``state`` is a defaultdict, and ``get`` leaves a missing entry missing.
+        state = self.state
         self._state_before_step = (
             None
             if flag is None
             else [
-                (p, dict(self.state[p]) if p in self.state else None)
+                (p, dict(entry) if (entry := state.get(p)) is not None else None)
                 for group in param_groups
                 for p in group["params"]
             ]

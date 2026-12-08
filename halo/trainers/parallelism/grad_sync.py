@@ -236,13 +236,25 @@ class GradientSyncMixin:
     def _classify_deferred_params(self, ep_cfg) -> tuple[list[nn.Parameter], list[nn.Parameter], list[nn.Parameter]]:
         """``(expert, world, replica)``: expert FFN shards (SUM over replicas, then the DP divide), router / replicated
         EP / plain non-expert params (AVG over the DP scope), and non-expert FSDP shards within the EP group
-        (``is_deferred_dp``: replica-group AVG)."""
+        (``is_deferred_dp``: replica-group AVG). Kept per model object and EP config until a parameter's
+        ``requires_grad`` flips or the FSDP2 wrap clears it, as the expert id sets are: the walk over every module
+        costs host time on every optimizer step while the device waits for the sweep."""
+        model = self._top_level_model()
+        memo = getattr(self, "_deferred_param_classes", None)
+        if (
+            memo is not None
+            and memo[0] is model
+            and memo[1] is ep_cfg
+            and all(p.requires_grad is flag for p, flag in memo[2])
+        ):
+            return memo[3]
+        named = list(model.named_parameters())
         expert_ids = self._get_sharded_expert_param_ids()
         ep_ids = self._get_ep_param_ids()
         expert_params: list[nn.Parameter] = []
         world_params: list[nn.Parameter] = []
         replica_params: list[nn.Parameter] = []
-        for name, param in self._top_level_model().named_parameters():
+        for name, param in named:
             if not param.requires_grad:
                 continue
             if id(param) in expert_ids:
@@ -259,7 +271,9 @@ class GradientSyncMixin:
                         f"'{name}'. This topology must not set is_deferred_dp."
                     )
                 replica_params.append(param)
-        return expert_params, world_params, replica_params
+        classes = expert_params, world_params, replica_params
+        self._deferred_param_classes = (model, ep_cfg, [(p, p.requires_grad) for _name, p in named], classes)
+        return classes
 
     def _non_expert_params(self, params) -> list[nn.Parameter]:
         """``params`` minus the rank-owned EP/ETP expert shards; selected structurally, never by rank-local grad
