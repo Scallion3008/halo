@@ -118,4 +118,5 @@ keys/
 # Local GPU profiling artifacts (nsys/ncu reports and snapshots)
 /profiling-results/gpu/nemotron-b200-round2/
 /profiling-results/gpu/nemotron-b200-round3/
+/profiling-results/gpu/nemotron-b200-round4/
 /profiling-results/gpu/gemma4-b300-round2/
