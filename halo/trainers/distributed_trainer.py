@@ -37,6 +37,7 @@ from halo.model_loading.parallel.peft_setup import (
     apply_expert_lora_trainability,
     verify_adapters_trainable,
 )
+from halo.models.attention.padding_mask_read import queue_padding_read
 from halo.models.attention.sdpa_flex_sliding import reject_full_determinism_after_warmup
 from halo.models.families.qwen4_exp.forwards import verify_qwen4_exp_patched
 from halo.models.introspection.config_access import (
@@ -633,6 +634,8 @@ class DistributedTrainerMixin(
             free_retired_ep_buffers()
             return loss
         self._warn_once_on_thin_memory_margin()
+        # Queued before FSDP's root pre-forward queues the parameter all-gathers, which the mask's read waits on else.
+        queue_padding_read(inputs, getattr(self.model, "config", None))
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:

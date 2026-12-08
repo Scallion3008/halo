@@ -277,6 +277,9 @@ heads × seq ≥ 131072` and `head_dim ≥ 128`, and under `CUTE_DSL_ENABLE_TVM_
 rotates a stale buffer from the second launch of a shape at the latest, backward included.
 `tests/gpu/kernels/test_liger_rope_repeated_calls.py` checks the bound rotary over repeated calls at Qwen3-8B's
 4096-token shape, against a control that runs the CuTe DSL kernel directly.
+The bound rotary is `liger_rotary_pos_emb_resolved` (`halo/model_loading/liger/fused_modules.py`). It resolves Liger's
+implementation once per device and calls it; Liger's own entry point resolves it through a compile-disabled
+dispatcher on every call. The kernel is the same.
 
 Upstream Liger's multimodal fused forwards import per-family output classes that transformers folds into its generic
 outputs, and read `rope_deltas` off the model output, where transformers keeps it on the model.
@@ -312,7 +315,12 @@ with no `skip_logits` parameter.
 Under `cross_entropy`, a family whose spec lists its `*ForCausalLM` in `trained_rows_head` (GptOss) honors the
 `skip_logits=True` the SFT training step passes. The head projects only the positions that carry a target, adds the
 router aux loss as the family's head does, and returns the loss and `token_accuracy` with `outputs.logits` `None`, so
-the training step logs no `entropy`, as under the fused loss. A batch with no target scores every position, as the
+the training step logs no `entropy`, as under the fused loss. Where the family's aux loss is transformers'
+layer-accumulating `load_balancing_loss_func`, the head computes it with `batched_load_balancing_loss`
+(`halo/model_loading/liger/router_aux_loss.py`). `resolve_router_aux_loss` tells that function by its bytecode. The
+batched loss runs the softmax, top-k, counts and masking once over every layer's logits, and keeps one reduction per
+layer in the reference's order, so the value and every gradient keep their bits. For gpt-oss-20b at 1,024 tokens its
+forward and backward take 1.28 ms of host time, against 3.96 ms. A batch with no target scores every position, as the
 family's head does. Any other call runs the family's own forward without Liger's keywords: one with no labels, with
 `logits_to_keep` or `shift_labels`, or asking for a tuple. Counting the rows is one host read per forward, taken after
 the backbone.

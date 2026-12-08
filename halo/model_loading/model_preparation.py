@@ -30,8 +30,10 @@ from halo.models.attention.backend_setup import (
     patch_transformers_packed_sequence_probe,
 )
 from halo.models.attention.dsa_indexer import patch_glm5_next_indexer
+from halo.models.attention.fa3_direct import ensure_fa3_direct_interface
 from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy
 from halo.models.attention.masked_matmul import dsa_matmul_enabled, install_glm5_next_masked_matmul
+from halo.models.attention.padding_mask_read import patch_transformers_flash_mask_padding_read
 from halo.models.attention.prefix_lm import apply_prefix_lm_causal_decoder
 from halo.models.attention.sdpa_flex_sliding import resolve_flex_sliding_attn_implementation
 from halo.models.attention.selection import (
@@ -187,6 +189,12 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # again in the checkpoint recompute.
     if is_flash_attn_implementation(attn_implementation):
         patch_transformers_flash_unpad_memo()
+    # Else each mask builder reads the padding mask back at the top of the forward, behind FSDP's all-gathers.
+    if is_flash_attn_implementation(attn_implementation):
+        patch_transformers_flash_mask_padding_read()
+    # Else each FA3 call and its backward climb FA3's autograd Function and a torch.library custom op in Python.
+    if attn_implementation == "flash_attention_3":
+        ensure_fa3_direct_interface()
     # Load recording for the native balancing buffer, the GC refusal, and the packed-document plumbing
     # its model forward lacks (it never passes position_ids down to attention or the CCA convs).
     if model_type_matches(model_config, "zaya"):

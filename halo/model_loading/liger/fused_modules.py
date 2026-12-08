@@ -9,12 +9,14 @@ from types import MethodType, ModuleType
 import torch
 import torch.nn as nn
 from fla.modules import FusedRMSNormGated
+from liger_kernel.backends.dispatch import resolve_impl
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
 from halo.model_loading.liger.cross_entropy import TRAINED_ROWS_MARKER, build_lce_forward, build_trained_rows_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
+from halo.model_loading.liger.router_aux_loss import resolve_router_aux_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 
 # Marks a class a role swap produced, so a second application (TRL re-applies after the load) is a no-op
@@ -31,6 +33,9 @@ GLU_FLAGS = ("swiglu", "geglu")
 # The gates `fla`'s fused gated norm implements. Its kernel dispatches on the string with no else
 # branch, so a value it does not know applies no gate at all.
 _FLA_GATE_ACTIVATIONS = frozenset({"swish", "silu", "sigmoid"})
+
+# Liger's rotary implementation per device, as its dispatcher resolves it on the first call there.
+_rope_impls: dict[torch.device, object] = {}
 
 
 def _named_class(module: ModuleType, name: str, spec: LigerFamilySpec) -> type:
@@ -73,6 +78,17 @@ def _norm_epsilon(module: nn.Module) -> float:
             f"cannot be given an epsilon. Drop it from the family's LigerFamilySpec."
         )
     return eps
+
+
+def liger_rotary_pos_emb_resolved(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+    """``liger_rotary_pos_emb`` with its implementation resolved once per device instead of at every call, which costs
+    a compile-disabled frame and a registry walk per layer; under torch.compile, Liger's own compile-disabled path."""
+    if torch.compiler.is_compiling():
+        return liger_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim)
+    impl = _rope_impls.get(q.device)
+    if impl is None:
+        impl = _rope_impls[q.device] = resolve_impl("rope", device=q.device)
+    return impl.call(q, k, cos, sin, position_ids, unsqueeze_dim)
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -208,10 +224,13 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
                 setattr(module, name, _fused_glu_mlp_class(original))
         patched.append(f"GLU({', '.join(spec.glu_mlp)})")
 
-    # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's.
+    # Only where the spec declares the rotary is Liger's; under delegation the role is upstream's, whose swap to
+    # Liger's dispatcher takes the same kernel resolved once.
     if flags.get("rope") and spec.rope:
-        module.apply_rotary_pos_emb = liger_rotary_pos_emb
+        module.apply_rotary_pos_emb = liger_rotary_pos_emb_resolved
         patched.append("RoPE")
+    elif getattr(module, "apply_rotary_pos_emb", None) is liger_rotary_pos_emb:
+        module.apply_rotary_pos_emb = liger_rotary_pos_emb_resolved
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
@@ -237,7 +256,9 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
                     f"the family's own, so the trained-rows head would wrap another head (a fused loss applied "
                     f"earlier in the process). Apply one loss configuration per process."
                 )
-            patch_layer_forward(owner, build_trained_rows_forward(owner.forward, aux_loss_func))
+            patch_layer_forward(
+                owner, build_trained_rows_forward(owner.forward, resolve_router_aux_loss(aux_loss_func))
+            )
         patched.append(f"TrainedRowsHead({', '.join(spec.trained_rows_head)})")
 
     return patched
