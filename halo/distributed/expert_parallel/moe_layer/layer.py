@@ -31,6 +31,13 @@ logger = logging.getLogger(__name__)
 # Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
 _SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+_NO_SPAN = contextlib.nullcontext()
+
+
+def profiler_span(name: str) -> contextlib.AbstractContextManager:
+    """``torch.profiler.record_function(name)`` while a profiler records, else a no-op: with none active the label
+    records nothing but still costs two dispatcher calls, three spans per MoE layer per forward."""
+    return torch.profiler.record_function(name) if torch.autograd._profiler_enabled() else _NO_SPAN
 
 
 class EPMoELayerBase(
@@ -184,7 +191,7 @@ class EPMoELayerBase(
 
         # Labels the dispatch / expert-compute / combine spans at no device cost; benchmark_sft_ep.py
         # --comm_profile swaps in EPSpanTimer.time_operation, which syncs per span to time it.
-        self._perf: Callable[[str], contextlib.AbstractContextManager] = torch.profiler.record_function
+        self._perf: Callable[[str], contextlib.AbstractContextManager] = profiler_span
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""

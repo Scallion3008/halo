@@ -9,7 +9,7 @@ import itertools
 import logging
 import os
 from abc import ABC, abstractmethod
-from functools import lru_cache
+from functools import cache, lru_cache
 from types import ModuleType
 from typing import TYPE_CHECKING, Self, get_args
 
@@ -415,6 +415,15 @@ class _ElasticBackend(DeepEPBackend):
         return t[..., : self._d.hidden_dim]
 
 
+@cache
+def _legacy_configs(buffer_cls: type, num_sms: int, num_ranks: int) -> tuple:
+    """V1's recommended ``(dispatch, combine)`` configs for ``num_ranks`` at the SM count ``buffer_cls.num_sms`` holds,
+    which keys the cache as ``get_*_config`` read it off the class: V1 builds its whole table of twelve configs on every
+    call that passes none, four calls per MoE layer per step."""
+    del num_sms
+    return buffer_cls.get_dispatch_config(num_ranks), buffer_cls.get_combine_config(num_ranks)
+
+
 class _LegacyBackend(DeepEPBackend):
     """DeepEP V1 ``Buffer`` (CUDA IPC over NVLink), intranode only: a token-count-independent chunked
     pipeline with no NVLink spin barrier, built once, no hidden padding."""
@@ -479,6 +488,12 @@ class _LegacyBackend(DeepEPBackend):
                 f"num_nvl_bytes={num_nvl_bytes:,} (token-count-independent buffer)"
             )
 
+    def _configs(self) -> tuple:
+        """The configs V1 would pick itself at this call: read at the live SM count, which ``set_num_sms`` moves."""
+        buffer = self.buffer
+        buffer_cls = type(buffer)
+        return _legacy_configs(buffer_cls, buffer_cls.num_sms, buffer.group_size)
+
     def dispatch_forward(self, x, topk_idx, topk_weights):
         n_per_rank, n_per_rdma, n_per_expert, is_in_rank, _ = self.buffer.get_dispatch_layout(
             topk_idx, self._d.num_experts
@@ -491,19 +506,22 @@ class _LegacyBackend(DeepEPBackend):
             num_tokens_per_rdma_rank=n_per_rdma,
             is_token_in_rank=is_in_rank,
             num_tokens_per_expert=n_per_expert,
+            config=self._configs()[0],
         )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, tuple(recv_counts)
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights)
+        grad_x, grad_w, _ = self.buffer.combine(
+            grad_recv_x, handle=handle, topk_weights=grad_recv_topk_weights, config=self._configs()[1]
+        )
         return grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights)
+        combined_x, _, _ = self.buffer.combine(x, handle=handle, topk_weights=topk_weights, config=self._configs()[1])
         return combined_x
 
     def combine_backward(self, grad_combined_x, handle):
-        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle)
+        grad_x, _, _, _, _, _ = self.buffer.dispatch(grad_combined_x, handle=handle, config=self._configs()[0])
         return grad_x
 
 

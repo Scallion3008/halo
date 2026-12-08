@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import halo.distributed.expert_parallel.moe_layer.layer as layer_module
-from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase, profiler_span
 from tests.common.ep_span_timer import DropWarmupSpans, EPSpanTimer
 
 
@@ -47,10 +47,21 @@ def _ep_layer(monkeypatch: pytest.MonkeyPatch) -> EPMoELayerBase:
 def test_the_spans_are_profiler_labels(monkeypatch: pytest.MonkeyPatch):
     layer = _ep_layer(monkeypatch)
 
-    assert layer._perf is torch.profiler.record_function, (
-        f"an EP layer labels its phases with {layer._perf!r} instead of torch.profiler.record_function: "
+    assert layer._perf is profiler_span, (
+        f"an EP layer labels its phases with {layer._perf!r} instead of profiler_span: "
         f"every EP run now pays the timer's per-phase torch.cuda.synchronize() on every forward"
     )
+
+
+def test_a_span_labels_only_under_a_profiler():
+    """Without a profiler a span is free; under one it is the record_function the trace shows."""
+    assert not isinstance(profiler_span("ep.dispatch"), torch.profiler.record_function)
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]) as prof:
+        span = profiler_span("ep.dispatch")
+        assert isinstance(span, torch.profiler.record_function)
+        with span:
+            torch.zeros(1).add_(1)
+    assert any(event.name == "ep.dispatch" for event in prof.events())
 
 
 def test_warmup_spans_do_not_reach_the_reported_average():

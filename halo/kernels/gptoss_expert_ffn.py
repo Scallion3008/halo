@@ -15,7 +15,7 @@ from torch.autograd import Function
 
 from halo.env import env_flag
 from halo.kernels.grouped_mm import find_quack_gemm
-from halo.kernels.moe_permute import expert_bias_grad
+from halo.kernels.moe_permute import expert_bias_grad, expert_onehot
 
 # A small receive is padded with zero rows to a multiple of this many. The padding costs only its memory, as no GEMM's
 # groups reach it.
@@ -282,14 +282,16 @@ class _FusedExpertFFN(Function):
         grad_out = grad_out.contiguous()
         grad_pre = kernels.down_dgrad_dact(grad_out, down.transpose(-2, -1), preact, cu_seqlens_m=cu_seqlens)["D"]
         experts, receive = gate_up.shape[0], expert_ids.shape[0]
+        # Built once for both biases' gradients.
+        onehot = expert_onehot(expert_ids, experts, grad_out.dtype) if needs[2] or needs[4] else None
         grads = (
             _zero_padding(kernels.gate_up_dgrad(grad_pre, gate_up, cu_seqlens_m=cu_seqlens), receive)
             if needs[0]
             else None,
             kernels.gate_up_wgrad(tokens.T, grad_pre.T, cu_seqlens_k=cu_seqlens) if needs[1] else None,
-            expert_bias_grad(grad_pre[:receive], expert_ids, experts) if needs[2] else None,
+            expert_bias_grad(grad_pre[:receive], expert_ids, experts, onehot) if needs[2] else None,
             kernels.down_wgrad(postact.T, grad_out.T, cu_seqlens_k=cu_seqlens) if needs[3] else None,
-            expert_bias_grad(grad_out[:receive], expert_ids, experts) if needs[4] else None,
+            expert_bias_grad(grad_out[:receive], expert_ids, experts, onehot) if needs[4] else None,
         )
         return *grads, None, None, None
 
