@@ -288,19 +288,22 @@ def test_nvls_pci_order_guard_disables_separate_media_only_when_unsafe(one_gloo_
 @pytest.mark.parametrize("raf", [False, True], ids=["zero2", "zero3"])
 def test_layer_unit_prefetch_wires_forward_and_zero3_backward(one_gloo_rank, monkeypatch, raf):
     mesh = init_device_mesh("cpu", (1,))
+    num_layers = 2 * fsdp.LAYERS_PER_UNIT
 
-    class _FourLayerLM(nn.Module):
+    class _MultiUnitLM(nn.Module):
         def __init__(self):
             super().__init__()
             self.model = nn.Module()
             self.model.embed_tokens = nn.Embedding(16, 8)
-            self.model.layers = nn.ModuleList([nn.Linear(8, 8) for _ in range(4)])
+            self.model.layers = nn.ModuleList([nn.Linear(8, 8) for _ in range(num_layers)])
             self.lm_head = nn.Linear(8, 16, bias=False)
 
     monkeypatch.setenv("HALO_FSDP_PREFETCH", "1")
-    model = _FourLayerLM()
+    model = _MultiUnitLM()
     apply_fsdp2_per_layer(model, mesh, MixedPrecisionPolicy(), raf, IdentityParamSet())
-    heads = [model.model.layers[i] for i in (range(4) if raf else (0, 2))]
+    stride = fsdp.layers_per_shard_group(raf)
+    heads = [model.model.layers[i] for i in range(0, num_layers, stride)]
+    assert len(heads) >= 2
     for i in range(len(heads) - 1):
         fwd = heads[i]._get_fsdp_state()._states_to_forward_prefetch
         assert fwd == [heads[i + 1]._get_fsdp_state()]
@@ -308,7 +311,7 @@ def test_layer_unit_prefetch_wires_forward_and_zero3_backward(one_gloo_rank, mon
         assert bwd == ([heads[i]._get_fsdp_state()] if raf else [])
 
     monkeypatch.setenv("HALO_FSDP_PREFETCH", "0")
-    model_off = _FourLayerLM()
+    model_off = _MultiUnitLM()
     apply_fsdp2_per_layer(model_off, mesh, MixedPrecisionPolicy(), raf, IdentityParamSet())
     for layer in model_off.model.layers:
         assert layer._get_fsdp_state()._states_to_forward_prefetch == []

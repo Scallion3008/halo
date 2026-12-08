@@ -45,9 +45,11 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 # Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
-# ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
-LAYERS_PER_UNIT = 2
+# ZeRO-2 keeps every layer gathered from forward to backward anyway; 6 layers/unit cuts group launch and collective
+# overhead 3x over 2-layer units while keeping enough units (e.g. 5 on 30-layer models) to overlap AllGather and
+# ReduceScatter without stalling the boundary collectives or bloating staging buffers. Under ZeRO-3 FSDP2 holds the
+# running group and its prefetch, so units stay at 1 to preserve the memory bound ZeRO-3 exists for.
+LAYERS_PER_UNIT = 6
 # Forward kwargs that route into media towers; refused when those towers sit in separate FSDP2 groups.
 _MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos", "input_features")
 # NCCL before 2.32.6 permutes small NVLS AllGather/ReduceScatter blocks when visible GPUs are out of PCI order

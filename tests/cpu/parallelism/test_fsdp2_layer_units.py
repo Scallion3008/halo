@@ -597,10 +597,16 @@ def test_units_on_hsdp_and_tp_meshes_train_bit_for_bit(mesh_4_runs, mesh, case):
         _assert_same_training(rank_runs, f"{mesh}|{case.name}")
 
 
-@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1], [2, 3]]), (True, [[0], [1], [2], [3]])])
+@pytest.mark.parametrize(
+    ("raf", "expected"),
+    [
+        (False, [list(range(fsdp.LAYERS_PER_UNIT)), [fsdp.LAYERS_PER_UNIT, fsdp.LAYERS_PER_UNIT + 1]]),
+        (True, [[i] for i in range(fsdp.LAYERS_PER_UNIT + 2)]),
+    ],
+)
 def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh, raf, expected):
     """ZeRO-3's backward would hold the running and the prefetched unit gathered."""
-    model, _ = _build(Case(gc="off"), None)
+    model, _ = _build(Case(layers=fsdp.LAYERS_PER_UNIT + 2, gc="off"), None)
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
     groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
     states = [layer._get_fsdp_state() for layer in model.model.layers]
