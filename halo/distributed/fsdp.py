@@ -24,6 +24,7 @@ from torch.distributed.utils import _apply_to_tensors
 from transformers.modeling_utils import PreTrainedModel
 
 from halo.distributed.mesh import MeshDim, build_dp_mesh, mesh_dim_names
+from halo.env import env_flag, env_non_negative_int
 from halo.models.introspection.loops import module_calls
 from halo.models.introspection.modality import config_declares_multimodality
 from halo.models.introspection.module_tree import (
@@ -46,8 +47,23 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# Target unsharded parameter size (MiB) per ZeRO-2 decoder shard group when sizing dynamically. Keeps enough decoder
+# units to overlap forward all-gathers and backward reduce-scatters while collapsing small EP/LoRA layers.
+DEFAULT_UNIT_TARGET_MIB = 384
+MAX_LAYERS_PER_UNIT = 10
+MIN_DECODER_UNITS = 5
 # Forward kwargs that route into media towers; refused when those towers sit in separate FSDP2 groups.
 _MEDIA_INPUT_KEYS = ("pixel_values", "pixel_values_videos", "input_features")
+
+
+def fsdp_unit_target_bytes() -> int:
+    """Target unsharded parameter bytes per ZeRO-2 decoder shard group (``0`` disables dynamic sizing)."""
+    return env_non_negative_int("HALO_FSDP_UNIT_TARGET_MIB", DEFAULT_UNIT_TARGET_MIB) * (1024 * 1024)
+
+
+def fsdp_forward_prefetch_enabled() -> bool:
+    """Whether :func:`apply_fsdp2_per_layer` wires explicit forward all-gather prefetching across consecutive units."""
+    return env_flag("HALO_FSDP_FORWARD_PREFETCH", True)
 
 
 class IdentityParamSet:
@@ -193,31 +209,65 @@ def _unshard_with_layer(layer: nn.Module, split: list[nn.Module]) -> None:
     layer.register_forward_pre_hook(_pre_forward)
 
 
+def _layer_param_bytes(
+    layer: nn.Module,
+    left_out: "IdentityParamSet",
+    in_split: "IdentityParamSet",
+    param_dtype: torch.dtype | None,
+) -> int:
+    """Rank-local unsharded bytes of the parameters ``layer`` contributes to its decoder FSDP2 shard group."""
+    total = 0
+    for param in layer.parameters():
+        if param in left_out or param in in_split:
+            continue
+        itemsize = (
+            param_dtype.itemsize if param_dtype is not None and param.is_floating_point() else param.element_size()
+        )
+        total += to_local(param).numel() * itemsize
+    return total
+
+
 def _layer_units(
     layers: Sequence[nn.Module],
     splits: list[list[nn.Module]],
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    *,
+    max_layers_per_unit: int | None = None,
+    target_unit_bytes: int = 0,
+    param_dtype: torch.dtype | None = None,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers per unit. Packs at least up to ``layers_per_unit`` layers; when
+    ``target_unit_bytes > 0`` and ``max_layers_per_unit`` exceeds ``layers_per_unit``, additional layers join while the
+    unit stays within the byte budget. A layer whose trainable dtype (outside ``splits`` and ``left_out``) differs from
+    its unit's opens the next, since FSDP2 asserts one per group, and so does a layer called a different number of times
+    per forward (``calls``, a looped model's loop bound): the unit's hooks gather at its first layer and reduce after
+    its last, which a layer called alone between them would skip."""
+    cap_layers = layers_per_unit if max_layers_per_unit is None else max(layers_per_unit, max_layers_per_unit)
+    use_budget = target_unit_bytes > 0 and cap_layers > layers_per_unit
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_bytes = 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
         dtypes = {
             p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
         }
+        layer_bytes = _layer_param_bytes(layer, left_out[index], in_split, param_dtype) if use_budget else 0
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        fits = bool(units) and (
+            len(units[-1]) < layers_per_unit
+            or (use_budget and len(units[-1]) < cap_layers and unit_bytes + layer_bytes <= target_unit_bytes)
+        )
+        if fits and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_bytes += layer_bytes
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_bytes = layer_bytes
     return units
 
 
@@ -250,7 +300,17 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
 
     @disable_if_config_true
     def first_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
-        args, kwargs = state._pre_forward(module, args, kwargs)
+        if is_bw() and state._states_to_forward_prefetch:
+            # Reentrant recomputes of remote-code __call__ checkpoints enter _pre_forward in IDLE; never re-unshard
+            # the next unit after it has already finished backward and resharded.
+            saved = state._states_to_forward_prefetch
+            state._states_to_forward_prefetch = []
+            try:
+                args, kwargs = state._pre_forward(module, args, kwargs)
+            finally:
+                state._states_to_forward_prefetch = saved
+        else:
+            args, kwargs = state._pre_forward(module, args, kwargs)
         if is_bw() and group._training_state == TrainingState.PRE_BACKWARD:
             # PRE_BACKWARD here means a reentrant checkpoint around this layer alone, whose forward registered nothing.
             # A non-reentrant recompute builds a graph that never runs backward, so the hook is inert there.
@@ -280,6 +340,43 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     for layer in unit[1:]:
         layer.register_forward_pre_hook(later_pre_forward, prepend=True, with_kwargs=True)
     last.register_forward_hook(last_post_forward)
+
+
+def _install_forward_prefetch(
+    model: nn.Module,
+    embed_backbone: nn.Module,
+    trunk_units: list[tuple[nn.Module, int, int]],
+) -> int:
+    """Wire explicit forward all-gather prefetch along ``model -> embed_backbone -> trunk_units``. Skips looped
+    layer boundaries and guards 1-layer units against ``is_bw()`` recomputes; never prefetches isolated media towers or
+    MTP heads, which eval or text-only passes can skip."""
+    links = 0
+    if model is not embed_backbone and isinstance(model, FSDPModule) and isinstance(embed_backbone, FSDPModule):
+        model.set_modules_to_forward_prefetch([embed_backbone])
+        links += 1
+    if trunk_units and isinstance(embed_backbone, FSDPModule) and isinstance(trunk_units[0][0], FSDPModule):
+        embed_backbone.set_modules_to_forward_prefetch([trunk_units[0][0]])
+        links += 1
+    for (src, src_len, src_calls), (dst, _dst_len, dst_calls) in zip(trunk_units, trunk_units[1:], strict=False):
+        if src_calls != dst_calls:
+            continue
+        if not (isinstance(src, FSDPModule) and isinstance(dst, FSDPModule)):
+            continue
+        if src_len > 1:
+            src.set_modules_to_forward_prefetch([dst])
+        else:
+            dst_state = dst._get_fsdp_state()
+
+            def _prefetch_next(_module: nn.Module, _args: tuple, _dst_state=dst_state) -> None:
+                if is_bw():
+                    return
+                target_group = _dst_state._fsdp_param_group
+                if target_group is not None:
+                    FSDPParamGroup._prefetch_unshard(target_group, "forward")
+
+            src.register_forward_pre_hook(_prefetch_next)
+        links += 1
+    return links
 
 
 def _reject_media_inputs(_module: nn.Module, _args: tuple, kwargs: dict) -> None:
@@ -429,6 +526,7 @@ def apply_fsdp2_per_layer(
                     f"{isolated_media}"
                 )
 
+    trunk_unit_heads: list[tuple[nn.Module, int, int]] = []
     if layers is not None:
         head = find_mtp_head(model)
         trunk = [layer for layer in layers if layer is not head]
@@ -437,10 +535,28 @@ def apply_fsdp2_per_layer(
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        trunk_calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        target_bytes = fsdp_unit_target_bytes() if (layers_per_unit is None and not reshard_after_forward) else 0
+        max_layers = (
+            max(per_unit, min(MAX_LAYERS_PER_UNIT, len(trunk) // MIN_DECODER_UNITS)) if target_bytes > 0 else per_unit
+        )
+        if target_bytes > 0 and max_layers > per_unit:
+            units = _layer_units(
+                trunk,
+                splits,
+                left_out,
+                per_unit,
+                trunk_calls,
+                max_layers_per_unit=max_layers,
+                target_unit_bytes=target_bytes,
+                param_dtype=mp_policy.param_dtype,
+            )
+        else:
+            units = _layer_units(trunk, splits, left_out, per_unit, trunk_calls)
+        trunk_unit_count = len(units)
         if head is not None:
             units.append([len(trunk)])
-        for unit in units:
+        for unit_index, unit in enumerate(units):
             unit_layers = [layers[index] for index in unit]
             for index in unit:
                 split_off += [type(module).__name__ for module in splits[index]]
@@ -449,12 +565,21 @@ def apply_fsdp2_per_layer(
             _shard(*unit_layers, reserved=root_reserved)
             if len(unit_layers) > 1:
                 _install_unit_hooks(unit_layers)
+            if unit_index < trunk_unit_count:
+                trunk_unit_heads.append((unit_layers[0], len(unit_layers), trunk_calls[unit[0]]))
             for index in unit:
                 if splits[index]:
                     _unshard_with_layer(layers[index], splits[index])
             sharded += 1 + sum(len(splits[index]) for index in unit)
         _shard(embed_backbone, reserved=root_reserved)
         sharded += 1
+        if trunk_unit_heads and is_global_main_process():
+            sizes = [size for _, size, _ in trunk_unit_heads]
+            if max(sizes) > per_unit:
+                logger.info(
+                    f"    - Dynamic ZeRO-2 decoder units: {len(sizes)} groups covering {sum(sizes)} layers "
+                    f"(min={min(sizes)}, max={max(sizes)} layers/unit, target={target_bytes // (1024 * 1024)} MiB)"
+                )
         if split_off and is_global_main_process():
             logger.info(
                 f"    - {len(split_off)} submodule(s) sharded as their own group for a uniform trainable "
@@ -465,6 +590,9 @@ def apply_fsdp2_per_layer(
     if model is not embed_backbone or layers is None:
         _shard(model, reserved=IdentityParamSet())
         sharded += 1
+
+    if layers is not None and fsdp_forward_prefetch_enabled():
+        _install_forward_prefetch(model, embed_backbone, trunk_unit_heads)
 
     if config_declares_multimodality(getattr(model, "config", None)) and media_names:
         media_trainable_ids = {
