@@ -170,5 +170,22 @@ def test_nemotron_residual_norm_edge_cases_pp_identity_capture_and_mtp(monkeypat
     torch.testing.assert_close(y_on, y_off, rtol=1e-5, atol=1e-5)
 
 
+def test_nemotron_residual_norm_unpadded_none_mask_matches_all_ones(monkeypatch):
+    spec = next(s for s in LIGER_FAMILY_SPECS if "nemotron_h" in s.model_types)
+    apply_fused_modules(nem_mod, spec, {"rms_norm": True})
+    monkeypatch.setenv("HALO_BLACKWELL_RMS_NORM", "1")
+
+    torch.manual_seed(17)
+    cfg = _tiny_nemotron_config()
+    cfg._attn_implementation = "sdpa"
+    model = NemotronHModel(cfg).float().eval()
+    ids = torch.randint(0, cfg.vocab_size, (2, 16))
+    ones_mask = torch.ones_like(ids)
+
+    y_ones = model(input_ids=ids, attention_mask=ones_mask, use_cache=False).last_hidden_state
+    y_none = model(input_ids=ids, attention_mask=None, use_cache=False).last_hidden_state
+    torch.testing.assert_close(y_none, y_ones, rtol=0.0, atol=0.0)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -2,6 +2,7 @@
 module."""
 
 import logging
+from collections.abc import MutableMapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -81,7 +82,11 @@ from halo.trainers.construction.training_args_overrides import (
     uses_evaluation,
 )
 from halo.trainers.loop.checkpointing import CheckpointingMixin
-from halo.trainers.loop.dataloaders import DataParallelLoaderMixin
+from halo.trainers.loop.dataloaders import (
+    MASK_ELISION_BLOCKING_KEYS,
+    UNPADDED_ATTENTION_MASK_KEY,
+    DataParallelLoaderMixin,
+)
 from halo.trainers.loop.evaluation import EvaluationMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
@@ -220,6 +225,8 @@ class DistributedTrainerMixin(
     LOSS_IS_OWN_MEAN: ClassVar[bool] = False
     # A trainer's way around holding a frozen reference, named by every reference warning and refusal.
     REFERENCE_ALTERNATIVES: ClassVar[ReferenceAlternatives] = PREFERENCE_REFERENCE_ALTERNATIVES
+    # True on plain causal SFT trainers where an unpadded all-ones 2D attention_mask can be elided after recording.
+    ELIDES_ALL_ONES_ATTENTION_MASK: ClassVar[bool] = False
 
     @classmethod
     def declared_row_length(cls, training_config, *sources) -> int | None:
@@ -646,9 +653,23 @@ class DistributedTrainerMixin(
             return True
         return False
 
+    def _elide_tagged_unpadded_attention_mask(self, inputs) -> None:
+        """Drop a CPU-verified all-ones 2D ``attention_mask`` after ``recording.py`` has captured the micro-batch,
+        avoiding upstream ``attention_mask.all()`` device-to-host syncs on unpadded causal rows."""
+        if not isinstance(inputs, MutableMapping):
+            return
+        if not inputs.pop(UNPADDED_ATTENTION_MASK_KEY, False):
+            return
+        if not self._supports_all_ones_mask_elision():
+            return
+        if any(key in inputs for key in MASK_ELISION_BLOCKING_KEYS):
+            return
+        inputs.pop("attention_mask", None)
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        self._elide_tagged_unpadded_attention_mask(inputs)
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -699,6 +720,8 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        if isinstance(inputs, MutableMapping):
+            inputs.pop(UNPADDED_ATTENTION_MASK_KEY, None)
         self._train_mode_verified_model = None
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)

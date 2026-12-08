@@ -124,6 +124,15 @@ class _StepWork(NamedTuple):
     data_wait: float
 
 
+class _DeferredStep(NamedTuple):
+    """A logged step whose step-work drain is riding the trainer's imminent log-step collective."""
+
+    start: BoundaryMark
+    end: BoundaryMark
+    is_warmup: bool
+    state: object
+
+
 class _Utilization(NamedTuple):
     step_percent: float
     avg_percent: float
@@ -235,6 +244,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self._run = _RunState(n_warmup_steps)
         # Read at the next step end or log, when their end mark has passed.
         self._pending_steps: list[_PendingStep] = []
+        self._deferred_step: _DeferredStep | None = None
         self._parallelism_config = parallelism_config
         self._full_model_params = num_full_model_params
         self._report_mfu_diagnostics = report_mfu_diagnostics
@@ -267,6 +277,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self._run.step_start = None
 
     def on_step_begin(self, args, state, control, **kwargs):
+        self._flush_deferred_step()
         self._initialize_once_model_arrives(args, kwargs)
         if self._run.step_start is None:
             self._run.step_start = mark_boundary()
@@ -274,7 +285,21 @@ class EfficiencyCallback(transformers.TrainerCallback):
             torch.cuda.reset_peak_memory_stats()
 
     def on_step_end(self, args, state, control, **kwargs):
+        self._flush_deferred_step()
         step_end = mark_boundary()
+        source = self._attention_source() if self._attention_source is not None else None
+        if (
+            control is not None
+            and getattr(control, "should_log", False)
+            and source is not None
+            and getattr(source, "supports_deferred_log_step_work", False)
+        ):
+            is_warmup = self._is_warmup_step(state)
+            self._deferred_step = _DeferredStep(self._run.step_start, step_end, is_warmup, state)
+            if not is_warmup:
+                self._record_memory()
+            self._run.step_start = step_end
+            return
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
         work = self._drain_step_work()
         if not self._is_warmup_step(state):
@@ -297,12 +322,15 @@ class EfficiencyCallback(transformers.TrainerCallback):
             self._run.step_start_tokens_seen = state.num_input_tokens_seen
 
     def on_evaluate(self, args, state, control, **kwargs):
+        self._flush_deferred_step()
         self._run.step_start = None
 
     def on_save(self, args, state, control, **kwargs):
+        self._flush_deferred_step()
         self._run.step_start = None
 
     def on_log(self, args, state, control, logs, **kwargs):
+        self._flush_deferred_step()
         if self._is_warmup_step(state):
             return
         self._record_pending_steps()
@@ -315,6 +343,34 @@ class EfficiencyCallback(transformers.TrainerCallback):
             if self.flops_model is not None and self.flops_model.sparsity_factor < 1.0:
                 logs.update(asdict(self.smfu))
 
+    @property
+    def has_deferred_step(self) -> bool:
+        """Whether a logged step's work drain is waiting to ride the trainer's log-step collective."""
+        return self._deferred_step is not None
+
+    def complete_deferred_step(self, state, flops: float, documents: int, data_wait: float) -> None:
+        """Finish the step deferred from ``on_step_end`` once the trainer's log collective has drained its counts."""
+        deferred = self._deferred_step
+        if deferred is None:
+            return
+        self._deferred_step = None
+        work = self._scale_step_work(flops, documents, data_wait)
+        if not deferred.is_warmup:
+            rank_tokens, cluster_tokens = self._step_tokens(state)
+            self._record_pending_steps()
+            self._pending_steps.append(
+                _PendingStep(
+                    deferred.start,
+                    deferred.end,
+                    rank_tokens,
+                    cluster_tokens,
+                    work.attention_flops,
+                    work.data_wait,
+                )
+            )
+        if state.num_input_tokens_seen is not None:
+            self._run.step_start_tokens_seen = state.num_input_tokens_seen
+
     def bind_attention_work_source(self, source) -> AttentionLayout | None:
         """Take the trainer as the per-step supplier of measured attention work and hand it the layout to cost batches
         with; ``None`` keeps its accumulator off and this callback on the config term."""
@@ -324,6 +380,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
     @property
     def measured_step_times(self) -> tuple[float, ...]:
         """Every measured step's time in seconds, unrounded and in order."""
+        self._flush_deferred_step()
         self._record_pending_steps()
         return tuple(self._run.step_times)
 
@@ -399,6 +456,26 @@ class EfficiencyCallback(transformers.TrainerCallback):
                 f"(dense: {flops.model_flops_per_token / _TERA:.4f} TFLOPS)"
             )
 
+    def _flush_deferred_step(self) -> None:
+        """Fallback drain if a deferred step was not finalized by the trainer's log collective."""
+        deferred = self._deferred_step
+        if deferred is None:
+            return
+        source = self._attention_source() if self._attention_source is not None else None
+        if source is None:
+            self.complete_deferred_step(deferred.state, 0.0, 0, 0.0)
+            return
+        flops, documents, data_wait = source.drain_step_work()
+        self.complete_deferred_step(deferred.state, flops, documents, data_wait)
+
+    def _scale_step_work(self, flops: float, documents: int, data_wait: float) -> _StepWork:
+        if documents <= 0 or self.flops_model is None:
+            return _StepWork(None, data_wait)
+        parallelism = self._parallelism_config
+        # The rank's share of the layout, 1/tp of each layer's heads, and under CP 1/cp of the sequence's heads.
+        share = self.flops_model.attention_share / parallelism.tp_size / parallelism.cp_size
+        return _StepWork(flops * share, data_wait)
+
     def _drain_step_work(self) -> _StepWork:
         """COLLECTIVE through a bound source, which also sums the step's input tokens into the throughput's state. This
         rank's measured attention-score FLOPs, or ``None`` with no document measured (the config term stands in), and
@@ -407,12 +484,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         if source is None:
             return _StepWork(None, 0.0)
         flops, documents, data_wait = source.drain_step_work()
-        if documents <= 0 or self.flops_model is None:
-            return _StepWork(None, data_wait)
-        parallelism = self._parallelism_config
-        # The rank's share of the layout, 1/tp of each layer's heads, and under CP 1/cp of the sequence's heads.
-        share = self.flops_model.attention_share / parallelism.tp_size / parallelism.cp_size
-        return _StepWork(flops * share, data_wait)
+        return self._scale_step_work(flops, documents, data_wait)
 
     def _is_warmup_step(self, state) -> bool:
         """HF increments ``global_step`` before ``on_step_end``: the first completed step is

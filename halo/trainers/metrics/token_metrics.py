@@ -13,6 +13,7 @@ import torch
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
 from halo.runtime.ranks import get_global_world_size, is_global_main_process
+from halo.trainers.loop.dataloaders import UNPADDED_ATTENTION_MASK_KEY
 from halo.trainers.metrics.world_metrics import world_sums
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
         mask = inputs.get(f"{prefix}attention_mask")
         row_lengths = inputs.get(f"{prefix}row_lengths")
         offsets = inputs.get(f"{prefix}cu_seq_lens_q")
-        if mask is not None and mask.shape == ids.shape:
+        if mask is not None and mask.shape == ids.shape and not (key == "input_ids" and inputs.get(UNPADDED_ATTENTION_MASK_KEY)):
             total = total + mask.sum()
         elif row_lengths is not None:
             total = total + row_lengths.sum()
@@ -56,6 +57,19 @@ def pending_token_counts(trainer) -> list:
     """This rank's un-reduced ``[input_tokens, output_tokens, flos]`` for a log-step collective."""
     accum = getattr(trainer, "_local_unmasked_token_accum", None)
     return [trainer._unsummed_input_tokens, 0 if accum is None else accum, trainer.current_flos]
+
+
+def take_step_work_for_log(trainer) -> tuple[float, float, int, torch.Tensor | None]:
+    """Pop pending ``(data_wait_seconds, cpu_flops, cpu_docs, gpu_accum)`` to ride a log-step collective."""
+    wait_seconds = getattr(trainer, "_data_wait_seconds", 0.0)
+    trainer._data_wait_seconds = 0.0
+    cpu_flops = getattr(trainer, "_local_attention_flops_cpu", 0.0)
+    cpu_docs = getattr(trainer, "_local_attention_docs_cpu", 0)
+    trainer._local_attention_flops_cpu = 0.0
+    trainer._local_attention_docs_cpu = 0
+    accum = getattr(trainer, "_local_attention_work_accum", None)
+    trainer._local_attention_work_accum = None
+    return wait_seconds, cpu_flops, cpu_docs, accum
 
 
 def apply_drained_token_counts(trainer, input_tokens: float, output_tokens: float, flos: float) -> None:
@@ -99,6 +113,10 @@ class TokenMetricsMixin:
     _unsummed_input_tokens: int | torch.Tensor = 0
     # Seconds this rank blocked fetching batches since the last :meth:`drain_step_work`.
     _data_wait_seconds: float = 0.0
+    # Host-accumulated attention FLOPs and document count for uniform unpadded rows (zero GPU kernels).
+    _local_attention_flops_cpu: float = 0.0
+    _local_attention_docs_cpu: int = 0
+    _uniform_row_flops_cache: tuple[object, dict[int, float]] | None = None
 
     def _track_num_input_tokens(self, inputs) -> None:
         """In HF's ``"all"`` mode each micro-batch adds its attended tokens (:func:`count_attended_tokens`), padding
@@ -161,8 +179,12 @@ class TokenMetricsMixin:
         if input_ids is None:
             return None
         attention_mask = inputs.get("attention_mask")
-        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         position_ids = inputs.get("position_ids")
+        if attention_mask is None and (position_ids is None or position_ids.shape != input_ids.shape):
+            if input_ids.ndim == 2:
+                return torch.full((input_ids.shape[0],), input_ids.shape[1], dtype=torch.long, device=input_ids.device)
+            return torch.ones_like(input_ids, dtype=torch.bool).sum(dim=1)
+        valid = attention_mask.bool() if attention_mask is not None else torch.ones_like(input_ids, dtype=torch.bool)
         if position_ids is None or position_ids.shape != input_ids.shape:
             return valid.sum(dim=1)
         # A document starts where the positions reset and at every row's first valid token, so rows
@@ -182,6 +204,18 @@ class TokenMetricsMixin:
         bounds = plan["cu_seqlens_q"].long()
         return inputs["position_ids"][0, bounds[1:] - 1] + 1, bounds[1:] - bounds[:-1]
 
+    def _uniform_row_attention_flops(self, seq_len: int) -> float:
+        cache = self._uniform_row_flops_cache
+        if cache is None or cache[0] is not self._attention_layout:
+            cache = (self._attention_layout, {})
+            self._uniform_row_flops_cache = cache
+        per_len = cache[1]
+        if seq_len not in per_len:
+            per_len[seq_len] = float(
+                self._attention_layout.flops_for_documents(torch.tensor([seq_len], dtype=torch.float64))
+            )
+        return per_len[seq_len]
+
     def _accumulate_attention_flops(self, inputs):
         """Read once per optimizer step by :meth:`drain_step_work`."""
         if not self._attention_work_bound:
@@ -193,6 +227,23 @@ class TokenMetricsMixin:
                 if bind is not None:
                     self._attention_layout = bind(self)
         if self._attention_layout is None:
+            return
+        if (
+            isinstance(inputs, Mapping)
+            and inputs.get(TREE_ATTENTION_KEY) is None
+            and inputs.get("cu_seq_lens_q") is None
+            and inputs.get("attention_mask") is None
+            and isinstance(input_ids := inputs.get("input_ids"), torch.Tensor)
+            and input_ids.ndim == 2
+            and (
+                (position_ids := inputs.get("position_ids")) is None
+                or position_ids.shape != input_ids.shape
+            )
+        ):
+            batch_size, seq_len = input_ids.shape
+            if seq_len > 0:
+                self._local_attention_flops_cpu += batch_size * self._uniform_row_attention_flops(seq_len)
+                self._local_attention_docs_cpu += batch_size
             return
         nodes = self._tree_node_lengths(inputs)
         lengths, own_tokens = nodes if nodes is not None else (self._extract_document_lengths(inputs), None)
@@ -208,26 +259,23 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
-        wait_seconds = self._data_wait_seconds
-        self._data_wait_seconds = 0.0
-        accum = getattr(self, "_local_attention_work_accum", None)
-        self._local_attention_work_accum = None
+        wait_seconds, cpu_flops, cpu_docs, accum = take_step_work_for_log(self)
         if self.args.include_num_input_tokens_seen == "all":
             if accum is None:
                 tokens, wait_sum = world_sums([self._unsummed_input_tokens, wait_seconds])
-                flops, documents = 0.0, 0
+                gpu_flops, gpu_documents = 0.0, 0
             else:
                 # Rank-local [flops, documents] ride the same host readback without entering the all-reduce.
-                tokens, wait_sum, flops, documents = world_sums(
+                tokens, wait_sum, gpu_flops, gpu_documents = world_sums(
                     [self._unsummed_input_tokens, wait_seconds], local_values=(accum[0], accum[1])
                 )
             self.state.num_input_tokens_seen += int(tokens)
             self._unsummed_input_tokens = 0
-            return flops, int(documents), wait_sum / get_global_world_size()
+            return cpu_flops + gpu_flops, cpu_docs + int(gpu_documents), wait_sum / get_global_world_size()
         if accum is None:
-            return 0.0, 0, wait_seconds
-        flops, documents = accum.tolist()
-        return flops, int(documents), wait_seconds
+            return cpu_flops, cpu_docs, wait_seconds
+        gpu_flops, gpu_documents = accum.tolist()
+        return cpu_flops + gpu_flops, cpu_docs + int(gpu_documents), wait_seconds
 
     def _extract_output_token_count(self, inputs):
         """Per-rank count of loss tokens; ``None`` for sequence-level and preference trainers, whose batches carry no

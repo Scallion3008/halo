@@ -5,6 +5,7 @@ Trainer, single-readback ``drain_step_work``, and fused SFT loss-metric + token-
 from __future__ import annotations
 
 import math
+import pickle
 from collections import defaultdict
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,13 +15,21 @@ import torch
 import torch.nn as nn
 from trl import SFTTrainer
 
+from halo.callbacks import efficiency as efficiency_mod
+from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.moe_metrics import MoELoadMetricsBase, _compute_moe_load_metrics_tensor
+from halo.diagnostics import phase_timers
+from halo.models.attention.layout import AttentionLayout, LayerAttention
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.loop.dataloaders import UNPADDED_ATTENTION_MASK_KEY, _UnpaddedMaskTagger
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
 from halo.trainers.metrics import token_metrics, world_metrics
 from halo.trainers.metrics.token_metrics import TokenMetricsMixin
 from halo.trainers.metrics.world_metrics import WorldMetrics
 from halo.trainers.sft import DistributedSFTTrainer
+from scripts.benchmarks.reference.recording import batch_digest, layout_digest
+from tests.common.parallelism import make_parallelism_config
 
 
 class _NoHostSyncTensor(torch.Tensor):
@@ -398,6 +407,178 @@ def test_world_metrics_single_row_fold_preserves_signed_zero_and_specials():
     assert m_zero == 0.0 and math.copysign(1.0, m_zero) == -1.0
     assert math.isnan(float(fold._folded[("nan_sum", 0)]))
     assert math.isinf(float(fold._folded[("inf_sum", 0)]))
+
+
+def test_sft_logged_step_coalesces_efficiency_and_moe_stats_into_one_collective(monkeypatch):
+    """On a logged SFT step, ``EfficiencyCallback.on_step_end`` defers its drain and ``MoELoadMetricsBase`` defers
+    its 6-scalar DtoH so ``_maybe_log_save_evaluate`` performs exactly one all-reduce and one host readback."""
+    all_reduces: list[int] = []
+    tolist_calls = 0
+    real_tolist = torch.Tensor.tolist
+
+    def spy_tolist(self):
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return real_tolist(self)
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduces.append(tensor.numel())
+        tensor.mul_(2.0)
+
+    clock = iter((0.0, 0.25))
+    monkeypatch.setattr(phase_timers, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(efficiency_mod, "read_cuda_memory", lambda: None)
+    monkeypatch.setattr(world_metrics, "is_multi_rank_run", lambda: True)
+    monkeypatch.setattr(world_metrics, "collective_device", lambda _group=None: torch.device("cpu"))
+    monkeypatch.setattr(world_metrics.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr("halo.trainers.sft.get_global_world_size", lambda: 2)
+    monkeypatch.setattr("halo.callbacks.efficiency.get_global_world_size", lambda: 2)
+    monkeypatch.setattr(torch.Tensor, "tolist", spy_tolist)
+
+    parallelism = make_parallelism_config(world_size=2, gpus_per_node=2)
+    eff_cb = EfficiencyCallback(parallelism, n_warmup_steps=0)
+    eff_cb.training_args = SimpleNamespace(per_device_train_batch_size=1, gradient_accumulation_steps=1)
+    moe_cb = MoELoadMetricsBase()
+
+    host = object.__new__(DistributedSFTTrainer)
+    host._pp_runner = None
+    host._ep_config = None
+    host._ep_layers = lambda: []
+    host.args = SimpleNamespace(include_num_input_tokens_seen="all")
+    host.model = SimpleNamespace(training=True)
+    host.state = SimpleNamespace(global_step=1, num_input_tokens_seen=0, total_flos=0.0)
+    host.control = SimpleNamespace(should_log=True, should_evaluate=False, should_save=False)
+    host.callback_handler = SimpleNamespace(callbacks=[eff_cb, moe_cb])
+    host._globalstep_last_logged = 0
+    host._total_loss_scalar = 0.0
+    host.current_flos = 50.0
+    host._unsummed_input_tokens = 16
+    host._data_wait_seconds = 0.1
+    host._local_attention_flops_cpu = 0.0
+    host._local_attention_docs_cpu = 0
+    host._local_attention_work_accum = None
+    host._local_unmasked_token_accum = torch.tensor(8)
+    host._total_train_tokens = 0
+    host._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+    host._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+    host.parallelism_config = parallelism
+    eff_cb.bind_attention_work_source(host)
+
+    host._loss_metrics["train"]._layouts[None] = (("attended_tokens", "sum"), ("mean_token_accuracy", "fraction"))
+    host._loss_metrics["train"].fraction("mean_token_accuracy", torch.tensor(6), torch.tensor(8))
+    host._loss_metrics["train"].sum("attended_tokens", torch.tensor(16))
+
+    counts = torch.tensor([[10.0, 20.0, 0.0, 10.0], [5.0, 5.0, 5.0, 5.0]])
+    expected_moe_stats, expected_layers = _compute_moe_load_metrics_tensor(counts)
+    expected_moe_list = real_tolist(expected_moe_stats)
+    moe_cb._queue_load_metrics(counts)
+
+    eff_cb.on_step_begin(host.args, SimpleNamespace(global_step=0, num_input_tokens_seen=0), host.control)
+    eff_cb.on_step_end(host.args, host.state, host.control)
+    assert all_reduces == [], "EfficiencyCallback.on_step_end must defer collective on logged SFT steps"
+    assert tolist_calls == 0, "EfficiencyCallback.on_step_end must not sync host on logged SFT steps"
+    assert eff_cb.has_deferred_step
+
+    logged: list[dict] = []
+
+    def fake_trl_log(_self, logs, _start_time=None):
+        eff_cb.on_log(host.args, host.state, host.control, logs=logs)
+        moe_cb.on_log(host.args, host.state, host.control, logs=logs)
+        logged.append(dict(logs))
+
+    tr_loss = torch.tensor(1.5, dtype=torch.float32)
+    with patch.object(SFTTrainer, "log", fake_trl_log):
+        host._maybe_log_save_evaluate(tr_loss, 2.5, host.model, None, 0.1, None, 0.0, learning_rate=1e-5)
+
+    assert len(all_reduces) == 1, f"expected 1 coalesced all_reduce across step end + log, got {all_reduces}"
+    assert tolist_calls == 1, f"expected 1 coalesced host readback across step end + log, got {tolist_calls}"
+    assert not eff_cb.has_deferred_step
+    assert logged[0]["loss"] == pytest.approx(1.5)
+    assert logged[0]["step_time_seconds"] == pytest.approx(0.25)
+    assert logged[0]["step_data_wait_seconds"] == pytest.approx(0.1)
+    assert logged[0]["moe/num_layers"] == expected_layers
+    assert logged[0]["moe/load_max"] == pytest.approx(expected_moe_list[0])
+    assert logged[0]["moe/load_min"] == pytest.approx(expected_moe_list[1])
+    assert logged[0]["moe/load_cv"] == pytest.approx(expected_moe_list[2])
+    assert logged[0]["moe/dead_frac"] == pytest.approx(expected_moe_list[3])
+    assert host.state.num_input_tokens_seen == 32
+
+
+def _identity_collator(features):
+    return dict(features[0])
+
+
+def test_unpadded_mask_tagger_guards_pickling_and_recording_digests():
+    """``_UnpaddedMaskTagger`` tags only CPU all-ones 2D masks without packing/multimodal keys, survives
+    pickling for DataLoader workers, and leaves ``recording.py`` batch/layout digests identical."""
+    tagger = pickle.loads(pickle.dumps(_UnpaddedMaskTagger(_identity_collator)))
+
+    unpadded = {
+        "input_ids": torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        "labels": torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]]),
+        "attention_mask": torch.ones(2, 4, dtype=torch.long),
+    }
+    tagged = tagger([unpadded])
+    assert tagged.get(UNPADDED_ATTENTION_MASK_KEY) is True
+    assert batch_digest(tagged) == batch_digest(unpadded)
+    assert layout_digest(tagged) == layout_digest(unpadded)
+
+    padded = {**unpadded, "attention_mask": torch.tensor([[1, 1, 1, 1], [1, 1, 0, 0]])}
+    assert UNPADDED_ATTENTION_MASK_KEY not in tagger([padded])
+
+    non_one = {**unpadded, "attention_mask": torch.tensor([[1, 2, 1, 1], [1, 1, 1, 1]])}
+    assert UNPADDED_ATTENTION_MASK_KEY not in tagger([non_one])
+
+    packed = {**unpadded, "position_ids": torch.tensor([[0, 1, 0, 1], [0, 1, 2, 3]])}
+    assert UNPADDED_ATTENTION_MASK_KEY not in tagger([packed])
+
+    multimodal = {**unpadded, "pixel_values": torch.zeros(1, 3, 4, 4)}
+    assert UNPADDED_ATTENTION_MASK_KEY not in tagger([multimodal])
+
+
+def test_unpadded_uniform_attention_flops_skips_tensor_ops():
+    """Unpadded uniform rows accumulate attention FLOPs on host with exact parity to ``flops_for_documents``."""
+    layout = AttentionLayout((LayerAttention("full", 1024.0), LayerAttention("window", 512.0, keys=128)))
+
+    class _Host(TokenMetricsMixin):
+        def __init__(self):
+            self._attention_work_bound = True
+            self._attention_layout = layout
+            self.args = SimpleNamespace(include_num_input_tokens_seen="no")
+
+        def _extract_document_lengths(self, _inputs):
+            raise AssertionError("uniform unpadded path must not run tensor _extract_document_lengths")
+
+    host = _Host()
+    host._accumulate_attention_flops({"input_ids": torch.zeros(3, 256, dtype=torch.long)})
+    host._accumulate_attention_flops({"input_ids": torch.zeros(2, 256, dtype=torch.long)})
+    flops, docs, _ = host.drain_step_work()
+    expected = float(layout.flops_for_documents(torch.full((5,), 256, dtype=torch.float64)))
+    assert docs == 5
+    assert flops == pytest.approx(expected, rel=1e-12)
+    assert host.drain_step_work() == (0.0, 0, 0.0)
+
+
+@pytest.mark.parametrize("exclude_last_slot", [False, True])
+def test_compute_moe_load_metrics_tensor_matches_reference(exclude_last_slot: bool):
+    """Optimized ``_compute_moe_load_metrics_tensor`` matches elementwise reference on skewed, zero, and 1-layer inputs."""
+    for counts in (
+        torch.tensor([[10.0, 0.0, 30.0, 5.0], [0.0, 0.0, 0.0, 0.0], [4.0, 4.0, 4.0, 4.0]]),
+        torch.tensor([[7.0, 1.0, 0.0, 2.0]]),
+    ):
+        stats, n_layers = _compute_moe_load_metrics_tensor(counts, exclude_last_slot=exclude_last_slot)
+        c = counts[:, :-1] if exclude_last_slot else counts
+        c = c.float()
+        frac = c / c.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        unif = 1.0 / frac.shape[-1]
+        lmax = frac.max(dim=-1).values / unif
+        lmin = frac.min(dim=-1).values / unif
+        lcv = frac.std(dim=-1, unbiased=False) / frac.mean(dim=-1).clamp(min=1e-9)
+        ldead = (c == 0).float().mean(dim=-1)
+        ref = torch.stack((lmax.mean(), lmin.mean(), lcv.mean(), ldead.mean(), lmax[0], lmax[-1]))
+        assert n_layers == float(counts.shape[0])
+        torch.testing.assert_close(stats, ref, rtol=1e-6, atol=1e-6)
 
 
 if __name__ == "__main__":

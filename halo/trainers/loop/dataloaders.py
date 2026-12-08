@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from functools import partial
 from typing import Any
 
@@ -19,6 +19,9 @@ from transformers.trainer_utils import seed_worker
 
 from halo.distributed.context_parallel.sequence_chunks import LeftPaddingGuard
 from halo.hardware import current_device
+from halo.models.attention.tree_plan import TREE_ATTENTION_KEY
+from halo.models.introspection.modality import config_declares_multimodality
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.consensus import rank_consensus, rank_max
 from halo.runtime.ranks import get_global_world_size, has_process_group, is_global_main_process, is_multi_rank_run
@@ -31,6 +34,65 @@ logger = logging.getLogger(__name__)
 
 # Absent from the instance __dict__, distinct from a stored ``None``.
 _UNSET = object()
+# Non-tensor batch marker stamped on CPU when a 2D attention_mask is verified all-ones.
+UNPADDED_ATTENTION_MASK_KEY = "_halo_attention_mask_all_ones"
+_MASK_ELISION_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int16, torch.int32, torch.int64)
+# Keys whose presence means attention_mask may govern packing, prefix masking, or multimodal positions.
+MASK_ELISION_BLOCKING_KEYS = frozenset(
+    {
+        "position_ids",
+        "cu_seq_lens_q",
+        "cu_seq_lens_k",
+        "seq_idx",
+        "token_type_ids",
+        "mm_token_type_ids",
+        "pixel_values",
+        "pixel_values_videos",
+        "image_grid_thw",
+        "video_grid_thw",
+        "input_features",
+        "cross_attention_mask",
+        TREE_ATTENTION_KEY,
+    }
+)
+
+
+def _is_all_ones_cpu_mask(mask: torch.Tensor) -> bool:
+    if mask.dtype == torch.bool:
+        return bool(mask.all())
+    low, high = mask.aminmax()
+    return int(low) == 1 and int(high) == 1
+
+
+class _UnpaddedMaskTagger:
+    """Wrap ``collator`` to stamp :data:`UNPADDED_ATTENTION_MASK_KEY` on CPU when ``attention_mask`` is all ones."""
+
+    def __init__(self, collator):
+        self.collator = collator
+
+    def __getattr__(self, name: str):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return getattr(self.collator, name)
+
+    def __call__(self, features):
+        batch = self.collator(features)
+        if isinstance(batch, MutableMapping) and UNPADDED_ATTENTION_MASK_KEY not in batch:
+            mask = batch.get("attention_mask")
+            ids = batch.get("input_ids")
+            if (
+                isinstance(mask, torch.Tensor)
+                and isinstance(ids, torch.Tensor)
+                and not mask.is_cuda
+                and mask.ndim == 2
+                and mask.shape == ids.shape
+                and mask.numel() > 0
+                and mask.dtype in _MASK_ELISION_DTYPES
+                and not any(key in batch for key in MASK_ELISION_BLOCKING_KEYS)
+                and _is_all_ones_cpu_mask(mask)
+            ):
+                batch[UNPADDED_ATTENTION_MASK_KEY] = True
+        return batch
 
 
 def find_batch_sampler_shard(loader) -> BatchSamplerShard | None:
@@ -131,6 +193,9 @@ class DataParallelLoaderMixin:
 
     def get_train_dataloader(self) -> DataLoader:
         if not self._needs_custom_dataloader():
+            if self._supports_all_ones_mask_elision() and self.data_collator is not None:
+                with _instance_override(self, "data_collator", _UnpaddedMaskTagger(self.data_collator)):
+                    return super().get_train_dataloader()
             return super().get_train_dataloader()
 
         if self.train_dataset is None:
@@ -272,7 +337,7 @@ class DataParallelLoaderMixin:
 
         params = {
             "batch_size": batch_size,
-            "collate_fn": self._loader_collate_fn(collator),
+            "collate_fn": self._loader_collate_fn(collator, training=description == "training"),
             "num_workers": self.args.dataloader_num_workers,
             "pin_memory": self.args.dataloader_pin_memory,
             "persistent_workers": self.args.dataloader_persistent_workers,
@@ -282,10 +347,30 @@ class DataParallelLoaderMixin:
         }
         return dataset, params
 
-    def _loader_collate_fn(self, collator):
+    def _supports_all_ones_mask_elision(self) -> bool:
+        """True when an unpadded causal batch's all-ones 2D ``attention_mask`` can be elided after recording."""
+        if not getattr(self, "ELIDES_ALL_ONES_ATTENTION_MASK", False):
+            return False
+        if self.parallelism_config.is_cp_mode or self.parallelism_config.is_pp_mode:
+            return False
+        if getattr(self, "_pp_runner", None) is not None:
+            return False
+        model = getattr(self, "model", None)
+        model_config = getattr(base_transformers_model(model), "config", None) if model is not None else None
+        if model_config is None:
+            return False
+        if config_declares_multimodality(model_config) or getattr(model_config, "is_encoder_decoder", False):
+            return False
+        return bool(getattr(model_config, "is_causal", True))
+
+    def _loader_collate_fn(self, collator, *, training: bool = False):
         """Under CP, :class:`LeftPaddingGuard` refuses a left-padded batch on the host before it moves to the
-        device."""
-        return LeftPaddingGuard(collator) if self.parallelism_config.is_cp_mode else collator
+        device. On unpadded causal SFT training runs, :class:`_UnpaddedMaskTagger` tags all-ones masks on CPU."""
+        if self.parallelism_config.is_cp_mode:
+            return LeftPaddingGuard(collator)
+        if training and collator is not None and self._supports_all_ones_mask_elision():
+            return _UnpaddedMaskTagger(collator)
+        return collator
 
     def _train_loader_batch_size(self) -> int:
         """GRPO overrides this to draw a whole generation round."""

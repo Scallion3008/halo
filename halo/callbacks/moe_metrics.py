@@ -51,37 +51,34 @@ def _compute_moe_load_metrics_tensor(
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
-    counts = counts.to(torch.float32)
+    if counts.dtype != torch.float32:
+        counts = counts.to(torch.float32)
     per_layer_totals = counts.sum(dim=-1, keepdim=True).clamp(min=1.0)
     load_fracs = counts / per_layer_totals
     e_eff = load_fracs.shape[-1]
     uniform = 1.0 / max(e_eff, 1)
 
-    per_layer_max = load_fracs.max(dim=-1).values / uniform
-    per_layer_min = load_fracs.min(dim=-1).values / uniform
-    per_layer_mean = load_fracs.mean(dim=-1)
-    per_layer_std = load_fracs.std(dim=-1, unbiased=False)
+    min_frac, max_frac = load_fracs.aminmax(dim=-1)
+    per_layer_max = max_frac / uniform
+    per_layer_min = min_frac / uniform
+    per_layer_std, per_layer_mean = torch.std_mean(load_fracs, dim=-1, correction=0)
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    stats = torch.stack(
-        (
-            per_layer_max.mean(),
-            per_layer_min.mean(),
-            per_layer_cv.mean(),
-            per_layer_dead.mean(),
-            per_layer_max[0],
-            per_layer_max[-1],
-        )
-    )
+    means = torch.stack((per_layer_max, per_layer_min, per_layer_cv, per_layer_dead), dim=0).mean(dim=-1)
+    stats = torch.cat((means, per_layer_max[:1], per_layer_max[-1:]))
     return stats, float(counts.shape[0])
+
+
+def _materialize_moe_load_metrics_values(values: Sequence[float], num_layers: float) -> dict[str, float]:
+    metrics = dict(zip(_METRIC_KEYS, values, strict=True))
+    metrics["moe/num_layers"] = num_layers
+    return metrics
 
 
 def _materialize_moe_load_metrics(stats: torch.Tensor, num_layers: float) -> dict[str, float]:
     """One device-to-host sync for all six scalars."""
-    metrics = dict(zip(_METRIC_KEYS, stats.tolist(), strict=True))
-    metrics["moe/num_layers"] = num_layers
-    return metrics
+    return _materialize_moe_load_metrics_values(stats.tolist(), num_layers)
 
 
 def compute_moe_load_metrics(
@@ -214,6 +211,17 @@ class MoELoadMetricsBase(TrainerCallback):
         """Compute the 6-scalar summary on device and defer the host sync until ``on_log`` reads it."""
         self._pending_tensor = _compute_moe_load_metrics_tensor(counts, exclude_last_slot=self.exclude_last_slot)
         self._pending = {}
+
+    def take_pending_stats_tensor(self) -> tuple[torch.Tensor, float] | None:
+        """Pop the device-resident 6-scalar summary so a trainer's log flush can read it in the same host sync."""
+        pending = self._pending_tensor
+        self._pending_tensor = None
+        return pending
+
+    def resolve_pending_stats(self, values: Sequence[float], num_layers: float) -> None:
+        """Store host floats read back by a coalesced log flush so ``on_log`` issues no extra sync."""
+        self._pending = _materialize_moe_load_metrics_values(values, num_layers)
+        self._pending_tensor = None
 
     def _materialize_pending(self) -> dict[str, float]:
         if self._pending_tensor is not None:
