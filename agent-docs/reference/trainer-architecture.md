@@ -354,6 +354,14 @@ norms. The EP and TP clips share one norm, `_compute_global_grad_norm`:
 - Multiple EP groups: no replica reduce. Every multi-group topology defers, and the clip runs the
   deferred sweep before the norm, so the replicas already hold identical expert grads.
 
+Each local sum (`local_grad_norm_sq`) takes the fused squared norm (`halo/kernels/squared_norm.py`) when every
+shard in it is a plain, contiguous bf16 CUDA tensor on a 16-byte boundary: one Triton launch per 256 shards writes
+an fp32 partial sum per program, and the partials reduce in fp64 on the device. The per-shard
+`torch._foreach_norm` spends a launch on every shard, about 730 on a dense Qwen3-4B. The kernel has one variant,
+compiled when the mixin installs a clip (`warm_squared_norm_kernel`). A device no install warmed, or a list
+holding any other shard (fp32, strided, in autograd), keeps the per-shard norm. The two agree to fp32 rounding,
+not bit for bit.
+
 Then `global_norm = sqrt(expert_norm_sq + other_norm_sq)` sets the clip. Every clip derives one
 device-resident coefficient,
 `clip_coefficient` (`halo/trainers/parallelism/grad_clipping.py`), and refuses any `norm_type` but 2 (`require_l2`).

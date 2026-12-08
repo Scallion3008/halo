@@ -13,6 +13,7 @@ from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
+from halo.kernels.squared_norm import fused_squared_norm, supports_fused_squared_norm, warm_squared_norm_kernel
 from halo.trainers.parallelism.ep_layers import require_ep_config
 
 
@@ -47,9 +48,12 @@ def local_grad_shards(params) -> list[torch.Tensor]:
 
 def local_grad_norm_sq(shards: list[torch.Tensor], *, device) -> torch.Tensor:
     """This rank's summed squared L2 norms, 0-dim on ``device``, accumulated in fp32 rather than the shard's bf16. An
-    empty list returns a zero, since every caller reduces the result across ranks."""
+    empty list returns a zero, since every caller reduces the result across ranks. Shards the fused kernel reads take
+    a few launches instead of one per shard."""
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
+    if supports_fused_squared_norm(shards):
+        return fused_squared_norm(shards).to(device)
     norms = torch._foreach_norm(shards, dtype=torch.float32)
     return torch.linalg.vector_norm(torch.stack(norms)).pow(2).to(device)
 
@@ -125,6 +129,7 @@ class GradientClippingMixin:
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""
+        warm_squared_norm_kernel(current_device())
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
