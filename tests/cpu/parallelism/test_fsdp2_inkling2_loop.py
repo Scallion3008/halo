@@ -97,8 +97,8 @@ def test_an_image_row_runs_at_bf16_with_fp32_pixels():
     assert torch.isfinite(model(**row, use_cache=False).logits).all()
 
 
-# Blocks of three with layers 3-8 looped, so ZeRO-2's pairs [2, 3] and [8, 9] would each hold a looped and an unlooped
-# layer. The release's span (6-17 in blocks of six) never splits a pair.
+# Blocks of three with layers 3-8 looped, so ZeRO-2's units, pairs [2, 3] and [8, 9] or the byte budget's wider ones,
+# would hold a looped and an unlooped layer. The release's span (6-17 in blocks of six) never splits a pair.
 _STRADDLING = {
     "num_hidden_layers": 12,
     "n_layers_per_attn_res_block": 3,
@@ -127,7 +127,7 @@ def test_zero2_units_stop_at_the_loop_bounds_and_train(single_rank_mesh):
     units: dict[int, list[int]] = {}
     for index, layer in enumerate(layers):
         units.setdefault(id(layer._get_fsdp_state()), []).append(index)
-    assert any(len(unit) == 2 for unit in units.values()), "premise: ZeRO-2 pairs the layers"
+    assert any(len(unit) >= 2 for unit in units.values()), "premise: ZeRO-2 groups the layers"
     assert all(len({passes[index] for index in unit}) == 1 for unit in units.values()), sorted(units.values())
 
     _loss(model, input_ids).backward()

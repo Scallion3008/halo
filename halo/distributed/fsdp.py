@@ -42,10 +42,14 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
-# ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
+# Decoder layers per FSDP2 shard group under ZeRO-2, at the least; a group all-gathers and reduce-scatters once for all
+# of them. ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group
+# and its prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# A ZeRO-2 unit takes further layers while the parameters it shards fit this budget. Every group costs the host about
+# 2 ms a step in hooks, copies and collectives at any size, which decides a host-bound step of small layers (EP's
+# non-expert weights, a small dense model). Two layers of an 8B dense model already hold more.
+UNIT_MAX_BYTES = 640 * 2**20
 
 
 class IdentityParamSet:
@@ -197,30 +201,41 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    max_bytes: int = 0,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers, ``layers_per_unit`` per unit and more while the parameters the unit shards
+    (outside ``splits`` and ``left_out``) fit ``max_bytes``. A layer whose trainable dtype differs from its unit's opens
+    the next, since FSDP2 asserts one per group, and so does a layer called a different number of times per forward
+    (``calls``, a looped model's loop bound): the unit's hooks gather at its first layer and reduce after its last,
+    which a layer called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_bytes = 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        sharded = [p for p in layer.parameters() if p not in left_out[index] and p not in in_split]
+        dtypes = {p.dtype for p in sharded if p.requires_grad}
+        size = sum(p.numel() * p.element_size() for p in sharded)
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        room = units and (len(units[-1]) < layers_per_unit or unit_bytes + size <= max_bytes)
+        if room and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_bytes += size
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_bytes = size
     return units
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
+    """The fewest decoder layers a unit takes before its byte budget (:func:`unit_max_bytes`) lets it grow."""
     return 1 if reshard_after_forward else LAYERS_PER_UNIT
+
+
+def unit_max_bytes(reshard_after_forward: bool) -> int:
+    return 0 if reshard_after_forward else UNIT_MAX_BYTES
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -396,8 +411,12 @@ def apply_fsdp2_per_layer(
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        max_bytes = unit_max_bytes(reshard_after_forward) if layers_per_unit is None else 0
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        units = _layer_units(trunk, splits, left_out, per_unit, calls, max_bytes)
+        if is_global_main_process():
+            logger.info(f"    - Decoder layers per shard group: {[len(unit) for unit in units]}")
         forward_order += [embed_backbone, *(trunk[unit[0]] for unit in units)]
         if head is not None:
             units.append([len(trunk)])
@@ -460,7 +479,6 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:

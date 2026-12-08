@@ -78,11 +78,16 @@ raises when comparing EP's fused 3D expert weights against standard 2D weights.
 
 ### Shard groups
 
-Under ZeRO-2 (the default) each shard group is one unit of two consecutive decoder layers (`LAYERS_PER_UNIT`,
-`halo/distributed/fsdp.py`), beside one group for the module that embeds the input ids and one for the root. A
-unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues half the
-collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
-host-bound step.
+Under ZeRO-2 (the default) each shard group is one unit of consecutive decoder layers, beside one group for the
+module that embeds the input ids and one for the root. A unit takes two layers (`LAYERS_PER_UNIT`,
+`halo/distributed/fsdp.py`), then further layers while the parameters it shards fit `UNIT_MAX_BYTES` (640 MiB).
+EP's FSDP-ignored experts do not count, so gpt-oss-20b at ep2 (51 MiB of sharded weights a layer) gets two units
+of twelve, while two layers of a dense 8B model already pass the budget and stay a unit of two. A unit all-gathers
+its parameters in one collective and reduce-scatters its gradients in one, so it issues fewer collectives, copy
+launches and FSDP2 hook calls than one-layer groups. Each group costs the host about 2 ms a step whatever its size,
+which decides a host-bound step of small layers. On gpt-oss-20b ep2 on 2× H200, units of twelve against units of
+two gave +7.6% at 1k × 1 and +3.5% at 2k × 1, and stayed flat at 8k × 1 and 2k × 6 (2026-12-08). Units of 8 and 24
+measured the same within noise. The single unit of 24 held 6 GiB more reserved memory at 2k × 1.
 
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
 trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so
@@ -94,10 +99,14 @@ three rounds) is gpt-oss-20b ep1 +11.3%, Qwen3-8B CP2 +8.2%, gpt-oss-20b ep4 × 
 gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
-gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and
+gradient memory. Until its first layer's backward ends, a unit holds its later layers' unreduced gradients and
 gathered parameters, which a one-layer group would have reduced and freed. Its reduce-scatter buffer, in the
-reduce dtype, spans both layers. That adds 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at sequence
-length 4096, about one decoder layer of bf16 weights.
+reduce dtype, spans the unit. Units of two add 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at
+sequence length 4096, about one decoder layer of bf16 weights. The byte budget bounds a grown unit's addition near
+twice the budget; gpt-oss-20b ep2's units of twelve added 0.5 GiB allocated and 2.5 GiB reserved at 8k × 1.
+
+With 2 ranks a reduce-scatter adds two values per element, so any unit size trains bit for bit alike. With more
+ranks NCCL picks its algorithm by message size, so a bigger unit can change the order of the sum and its rounding.
 
 ZeRO-3 (`fsdp_reshard_after_forward: true`) keeps one decoder layer per group. FSDP2 holds the running group and
 the one its prefetch gathers, so units of two would gather four layers at the backward's peak instead of two, the

@@ -417,7 +417,7 @@ def _no_recompute_registration_case(mesh) -> dict:
 def _dtype_blind_units_case(mesh) -> dict:
     """Negative control: the float64 layer grouped with its neighbor."""
 
-    def blind(layers, splits, left_out, layers_per_unit, calls=None):
+    def blind(layers, splits, left_out, layers_per_unit, calls=None, max_bytes=0):
         return [list(range(len(layers)))[i : i + layers_per_unit] for i in range(0, len(layers), layers_per_unit)]
 
     with patch.object(fsdp, "_layer_units", blind):
@@ -702,15 +702,43 @@ def test_units_on_hsdp_and_tp_meshes_train_bit_for_bit(mesh_4_runs, mesh, case):
         _assert_same_training(rank_runs, f"{mesh}|{case.name}")
 
 
-@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1], [2, 3]]), (True, [[0], [1], [2], [3]])])
-def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh, raf, expected):
-    """ZeRO-3's backward would hold the running and the prefetched unit gathered."""
-    model, _ = _build(Case(gc="off"), None)
+@pytest.mark.parametrize(
+    ("raf", "budget_layers", "expected"),
+    [
+        (False, 0, [[0, 1], [2, 3], [4]]),
+        (False, 3, [[0, 1, 2], [3, 4]]),
+        (False, None, [[0, 1, 2, 3, 4]]),
+        (True, None, [[0], [1], [2], [3], [4]]),
+    ],
+)
+def test_the_wrap_grows_units_to_the_byte_budget_under_zero2_and_not_under_zero3(
+    single_rank_mesh, raf, budget_layers, expected
+):
+    """ZeRO-3's backward would hold the running and the prefetched unit gathered. ``budget_layers`` sets the budget to
+    that many layers' bytes (``None`` keeps the default, which the tiny layers fit whole); below two layers the unit
+    still takes two."""
+    model, _ = _build(Case(gc="off", layers=5), None)
+    (layer_bytes,) = {sum(p.numel() * p.element_size() for p in layer.parameters()) for layer in model.model.layers}
+    budget = fsdp.UNIT_MAX_BYTES if budget_layers is None else budget_layers * layer_bytes
+    assert budget_layers is not None or 5 * layer_bytes <= budget
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-    groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    with patch.object(fsdp, "UNIT_MAX_BYTES", budget):
+        groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
     states = [layer._get_fsdp_state() for layer in model.model.layers]
     units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
     assert units == expected and groups == len(expected) + 2, (units, groups)
+
+
+def test_a_units_byte_budget_counts_only_the_parameters_it_shards():
+    """EP's FSDP-ignored experts stay out of the budget, so a stack of small non-expert layers grows its units; counted,
+    they would keep the two-layer floor."""
+    layers = [nn.ModuleDict({"attn": nn.Linear(4, 4), "experts": nn.Linear(64, 64)}) for _ in range(4)]
+    attn_bytes = sum(p.numel() * p.element_size() for p in layers[0]["attn"].parameters())
+    experts = [IdentityParamSet(layer["experts"].parameters()) for layer in layers]
+    nothing = [IdentityParamSet() for _ in layers]
+    no_splits = [[] for _ in layers]
+    assert fsdp._layer_units(layers, no_splits, experts, 2, None, 3 * attn_bytes) == [[0, 1, 2], [3]]
+    assert fsdp._layer_units(layers, no_splits, nothing, 2, None, 3 * attn_bytes) == [[0, 1], [2, 3]]
 
 
 def test_the_unit_hooks_internals_exist(single_rank_mesh):
