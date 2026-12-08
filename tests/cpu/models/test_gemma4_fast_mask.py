@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from torch.distributed.fsdp._fully_shard._fsdp_common import _cast_fp_tensor
 from torch.nn.attention import flex_attention as flex_attention_module
 from torch.nn.attention.flex_attention import flex_attention
 from torch.utils.checkpoint import checkpoint
@@ -18,8 +19,8 @@ from transformers.masking_utils import (
     create_causal_mask,
     create_sliding_window_causal_mask,
 )
-from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig
-from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM
+from transformers.models.gemma4.configuration_gemma4 import Gemma4Config, Gemma4TextConfig
+from transformers.models.gemma4.modeling_gemma4 import Gemma4ForCausalLM, Gemma4ForConditionalGeneration
 
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.sdpa_flex_sliding import (
@@ -357,6 +358,135 @@ def test_gemma4_tiny_model_with_lazy_mask_matches_sdpa_and_never_materializes(nu
     for (name, p_ref), (_, p_cand) in zip(ref.named_parameters(), cand.named_parameters(), strict=True):
         if p_ref.grad is not None:
             assert fro_rel_err(p_cand.grad, p_ref.grad) < 1e-4, name
+
+
+def test_lazy_mask_module_predicates_and_noop_to_do_not_materialize():
+    """FSDP2 ``_cast_fp_tensor`` calls ``torch.is_floating_point(x)`` and ``_to_kwargs`` calls ``x.to(device)``;
+    neither may materialize the ``O(B * S^2)`` dense mask."""
+    register_flex_sliding_attention()
+    cfg = _gemma4_config(SDPA_FLEX_SLIDING, sliding_window=16)
+    embeds = torch.zeros(1, 48, 64)
+    pos = _make_packed_pos_ids([[30, 18]])
+    mask = create_sliding_window_causal_mask(cfg, embeds, None, None, position_ids=pos)
+    ref = _dense_ref_mask(create_sliding_window_causal_mask, cfg, embeds, None, position_ids=pos)
+    assert isinstance(mask, _LazyCausalMask)
+
+    assert torch.is_floating_point(mask) is False
+    assert torch.is_complex(mask) is False
+    assert torch.is_signed(mask) is False
+    assert torch.is_conj(mask) is False
+    assert torch.is_neg(mask) is False
+    assert torch.numel(mask) == 48 * 48
+    assert mask.to(mask.device) is mask
+    assert mask.to(torch.bool) is mask
+    assert mask.to(device=mask.device, dtype=torch.bool) is mask
+    assert mask.to(device=mask.device, non_blocking=True) is mask
+    assert mask._dense is None
+
+    # Non-no-op .to() (dtype cast or copy=True) must materialize and match sdpa_mask bit-for-bit.
+    as_f32 = mask.to(torch.float32)
+    assert type(as_f32) is torch.Tensor
+    assert as_f32.dtype == torch.float32
+    assert torch.equal(as_f32, ref.to(torch.float32))
+    assert mask._dense is not None
+
+    mask2 = create_sliding_window_causal_mask(cfg, embeds, None, None, position_ids=pos)
+    assert isinstance(mask2, _LazyCausalMask)
+    copied = mask2.to(copy=True)
+    assert type(copied) is torch.Tensor
+    assert torch.equal(copied, ref)
+    assert mask2._dense is not None
+
+
+def test_gemma4_vision_model_text_only_mm_token_type_ids_stays_lazy_and_vision_stays_dense():
+    """``Gemma4Model.forward`` routes ``mm_token_type_ids`` through ``create_masks_for_vision_model``: all-zero
+    text-only rows must stay lazy and match ``sdpa_mask``, while vision spans (``mm_token_type_ids != 0``) stay dense."""
+    register_flex_sliding_attention()
+    text_cfg = _gemma4_config(SDPA_FLEX_SLIDING, sliding_window=16)
+    text_cfg.use_bidirectional_attention = "vision"
+    vlm_cfg = Gemma4Config(text_config=text_cfg.to_dict())
+    vlm_cfg._attn_implementation = SDPA_FLEX_SLIDING
+    vlm_cfg.text_config._attn_implementation = SDPA_FLEX_SLIDING
+    model = Gemma4ForConditionalGeneration(vlm_cfg)
+
+    ref_text_cfg = _gemma4_config("sdpa", sliding_window=16)
+    ref_text_cfg.use_bidirectional_attention = "vision"
+    ref_vlm_cfg = Gemma4Config(text_config=ref_text_cfg.to_dict())
+    ref_vlm_cfg._attn_implementation = "sdpa"
+    ref_vlm_cfg.text_config._attn_implementation = "sdpa"
+    ref_model = Gemma4ForConditionalGeneration(ref_vlm_cfg)
+    ref_model.load_state_dict(model.state_dict())
+
+    seq = 48
+    ids = torch.randint(3, 128, (1, seq), generator=torch.Generator().manual_seed(11))
+    zeros_tti = torch.zeros(1, seq, dtype=torch.long)
+    pos_packed = _make_packed_pos_ids([[30, 18]])
+
+    seen_masks: list[torch.Tensor | None] = []
+    real_mask_fn = ALL_MASK_ATTENTION_FUNCTIONS[SDPA_FLEX_SLIDING]
+
+    def spy_mask(*args, **kwargs):
+        m = real_mask_fn(*args, **kwargs)
+        seen_masks.append(m)
+        return m
+
+    def stub_attn(module, q, k, v, attention_mask, **kwargs):
+        return torch.zeros_like(q).transpose(1, 2).contiguous(), None
+
+    with (
+        patch.dict(ALL_MASK_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: spy_mask}),
+        patch.dict(sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: stub_attn}),
+        torch.no_grad(),
+    ):
+        model(input_ids=ids, position_ids=pos_packed, mm_token_type_ids=zeros_tti, use_cache=False)
+
+    assert len(seen_masks) == 2
+    assert all(isinstance(m, _LazyCausalMask) and m._dense is None for m in seen_masks)
+
+    # Compare materialized lazy sliding mask against reference sdpa_mask on vision-model path.
+    ref_masks: list[torch.Tensor | None] = []
+    real_sdpa_mask = ALL_MASK_ATTENTION_FUNCTIONS["sdpa"]
+
+    def spy_sdpa_mask(*args, **kwargs):
+        m = real_sdpa_mask(*args, **kwargs)
+        ref_masks.append(m)
+        return m
+
+    with (
+        patch.dict(ALL_MASK_ATTENTION_FUNCTIONS._global_mapping, {"sdpa": spy_sdpa_mask}),
+        patch.dict(sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS._global_mapping, {"sdpa": stub_attn}),
+        torch.no_grad(),
+    ):
+        ref_model(input_ids=ids, position_ids=pos_packed, mm_token_type_ids=zeros_tti, use_cache=False)
+
+    assert len(ref_masks) == 2
+    for got_m, ref_m in zip(seen_masks, ref_masks, strict=True):
+        assert torch.equal(got_m._materialize(), ref_m)
+
+    # Non-zero mm_token_type_ids (vision tokens = 1) must fall back to dense tensor for sliding_attention.
+    vision_tti = torch.zeros(1, seq, dtype=torch.long)
+    vision_tti[:, 4:10] = 1
+    seen_masks.clear()
+    with (
+        patch.dict(ALL_MASK_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: spy_mask}),
+        patch.dict(sdpa_flex_sliding.ALL_ATTENTION_FUNCTIONS._global_mapping, {SDPA_FLEX_SLIDING: stub_attn}),
+        torch.no_grad(),
+    ):
+        model(input_ids=ids, mm_token_type_ids=vision_tti, use_cache=False)
+    assert any(type(m) is torch.Tensor for m in seen_masks)
+
+
+def test_lazy_mask_survives_fsdp2_cast_fp_tensor_without_materializing():
+    """Directly exercise PyTorch FSDP2's ``_cast_fp_tensor`` on ``_LazyCausalMask`` (the exact pre-forward hook
+    that previously materialized ``[B, 1, S, S]`` on layer 0)."""
+    register_flex_sliding_attention()
+    cfg = _gemma4_config(SDPA_FLEX_SLIDING, sliding_window=16)
+    embeds = torch.zeros(1, 64, 64)
+    mask = create_sliding_window_causal_mask(cfg, embeds, None, None)
+    assert isinstance(mask, _LazyCausalMask)
+    out = _cast_fp_tensor(torch.bfloat16, mask)
+    assert out is mask
+    assert mask._dense is None
 
 
 if __name__ == "__main__":
