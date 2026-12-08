@@ -218,6 +218,23 @@ sliding-window mask builders test `position_ids` for packed documents whenever n
 `flash_attention_mask` discards the packed mask that test feeds. The skip reads the mask interface off the
 registry per model, so an SDPA, eager or flex model in the same process keeps the probe its packed mask needs.
 
+`flash_attention_mask` itself reads `mask.all()` back in each builder, to learn whether the padding mask pads
+anything. At the top of the forward that read waits for the parameter all-gathers FSDP's root pre-forward has just
+queued: about 3.5 ms per gpt-oss-20b step at 1,024 tokens on H200. Every flash load therefore swaps in the
+`flash_attention_mask` of `halo/models/attention/padding_mask_read.py`. Before the forward,
+`DistributedTrainerMixin.training_step` queues the same reduction and an async copy to pinned memory
+(`queue_padding_read`). The packed-probe preprocessing hands that read on to the bool copy of the mask, and the
+builders wait for the copy alone. A mask without a queued read, or one changed since, is read as before.
+
+**FA3 without its Python stack.** On a `flash_attention_3` load, `ensure_fa3_direct_interface` (from
+`apply_family_patches`) registers `fa3_direct_attention` (`halo/models/attention/fa3_direct.py`) as transformers'
+process-wide `flash_attention_3`. A call without a padding mask runs `torch.ops.flash_attn_3.fwd` and `bwd` with the
+arguments FA3's autograd Functions and custom ops would hand them. The kernels and their inputs stay as they were; the
+host skips the kwargs processing, the Function and the custom-op layers. At gpt-oss-20b's 1,024-token shape a call
+costs 367 µs of host time forward and backward, against 541 µs on the stock path. A padded, paged, softcapped,
+dropout, fp32 or compiled call takes the stock interface. `kernels/test_fa3_direct_attention.py` holds outputs and
+gradients bit-equal to the stock interface over packed, single-document and dense batches, with and without a window.
+
 **Gradient checkpointing with EP.** EP MoE layers go through `enable_scoped_gradient_checkpointing`
 (`halo/models/gradient_checkpointing.py`), which enables GC and installs the recompute scope its
 recompute replays the DeepEP dispatch from. Enabling GC by any other route leaves EP without that scope
