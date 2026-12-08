@@ -45,6 +45,14 @@ class Case:
         changed = {key: value for key, value in dataclasses.asdict(self).items() if value != getattr(Case, key)}
         return "-".join(f"{key}={value}" for key, value in changed.items()) or "base"
 
+    @property
+    def head(self) -> list[list[str]]:
+        """What each group the call gathers holds. Where the root's group holds the output head alone, the last unit
+        gathers it and the call leaves it out; a PEFT root is no ``PreTrainedModel``, so its head gathers first."""
+        if self.raf:
+            return []
+        return [["output head"], ["embedding"]] if self.lora else [["embedding"]]
+
 
 CASES = [
     Case(),
@@ -71,6 +79,16 @@ def _wrap(case: Case, mesh) -> nn.Module:
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
     apply_fsdp2_per_layer(model, mesh, policy, case.raf, IdentityParamSet())
     return model
+
+
+def _holdings(model: nn.Module, groups) -> list[list[str]]:
+    """Per group, which of the input embedding and the output head it shards."""
+    named = {"embedding": model.get_input_embeddings().weight, "output head": model.get_output_embeddings().weight}
+    holdings = []
+    for group in groups:
+        sharded = IdentityParamSet(fsdp_param.sharded_param for fsdp_param in group.fsdp_params)
+        holdings.append([name for name, param in named.items() if param in sharded])
+    return holdings
 
 
 def _digest(tensor: torch.Tensor) -> str:
@@ -129,7 +147,7 @@ def _train(case: Case, mesh, gather_head: str) -> dict:
     groups = fsdp.fsdp2_param_groups(model)
     gathers = _Gathers()
     rank = dist.get_rank()
-    record = {"head": len(head), "loss": [], "grads": [], "weights": [], "gathers": []}
+    record = {"head": _holdings(model, head), "loss": [], "grads": [], "weights": [], "gathers": []}
     microsteps = 2 if case.window else 1
     for step in range(STEPS):
         total = 0.0
@@ -206,18 +224,19 @@ def test_gathering_the_head_ahead_changes_neither_training_nor_the_gathers_a_ste
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.name)
-def test_the_head_is_the_root_and_the_backbone_under_zero2_and_none_under_zero3(runs, case):
+def test_the_head_leaves_an_output_head_gathered_last_to_the_last_unit_and_is_empty_under_zero3(runs, case):
     for rank_runs in runs:
         head = _ok(rank_runs[case.name]["head"], case.name)
-        assert head["head"] == (0 if case.raf else 2)
+        assert head["head"] == case.head
 
 
 @pytest.mark.parametrize("case", [case for case in CASES if not case.raf], ids=lambda case: case.name)
 def test_the_call_gathers_the_head_once_the_root_has_run_and_only_while_it_is_sharded(runs, case):
-    """Nothing before the first forward has made FSDP2's streams, then the head's two groups per microbatch whose
+    """Nothing before the first forward has made FSDP2's streams, then the head's groups once per microbatch whose
     head a backward resharded: under ``defer`` both, the first step's second already past the lazy init; under
     ``keep`` the first alone."""
-    expected = [2, 4, 4] if case.window == "defer" else [0, 2, 2]
+    groups = len(case.head)
+    expected = [groups, 2 * groups, 2 * groups] if case.window == "defer" else [0, groups, groups]
     for rank_runs in runs:
         head = _ok(rank_runs[case.name]["head"], case.name)
         assert [from_head for _, from_head in head["gathers"]] == expected, head["gathers"]
