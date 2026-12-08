@@ -174,7 +174,8 @@ class OfflineGRPOTrainer(
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
-        self._maybe_upgrade_hopper_sdpa_to_fa3(model)
+        self._hopper_fa3_available = self._has_hopper_fa3()
+        self._sdpa_upgradable = self._is_sdpa_config(model)
         self._maybe_replace_liger_rmsnorm_with_native(model)
         self._maybe_enable_adaptive_gc(model, parallelism_config)
         dist_kwargs = self._init_distributed_config(
@@ -229,8 +230,9 @@ class OfflineGRPOTrainer(
         self._finish_offline_init(train_dataset, eval_dataset)
         if (
             self.accelerator.num_processes == 1
-            and not self.parallelism_config.is_ep_mode
+            and self.parallelism_config.ep_size == 1
             and not self.parallelism_config.is_tp_mode
+            and self.parallelism_config.pp_size == 1
         ):
             self.accelerator.clip_grad_norm_ = self._global_norm_clip(
                 "Single-GPU dense", lambda _params: None, defer_to_optimizer=True
@@ -426,21 +428,33 @@ class OfflineGRPOTrainer(
         return loss
 
     @staticmethod
-    def _maybe_upgrade_hopper_sdpa_to_fa3(model: nn.Module) -> None:
+    def _has_hopper_fa3() -> bool:
         if not torch.cuda.is_available():
-            return
+            return False
         from halo.models.attention.selection import _flash_build_imports, is_hopper_gpu  # noqa: PLC0415
 
-        if not is_hopper_gpu() or not _flash_build_imports("flash_attention_3"):
-            return
+        return is_hopper_gpu() and _flash_build_imports("flash_attention_3")
+
+    @staticmethod
+    def _is_sdpa_config(model: nn.Module) -> bool:
+        cfg = getattr(model, "config", None)
+        if cfg is None:
+            return False
+        if getattr(cfg, "_attn_implementation", None) == "sdpa":
+            return True
+        text_cfg = getattr(cfg, "text_config", None)
+        return text_cfg is not None and getattr(text_cfg, "_attn_implementation", None) == "sdpa"
+
+    @staticmethod
+    def _set_attn_impl(model: nn.Module, impl: str) -> None:
         cfg = getattr(model, "config", None)
         if cfg is None:
             return
-        if getattr(cfg, "_attn_implementation", None) == "sdpa":
-            cfg._attn_implementation = "flash_attention_3"
+        if getattr(cfg, "_attn_implementation", None) in ("sdpa", "flash_attention_3"):
+            cfg._attn_implementation = impl
         text_cfg = getattr(cfg, "text_config", None)
-        if text_cfg is not None and getattr(text_cfg, "_attn_implementation", None) == "sdpa":
-            text_cfg._attn_implementation = "flash_attention_3"
+        if text_cfg is not None and getattr(text_cfg, "_attn_implementation", None) in ("sdpa", "flash_attention_3"):
+            text_cfg._attn_implementation = impl
 
     @staticmethod
     def _maybe_replace_liger_rmsnorm_with_native(model: nn.Module) -> None:
@@ -520,7 +534,9 @@ class OfflineGRPOTrainer(
         if cfg is None:
             return False
         attn = getattr(cfg, "_attn_implementation", None)
-        if attn not in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
+        if attn not in ("flash_attention_2", "flash_attention_3", "flash_attention_4") and not (
+            attn == "sdpa" and self._hopper_fa3_available
+        ):
             return False
         if not hasattr(unwrapped, "lm_head"):
             return False
@@ -529,13 +545,17 @@ class OfflineGRPOTrainer(
         return packing_isolation_is_measured(cfg) and not has_dense_packing_leak(cfg)
 
     def _packed_full_logits_logps(self, unwrapped, input_ids, attention_mask, logits_to_keep):
-        from halo.models.segment_markers import segment_markers_for  # noqa: PLC0415
+        from halo.models.segment_markers import SegmentMarkers, segment_markers_for  # noqa: PLC0415
         from halo.trainers.grpo.logprob_scoring import _completion_window  # noqa: PLC0415
         from halo.trainers.grpo.packed_forward import build_packed_rows  # noqa: PLC0415
 
+        if self._sdpa_upgradable and self._hopper_fa3_available:
+            self._set_attn_impl(unwrapped, "flash_attention_3")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
         widths = [max(n_comp, 1) for n_comp in n_comps]
-        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped.config))
+        base_markers = segment_markers_for(unwrapped.config)
+        markers = SegmentMarkers(seq_idx=base_markers.seq_idx, cu_seq_lens=True)
+        rows = build_packed_rows(input_ids, spans, widths, markers)
         hidden = self._packed_hidden_state(unwrapped, rows)
         completion_ids = input_ids[:, -logits_to_keep:]
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
@@ -548,6 +568,8 @@ class OfflineGRPOTrainer(
             unwrapped = self.accelerator.unwrap_model(model)
             if self._can_pack_full_logits(unwrapped, input_ids.size(0)):
                 return self._packed_full_logits_logps(unwrapped, input_ids, attention_mask, logits_to_keep)
+            if self._sdpa_upgradable:
+                self._set_attn_impl(unwrapped, "sdpa")
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
