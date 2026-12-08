@@ -1,8 +1,8 @@
 """gpt-oss's grouped expert FFN as QuACK varlen GEMMs on sm_90, with gate and up interleaved ``[g0, u0, g1, u1, ...]``
 along the first projection's output: its expert bias and the clamped SwiGLU run in that GEMM's epilogue, the second
-projection's bias in its own, and the activation gradient in the epilogue of the GEMM that produces its input. Each
-epilogue rounds where the unfused grouped GEMMs and Triton GLU do, so both paths train the same model. One QuACK compile
-serves every row count. ``HALO_GPTOSS_FUSED_EXPERT_FFN=0`` turns it off."""
+projection's bias in its own, and the activation gradient in the epilogue of the GEMM that produces its input. A padded
+receive's epilogues round where the unfused grouped GEMMs and Triton GLU do; a larger one's run QuACK's faster forms.
+One QuACK compile per set serves every row count. ``HALO_GPTOSS_FUSED_EXPERT_FFN=0`` turns it off."""
 
 import functools
 import math
@@ -25,32 +25,51 @@ FUSED_EXPERT_FFN_ROW_MULTIPLE = 256
 # (gpt-oss-20b at ep2 on H200, 4k x1), and the max-batch points it comes from must not grow their peak memory.
 FUSED_EXPERT_FFN_PADDED_MAX_ROWS = 12288
 
+# The (device, alpha, limit) whose two epilogue sets have both compiled.
+_warmed_epilogue_sets: set[tuple] = set()
+
 
 class _FusedKernels(NamedTuple):
     # (tokens, gate_up, bias=, cu_seqlens_m=) -> {"D": preact, "postact": the activation}, both bf16.
     gate_up_act: Callable
-    # (postact, down, bias=, cu_seqlens_m=) -> {"D": the expert output}.
-    down_proj: Callable
+    # (postact, down, bias=, cu_seqlens_m=) -> {"D": the expert output}; None adds the bias in ``gemm``'s own epilogue.
+    down_proj: Callable | None
     # (grad_out, downᵀ, preact, cu_seqlens_m=) -> {"D": the preact gradient, interleaved as preact}.
     down_dgrad_dact: Callable
     gemm: Callable
 
 
-@functools.cache
-def _fused_kernels(device: torch.device, alpha: float, limit: float) -> _FusedKernels | None:
-    """The fused GEMMs where :func:`find_quack_gemm` finds QuACK, else ``None``. QuACK's compile key fingerprints each
-    epilogue's closure, so ``alpha`` and ``limit`` select their own kernels."""
-    gemm = find_quack_gemm(device)
-    if gemm is None:
-        return None
-    try:
-        import cutlass  # noqa: PLC0415 — optional dep, absent off the CUDA images
-        from cutlass.cute import math as cute_math  # noqa: PLC0415
-        from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
-        from quack.epilogue.math import pack, unpack  # noqa: PLC0415
-        from quack.epilogue.ops import RowVecLoad  # noqa: PLC0415
-    except ImportError:
-        return None
+def _fast_epilogues(alpha: float, limit: float) -> tuple[Callable, None, Callable]:
+    """QuACK's ``swiglu_oai`` over the fp32 accumulators plus the bias, and its gradient over the fp32 dgrad: fewer
+    roundings than the unfused path, so the trained model differs from it at the rounding level."""
+    from quack.activation import dswiglu_oai, swiglu_oai  # noqa: PLC0415 — optional dep, absent off the CUDA images
+    from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
+    from quack.epilogue.math import pack, unpack  # noqa: PLC0415
+    from quack.epilogue.ops import RowVecLoad  # noqa: PLC0415
+
+    # Pinned as a per-expert row vector: inferred from its shape, the [E, 2M] bias reads as an [M, 2M] tile when a
+    # receive holds one row per expert, and as ambiguous when the rows equal 2M.
+    @gemm_epilogue(outputs=("postact",), mode="acc_pair", ops={"bias": RowVecLoad("bias")})
+    def gate_up_act(acc, bias):
+        gate, up = unpack(acc + bias)
+        return {"postact": swiglu_oai(gate, up, alpha=alpha, limit=limit), "D": pack(gate, up)}
+
+    @gemm_epilogue(mode="packed_cd_b16x2")
+    def down_dgrad_dact(acc, c):
+        gate, up = unpack(c)
+        grad_gate, grad_up, _ = dswiglu_oai(gate, up, acc, alpha=alpha, limit=limit)
+        return {"D": pack(grad_gate, grad_up)}
+
+    return gate_up_act, None, down_dgrad_dact
+
+
+def _exact_epilogues(alpha: float, limit: float) -> tuple[Callable, Callable, Callable]:
+    """The unfused path's numerics bit for bit, but in a rare one-ulp case."""
+    import cutlass  # noqa: PLC0415 — optional dep, absent off the CUDA images
+    from cutlass.cute import math as cute_math  # noqa: PLC0415
+    from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
+    from quack.epilogue.math import pack, unpack  # noqa: PLC0415
+    from quack.epilogue.ops import RowVecLoad  # noqa: PLC0415
 
     # The unfused path, op for op: each grouped GEMM's output rounds to bf16 before its bias add, which rounds again,
     # and fused_glu's Triton kernels run on those bf16 values in fp32. Explicitly rounded products and sums keep the
@@ -85,8 +104,7 @@ def _fused_kernels(device: torch.device, alpha: float, limit: float) -> _FusedKe
         s = sigmoid(gate_alpha)
         return up_g, gate_alpha, s, mul(gate_a, s)
 
-    # Pinned as a per-expert row vector: inferred from its shape, the [E, 2M] bias reads as an [M, 2M] tile when a
-    # receive holds one row per expert, and as ambiguous when the rows equal 2M.
+    # The bias pinned as in _fast_epilogues.
     @gemm_epilogue(outputs=("postact",), mode="acc_pair", ops={"bias": RowVecLoad("bias")})
     def gate_up_act(acc, bias):
         (gate_acc, up_acc), (gate_bias, up_bias) = unpack(acc), unpack(bias)
@@ -109,7 +127,22 @@ def _fused_kernels(device: torch.device, alpha: float, limit: float) -> _FusedKe
         gate_in = indicator(gate <= limit)
         return {"D": pack(mul(mul(mul(dout, up_g), dglu), gate_in), mul(mul(dout, glu), up_in))}
 
-    return _FusedKernels(gate_up_act, down_proj, down_dgrad_dact, gemm)
+    return gate_up_act, down_proj, down_dgrad_dact
+
+
+@functools.cache
+def _fused_kernels(device: torch.device, alpha: float, limit: float, exact: bool) -> _FusedKernels | None:
+    """The fused GEMMs where :func:`find_quack_gemm` finds QuACK, else ``None``, with the epilogues of
+    :func:`_exact_epilogues` or :func:`_fast_epilogues`. QuACK's compile key fingerprints each epilogue's closure, so
+    ``alpha`` and ``limit`` select their own kernels."""
+    gemm = find_quack_gemm(device)
+    if gemm is None:
+        return None
+    try:
+        epilogues = (_exact_epilogues if exact else _fast_epilogues)(alpha, limit)
+    except ImportError:
+        return None
+    return _FusedKernels(*epilogues, gemm)
 
 
 def fused_expert_ffn_enabled() -> bool:
@@ -118,15 +151,27 @@ def fused_expert_ffn_enabled() -> bool:
 
 
 def supports_fused_expert_ffn(device: torch.device, alpha: float, limit: float) -> bool:
-    return fused_expert_ffn_enabled() and _fused_kernels(device, alpha, limit) is not None
+    kernels = (_fused_kernels(device, alpha, limit, exact) for exact in (False, True))
+    return fused_expert_ffn_enabled() and all(k is not None for k in kernels)
+
+
+def _forward_gemms(kernels: _FusedKernels, *operands: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The preact, its activation and the expert output over :func:`fused_expert_ffn`'s ``operands``, the rows past
+    the receive unwritten."""
+    tokens, gate_up, gate_up_bias, down, down_bias, cu_seqlens = operands
+    fc1 = kernels.gate_up_act(tokens, gate_up, cu_seqlens_m=cu_seqlens, bias=gate_up_bias, tuned=False)
+    preact, postact = fc1["D"], fc1["postact"]
+    if kernels.down_proj is None:
+        out = kernels.gemm(postact, down, bias=down_bias, cu_seqlens_m=cu_seqlens, tuned=False)
+    else:
+        out = kernels.down_proj(postact, down, cu_seqlens_m=cu_seqlens, bias=down_bias, tuned=False)["D"]
+    return preact, postact, out
 
 
 class _FusedExpertFFN(Function):
     @staticmethod
     def forward(ctx, tokens, gate_up, gate_up_bias, down, down_bias, cu_seqlens, expert_ids, kernels):
-        fc1 = kernels.gate_up_act(tokens, gate_up, cu_seqlens_m=cu_seqlens, bias=gate_up_bias, tuned=False)
-        preact, postact = fc1["D"], fc1["postact"]
-        out = kernels.down_proj(postact, down, cu_seqlens_m=cu_seqlens, bias=down_bias, tuned=False)["D"]
+        preact, postact, out = _forward_gemms(kernels, tokens, gate_up, gate_up_bias, down, down_bias, cu_seqlens)
         ctx.save_for_backward(tokens, gate_up, down, preact, postact, cu_seqlens, expert_ids)
         ctx.kernels = kernels
         return _zero_padding(out, expert_ids.shape[0])
@@ -161,11 +206,30 @@ def _zero_padding(rows: torch.Tensor, receive: int) -> torch.Tensor:
     return rows
 
 
+def _is_padded(receive: int) -> bool:
+    return receive < FUSED_EXPERT_FFN_PADDED_MAX_ROWS
+
+
 def resolve_fused_expert_ffn_rows(receive: int) -> int:
     """The rows :func:`fused_expert_ffn` takes a receive of ``receive`` sorted rows in, padding past them included."""
-    if receive >= FUSED_EXPERT_FFN_PADDED_MAX_ROWS:
+    if not _is_padded(receive):
         return receive
     return -(-receive // FUSED_EXPERT_FFN_ROW_MULTIPLE) * FUSED_EXPERT_FFN_ROW_MULTIPLE
+
+
+def _warm_other_epilogues(exact: bool, alpha: float, limit: float, *operands: torch.Tensor) -> None:
+    """Compile the epilogue set a first receive doesn't take, on that receive's ``operands``: the EP warm-up runs only
+    padded receives, and a set compiling at a later one would stall every peer mid-run."""
+    tokens, _, _, down, _, cu_seqlens = operands
+    if (tokens.device, alpha, limit) in _warmed_epilogue_sets:
+        return
+    _warmed_epilogue_sets.add((tokens.device, alpha, limit))
+    other = _fused_kernels(tokens.device, alpha, limit, not exact)
+    with torch.no_grad():
+        preact, _, out = _forward_gemms(other, *operands)
+        other.down_dgrad_dact(
+            torch.zeros_like(out), down.transpose(-2, -1), preact, cu_seqlens_m=cu_seqlens, tuned=False
+        )
 
 
 def fused_expert_ffn(
@@ -185,8 +249,11 @@ def fused_expert_ffn(
     ``gate_up`` ``[E, H, 2M]`` and its bias ``[E, 2M]`` are interleaved, ``down`` is ``[E, M, H]``. The rows after
     ``offs[-1]`` are padding, in no expert's group and zero in the output and in the tokens' gradient. Needs
     :func:`supports_fused_expert_ffn`."""
-    kernels = _fused_kernels(tokens.device, alpha, limit)
-    cu_seqlens = F.pad(offs.to(torch.int32), (1, 0))
-    return _FusedExpertFFN.apply(
-        tokens.contiguous(), gate_up, gate_up_bias, down, down_bias, cu_seqlens, expert_ids, kernels
-    )
+    # A padded receive, from short rows where a run's first steps are chaotic, trains what the unfused path trains. A
+    # larger one runs the faster epilogues: exact rounding there cost 2-4% of the step (gpt-oss-20b at ep2 on H200,
+    # 4k and 8k x1).
+    exact = _is_padded(expert_ids.shape[0])
+    kernels = _fused_kernels(tokens.device, alpha, limit, exact)
+    operands = (tokens.contiguous(), gate_up, gate_up_bias, down, down_bias, F.pad(offs.to(torch.int32), (1, 0)))
+    _warm_other_epilogues(exact, alpha, limit, *operands)
+    return _FusedExpertFFN.apply(*operands, expert_ids, kernels)
