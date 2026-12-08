@@ -284,10 +284,14 @@ Hybrid sync, with one EP group:
   sit in `ignored_params`.
 - **Router and replicated parameters** (`register_post_accumulate_grad_hook`,
   `halo/distributed/expert_parallel/moe_layer/grad_sync.py`): computed on the local batch before
-  all-to-all, then `all_reduce(SUM) / world_size`. The hooks skip sync while accelerate's
-  `GradientState.sync_gradients` is False (accumulation steps). Under reentrant checkpointing a hook
-  fires once per nested backward, which the average absorbs, being linear in the gradient; a layer
-  recomputed K times pays K all-reduces of its router and shared-expert gradients.
+  all-to-all, then `all_reduce(SUM) / world_size`. A hook hands its gradient to the end of the
+  backward it fires in, which reduces all of them in one bucket per dtype (`reduce_grads_bucketed`)
+  on the compute stream before `backward()` returns, where an all-reduce per parameter would stall
+  that stream 48 times a step on gpt-oss-20b. The hooks skip sync while accelerate's
+  `GradientState.sync_gradients` is False (accumulation steps). Under reentrant checkpointing each
+  nested backward reduces its own bucket when it ends, which the average absorbs, being linear in
+  the gradient; a layer recomputed K times pays K all-reduces of its router and shared-expert
+  gradients.
 - **Expert parameters**: the DeepEP backward already aggregates within the EP group, so their sync is a
   divide by `world_size / expert_tp_size`, with no collective. It runs once per optimizer step in the
   trainer's post-backward sweep (`_run_deferred_grad_sweep`, from the clip or, with clipping off,
