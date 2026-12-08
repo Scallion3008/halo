@@ -27,7 +27,12 @@ from halo.callbacks.gradient_checkpointing_plan import (
     selective_reading_across_ranks,
 )
 from halo.distributed.parallelism_config import ParallelismConfig
-from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
+from halo.kernels.mamba2_ssd import _resolve_recompute_states
+from halo.models.gradient_checkpointing import (
+    enable_scoped_gradient_checkpointing,
+    in_memory_probe,
+    memory_probe_scope,
+)
 from halo.models.gradient_checkpointing_plan import (
     SELECTIVE_DENSE_BUDGET_FRACTION,
     SELECTIVE_EP_BUDGET_FRACTION,
@@ -617,6 +622,42 @@ def test_probe_uses_per_kind_mean_recompute_bytes_and_preserves_step_max():
     assert reading.step.layer_recompute_bytes == 400
     assert reading.kind_stats["moe"].recompute_bytes == 250
     assert reading.kind_stats["moe"].extra_bytes == 200
+
+
+def test_memory_probe_scope_disables_checkpoint_state_save_for_accurate_mamba_estimate():
+    """StepMemoryProbe measures what an un-checkpointed layer will hold persistently; Mamba-2 SSD must not save
+    transient checkpoint-recompute states during the probe or the planner overestimates linear_attention by +480 MiB."""
+    assert not in_memory_probe()
+    with mock.patch("halo.kernels.mamba2_ssd._in_checkpoint_recompute_or_hook", return_value=True):
+        # Normal checkpoint recompute (steps 3..N): saves states/cb_ls so backward never recomputes them twice.
+        assert _resolve_recompute_states(12, 4096, None, allow_checkpoint_save=not in_memory_probe()) is False
+        # Step-2 StepMemoryProbe recompute: reflects the un-checkpointed persistent footprint (recompute_states=True).
+        with memory_probe_scope():
+            assert in_memory_probe()
+            assert _resolve_recompute_states(12, 4096, None, allow_checkpoint_save=not in_memory_probe()) is True
+            # Smaller batches (< 40960 tokens) still keep states saved even un-checkpointed.
+            assert _resolve_recompute_states(2, 16384, None, allow_checkpoint_save=not in_memory_probe()) is False
+        assert not in_memory_probe()
+
+    # Verify StepMemoryProbe._measure activates in_memory_probe() only during backward recompute.
+    model = _tiny_nemotron_enabled()
+    tracker = _LiveBytes()
+    seen_probe_flags: list[tuple[bool, bool]] = []
+    layers = plan_layers(model)
+    hook = layers[0].mixer.register_forward_pre_hook(
+        lambda _mod, _inp: seen_probe_flags.append((torch._C._current_graph_task_id() != -1, in_memory_probe()))
+    )
+    probe = StepMemoryProbe(model, _reader(tracker))
+    try:
+        input_ids = torch.randint(0, model.config.vocab_size, (2, 16))
+        out = model(input_ids=input_ids, labels=input_ids)
+        out.loss.backward()
+    finally:
+        hook.remove()
+        probe.close_detailed()
+    assert not in_memory_probe()
+    assert any((not in_bwd) and (not probing) for in_bwd, probing in seen_probe_flags)
+    assert any(in_bwd and probing for in_bwd, probing in seen_probe_flags)
 
 
 if __name__ == "__main__":

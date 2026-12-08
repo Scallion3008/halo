@@ -22,7 +22,7 @@ from halo.checkpoint.format import RUN_PLAN_FILE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.env import env_flag
 from halo.hardware import detect_gpu_model
-from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing import in_backward_pass, memory_probe_scope
 from halo.models.gradient_checkpointing_plan import (
     PLAN_OFF_REMEDY,
     RUN_PLAN_VERSION,
@@ -249,7 +249,8 @@ class StepMemoryProbe:
             self._in_backward_recompute = True
         start = self._reader.allocated()
         start_tok = self._timer.start() if self._timer is not None else None
-        output = function(*args, **kwargs)
+        with memory_probe_scope():
+            output = function(*args, **kwargs)
         if start_tok is not None:
             self._timing_samples.append((kind, start_tok, self._timer.stop(start_tok)))
         delta = self._reader.allocated() - start

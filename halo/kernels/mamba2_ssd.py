@@ -2168,18 +2168,24 @@ def _in_checkpoint_recompute_or_hook() -> bool:
     return top_hooks is not None and getattr(top_hooks[0], "__module__", None) == "torch.utils.checkpoint"
 
 
-def _resolve_recompute_states(batch: int, length: int, recompute_states: bool | None) -> bool:
+def _resolve_recompute_states(
+    batch: int,
+    length: int,
+    recompute_states: bool | None,
+    *,
+    allow_checkpoint_save: bool = True,
+) -> bool:
     if recompute_states is not None:
         return bool(recompute_states)
     raw = env_str("HALO_MAMBA2_SSD_RECOMPUTE_STATES", "auto")
     if not raw or raw.strip().lower() == "auto":
-        if _in_checkpoint_recompute_or_hook():
+        if allow_checkpoint_save and _in_checkpoint_recompute_or_hook():
             return False
         return batch * length >= _RECOMPUTE_STATES_MIN_TOKENS
     parsed = parse_flag(raw)
     if parsed is not None:
         return parsed
-    if _in_checkpoint_recompute_or_hook():
+    if allow_checkpoint_save and _in_checkpoint_recompute_or_hook():
         return False
     return batch * length >= _RECOMPUTE_STATES_MIN_TOKENS
 
@@ -2571,6 +2577,7 @@ def mamba2_ssd_fwd(
     states_fp32: bool,
     recompute_states: bool | None = None,
     A_is_log: bool = False,
+    allow_checkpoint_save: bool = True,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor | None,
@@ -2816,7 +2823,9 @@ def mamba2_ssd_fwd(
             num_stages=2,
         )
 
-    do_recompute = _resolve_recompute_states(batch, length, recompute_states)
+    do_recompute = _resolve_recompute_states(
+        batch, length, recompute_states, allow_checkpoint_save=allow_checkpoint_save
+    )
     meta = Mamba2SSDFwdMeta(
         chunk_size=chunk_size,
         dt_softplus=dt_softplus,
@@ -3326,6 +3335,7 @@ class _Mamba2SSDFunction(torch.autograd.Function):
         cb_in_tf32: bool,
         states_fp32: bool,
         recompute_states: bool | None,
+        allow_checkpoint_save: bool,
     ):
         out, final_state, A_c, D_c, dt_bias_c, seq_idx_t, dt_out, dA_cs, states, cb_ls, meta = mamba2_ssd_fwd(
             hidden_states,
@@ -3345,6 +3355,7 @@ class _Mamba2SSDFunction(torch.autograd.Function):
             cb_in_tf32=cb_in_tf32,
             states_fp32=states_fp32,
             recompute_states=recompute_states,
+            allow_checkpoint_save=allow_checkpoint_save,
         )
         ctx.meta = meta
         ctx.save_for_backward(
@@ -3422,6 +3433,7 @@ class _Mamba2SSDFunction(torch.autograd.Function):
             None,
             None,
             None,
+            None,
         )
 
 
@@ -3453,6 +3465,7 @@ def mamba2_ssd_chunk_scan(
     cb_in_tf32: bool = False,
     states_fp32: bool = False,
     recompute_states: bool | None = None,
+    allow_checkpoint_save: bool = True,
 ):
     """Fused Mamba-2 SSD chunk scan matching ``mamba2_chunk_scan`` with native ``seq_idx`` resets."""
     if not _can_use_triton_ssd(hidden_states, B, C, chunk_size):
@@ -3480,4 +3493,5 @@ def mamba2_ssd_chunk_scan(
         cb_in_tf32,
         states_fp32,
         recompute_states,
+        allow_checkpoint_save,
     )

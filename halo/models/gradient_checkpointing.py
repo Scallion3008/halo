@@ -5,6 +5,7 @@ replacement that keeps a transformers layer checkpointing."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -86,6 +87,23 @@ def current_graph_task() -> int:
 def in_backward_pass() -> bool:
     """A training forward reaching a layer here is a checkpoint recompute (the signal torch's FSDP2 uses)."""
     return current_graph_task() != -1
+
+
+def in_memory_probe() -> bool:
+    """Whether this thread is inside ``StepMemoryProbe``'s recompute measurement, which estimates an un-checkpointed
+    layer's persistent saved-tensor footprint rather than a checkpointed recompute's transient one."""
+    return getattr(_local, "memory_probe_depth", 0) > 0
+
+
+@contextlib.contextmanager
+def memory_probe_scope():
+    """Mark a ``StepMemoryProbe`` recompute measurement on the current thread."""
+    depth = getattr(_local, "memory_probe_depth", 0)
+    _local.memory_probe_depth = depth + 1
+    try:
+        yield
+    finally:
+        _local.memory_probe_depth = depth
 
 
 def active_recompute_scope() -> RecomputeScope | None:

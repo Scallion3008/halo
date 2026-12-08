@@ -33,7 +33,7 @@ from halo.kernels.grouped_rms_norm_gated import (
 )
 from halo.kernels.mamba2_ssd import mamba2_ssd_bwd, mamba2_ssd_chunk_scan, mamba2_ssd_fwd, supports_mamba2_ssd_kernel
 from halo.models.attention.tensor_memo import TensorMemo
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing import in_memory_probe, patch_layer_forward
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -218,6 +218,7 @@ def _document_chunk_scan(
             dt_limit=dt_limit,
             return_final_states=return_final_states,
             seq_idx=seq_idx,
+            allow_checkpoint_save=not in_memory_probe(),
         )
     scan_arguments = {
         "chunk_size": chunk_size,
@@ -307,6 +308,7 @@ class _Mamba2CausalConv1dSSDFunction(torch.autograd.Function):
             cb_in_tf32=False,
             states_fp32=False,
             A_is_log=True,
+            allow_checkpoint_save=not in_memory_probe(),
         )
         scan_out_3d = scan_out.view(batch_size, seq_len, intermediate_size)
         has_norm = norm_weight is not None
