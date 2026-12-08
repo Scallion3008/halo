@@ -307,6 +307,26 @@ def _trained_rows_loss(
     return loss, token_accuracy
 
 
+class _PendingCount:
+    """A device count copied into pinned host memory behind an event: :meth:`read` waits for that copy alone, not for
+    the work queued after it. A CPU count is read as it is."""
+
+    def __init__(self, count: torch.Tensor):
+        self._copied = None
+        if not count.is_cuda:
+            self._host = count
+            return
+        self._host = torch.empty((), dtype=count.dtype, pin_memory=True)
+        self._host.copy_(count, non_blocking=True)
+        self._copied = torch.cuda.Event()
+        self._copied.record()
+
+    def read(self) -> int:
+        if self._copied is not None:
+            self._copied.synchronize()
+        return int(self._host)
+
+
 def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Callable) -> Callable:
     """``forward``, a transformers MoE ``*ForCausalLM.forward`` whose head is ``lm_head``, ``loss_function`` and, with
     router logits on, ``router_aux_loss_coef`` times ``load_balancing_loss_func``, with Liger's ``skip_logits`` honored:
@@ -326,6 +346,9 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
             return forward(self, *args, **_without_liger_keywords(kwargs))
         labels = kwargs["labels"]
         targets = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1)
+        trained_mask = targets != LABEL_IGNORE_INDEX
+        # The count sizes the head's GEMMs: read ahead of the backbone, it waits on its own copy, not on the backbone.
+        trained_count = _PendingCount(trained_mask.sum())
         return_token_accuracy = kwargs.get("return_token_accuracy", False)
         backbone_kwargs = {key: value for key, value in kwargs.items() if key not in _HEAD_KEYWORDS}
         output_router_logits = backbone_kwargs.pop("output_router_logits", None)
@@ -334,10 +357,10 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
 
         outputs = self.model(output_router_logits=output_router_logits, **backbone_kwargs)
         hidden_states = outputs.last_hidden_state
-        # The one host read, after the backbone so the step's launches run ahead of it: the count sizes the GEMMs.
-        rows = (targets != LABEL_IGNORE_INDEX).nonzero().squeeze(1)
-        trained = rows.numel()
-        if trained == 0:
+        trained = trained_count.read()
+        if trained:
+            rows = torch.nonzero_static(trained_mask, size=trained).squeeze(1)
+        else:
             # Every position, as the family's head scores them, so the loss is its own: 0, or NaN with no item count.
             rows = torch.arange(targets.numel(), device=targets.device)
         logits = self.lm_head(hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, rows))

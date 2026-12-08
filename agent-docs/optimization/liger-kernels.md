@@ -322,8 +322,8 @@ batched loss runs the softmax, top-k, counts and masking once over every layer's
 layer in the reference's order, so the value and every gradient keep their bits. For gpt-oss-20b at 1,024 tokens its
 forward and backward take 1.28 ms of host time, against 3.96 ms. A batch with no target scores every position, as the
 family's head does. Any other call runs the family's own forward without Liger's keywords: one with no labels, with
-`logits_to_keep` or `shift_labels`, or asking for a tuple. Counting the rows is one host read per forward, taken after
-the backbone.
+`logits_to_keep` or `shift_labels`, or asking for a tuple. Counting the rows is one host read per forward: the count is
+copied to pinned memory as the forward starts and read after the backbone, so the read waits for that copy alone.
 
 The trainer asks for the loss alone only under TRL's `use_liger_kernel`, so the load keeps the flag on for a model of
 such a class, as it does under the fused loss; the family's other classes keep their own forward and the cleared flag. A
