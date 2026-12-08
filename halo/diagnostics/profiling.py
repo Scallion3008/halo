@@ -54,11 +54,15 @@ def should_profile_this_rank(spec: str | int | None) -> bool:
 def read_cuda_memory() -> CudaMemoryGiB | None:
     if not torch.cuda.is_available():
         return None
+    # One read of the allocator's counters: torch.cuda's reader of each one flattens the whole stats tree first.
+    stats = torch.cuda.memory_stats_as_nested_dict()
+    allocated = stats.get("allocated_bytes", {}).get("all", {})
+    reserved = stats.get("reserved_bytes", {}).get("all", {})
     return CudaMemoryGiB(
-        allocated=torch.cuda.memory_allocated() / 2**30,
-        reserved=torch.cuda.memory_reserved() / 2**30,
-        peak_allocated=torch.cuda.max_memory_allocated() / 2**30,
-        peak_reserved=torch.cuda.max_memory_reserved() / 2**30,
+        allocated=allocated.get("current", 0) / 2**30,
+        reserved=reserved.get("current", 0) / 2**30,
+        peak_allocated=allocated.get("peak", 0) / 2**30,
+        peak_reserved=reserved.get("peak", 0) / 2**30,
     )
 
 

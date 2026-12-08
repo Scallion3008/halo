@@ -20,11 +20,11 @@ from halo.diagnostics.profiling import (
 )
 
 # Allocator counters in bytes, each a distinct GiB value so a swapped field shows.
-_CUDA_COUNTERS = {
-    "memory_allocated": 2**30,
-    "memory_reserved": 5 * 2**29,
-    "max_memory_allocated": 3 * 2**30,
-    "max_memory_reserved": 9 * 2**29,
+# The allocator's nested stats as torch.cuda.memory_stats_as_nested_dict returns them, the pools beside "all" included.
+_CUDA_STATS = {
+    "allocated_bytes": {"all": {"current": 2**30, "peak": 3 * 2**30}, "large_pool": {"current": 7, "peak": 7}},
+    "reserved_bytes": {"all": {"current": 5 * 2**29, "peak": 9 * 2**29}, "small_pool": {"current": 7, "peak": 7}},
+    "num_ooms": 0,
 }
 
 
@@ -171,8 +171,7 @@ def test_build_profiler_traces_cuda_when_available(tmp_path, monkeypatch, cpu_ac
 
 def _fake_cuda_counters(monkeypatch) -> None:
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    for name, count in _CUDA_COUNTERS.items():
-        monkeypatch.setattr(torch.cuda, name, lambda *args, count=count, **kwargs: count)
+    monkeypatch.setattr(torch.cuda, "memory_stats_as_nested_dict", lambda *args, **kwargs: _CUDA_STATS)
 
 
 def test_read_cuda_memory_reports_each_counter_in_gib(monkeypatch):

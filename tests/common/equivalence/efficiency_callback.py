@@ -234,6 +234,14 @@ class ScriptedDevice:
     def allocated(self, *args, **kwargs) -> int:
         return int(ALLOCATED_GIB[self.step] * GIB)
 
+    def memory_stats(self, *args, **kwargs) -> dict:
+        """The allocator's counters the readers below derive from, read in one call."""
+        allocated = self.allocated()
+        return {
+            "allocated_bytes": {"all": {"current": allocated, "peak": 3 * allocated // 2}},
+            "reserved_bytes": {"all": {"current": 2 * allocated}},
+        }
+
     def event(self, *args, **kwargs) -> _ScriptedEvent:
         return _ScriptedEvent(self)
 
@@ -251,6 +259,7 @@ class ScriptedDevice:
                     "memory_allocated": self.allocated,
                     "memory_reserved": lambda *args, **kwargs: 2 * self.allocated(),
                     "max_memory_allocated": lambda *args, **kwargs: 3 * self.allocated() // 2,
+                    "memory_stats_as_nested_dict": self.memory_stats,
                 }
                 for name, call in calls.items():
                     stack.enter_context(patch.object(torch.cuda, name, call))
