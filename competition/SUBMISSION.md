@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Eleven changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopper.
+Sixteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopper.
 
 - The expert FFN of every bf16 receive runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the
   clamped SwiGLU and, in the backward, its gradient (`halo/kernels/gptoss_expert_ffn.py`). The bias gathers, the
@@ -41,24 +41,39 @@ Eleven changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopp
   the EP dispatch has drained the device (`halo/distributed/fsdp.py`).
 - Two host lookups leave the optimizer step: the clip's shard-group search and a DTensor alias built per parameter
   by the deferred-gradient sweep (`halo/trainers/parallelism/`).
+- ZeRO-2 FSDP2 units take decoder layers past two while their sharded parameters fit 640 MiB
+  (`halo/distributed/fsdp.py`): each shard group costs the host about 2 ms a step, and gpt-oss-20b ep2's 12 groups of
+  two layers become two of twelve. An untied head is gathered last, and the step starts the embedding group's gather
+  behind the optimizer step (`halo/trainers/distributed_trainer.py`).
+- The fused expert FFN pins one QuACK tile per GEMM at gpt-oss's shapes and launches its cached plans directly: 3 to 9%
+  less layer GPU time, the same bits.
+- The MoE layer's host work shrinks: profiler spans only while a profiler records, DeepEP V1 configs built once, the
+  bias one-hot built once per backward, the metric counters kept as one matrix, and the sort and permute Triton kernels
+  launched past Triton's per-launch Python.
+- The step loop's host work shrinks: AdamWBF16 builds its launch tables once and starts a group once it holds 2^27
+  elements; the clip's parameter list, the EP sweep's classification and the router aux weight's model are kept per
+  model object.
+- Attention's host work shrinks: FA3's C++ ops are called directly with the arguments transformers would pass, Liger's
+  rotary implementation is resolved once, the router aux loss runs once over every layer's logits, and the padding
+  mask's read is queued ahead of the forward.
 
 ## Result
 
-10,796.6 to 12,815.3 tokens/s per GPU, +18.70%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
+10,730.2 to 13,841.6 tokens/s per GPU, +29.00%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
 seed 42, 3 interleaved repeats per side against base 70cd62be. Every point is outside noise and passed every check.
 
 | Point | Base | This branch |
 |---|---|---|
-| seq 1k, batch 1 | 4,516.1 | 5,128.1 |
-| seq 1k, largest batch (8) | 14,353.1 | 17,316.9 |
-| seq 2k, batch 1 | 8,215.8 | 9,847.7 |
-| seq 2k, largest batch (6) | 15,069.7 | 18,260.6 |
-| seq 4k, batch 1 | 11,464.4 | 13,638.8 |
-| seq 4k, largest batch (2) | 13,921.3 | 16,550.1 |
-| seq 8k, batch 1 and largest batch (1) | 13,350.7 | 15,749.4 |
+| seq 1k, batch 1 | 4,368.0 | 6,721.0 |
+| seq 1k, largest batch (8) | 14,323.0 | 17,839.7 |
+| seq 2k, batch 1 | 8,150.8 | 10,965.1 |
+| seq 2k, largest batch (6) | 15,034.1 | 18,429.8 |
+| seq 4k, batch 1 | 11,497.8 | 14,483.3 |
+| seq 4k, largest batch (2) | 13,919.1 | 17,115.0 |
+| seq 8k, batch 1 and largest batch (1) | 13,349.0 | 16,206.8 |
 
 16k and 32k do not fit on two H200 for the base or this branch. The run's log, result and per-launch records are in
-`competition/artifacts/ab-c603eddf-vs-70cd62be/`.
+`competition/artifacts/ab-f275ca70-vs-70cd62be/`.
 
 ## How to reproduce
 
@@ -81,8 +96,10 @@ one fp32 ulp above it at 2k tokens, batch 1 and 4k tokens, batch 2.
 
 The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs;
 every other shape keeps V2, which was not re-measured.
-The kit's largest batch at 1k sits at the base's memory limit: in some runs the base's search picks batch 12, which the
-base then fits in only some repeats, and that fails the point for any branch.
+The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picks 1k batch 12
+(this run's picked 8), and at 1k batch 12 or 2k batch 6 the base then runs out of memory in some repeats (its fp32
+logits copy, with fragmentation that varies with expert routing), which fails the point for any branch. Three earlier
+runs of this code failed that way, each at one of those two points, with every check on this branch passing.
 
 ## Acknowledgment
 
