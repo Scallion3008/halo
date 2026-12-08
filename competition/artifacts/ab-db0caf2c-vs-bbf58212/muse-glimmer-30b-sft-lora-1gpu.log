@@ -1,0 +1,207 @@
+[ar] 2026-12-08T11:09:09Z start mode=full row=muse-glimmer-30b-sft-lora-1gpu base=bbf5821241d1 head=db0caf2cde7b deadline_min=350.0
+[ar] 2026-12-08T11:09:13Z WARNING: checkout uv.lock differs from image copy /workspace/uv.lock (expected if base merged lock updates after image build)
+[ar] 2026-12-08T11:09:13Z step clone_and_guard: ok (3.6s) - checked out db0caf2cde7b
+/job/halo/halo/__init__.py
+[ar] 2026-12-08T11:09:18Z step import_check: ok (5.1s) - /job/halo/halo/__init__.py
+[ar] 2026-12-08T11:09:18Z step gpu_preflight: ok (0.1s) - NVIDIA H200, 0, 345, 3201
+Hint: A new version of huggingface_hub (2.6.0) is available! You are using version 1.33.0.
+To update, run: hf update
+Hint: The `hf-cli` skill is not installed. Run `hf skills add -g` to teach your AI agents how to use the `hf` CLI.
+/job/hf/hub/models--meta-models--Muse-Glimmer-30B/snapshots/1297fd7dfeac4598948a5d15886968435c81c2b7
+[ar] 2026-12-08T11:09:48Z step download_weights: ok (30.5s) - meta-models/Muse-Glimmer-30B@1297fd7dfeac
+[ar] 2026-12-08T11:10:12Z step verify_data: ok (23.6s) - seqs=[1024, 2048, 4096, 8192, 16384, 32768]
+[compare] scratch root /job/ref (from --root)
+[compare] muse-glimmer-30b-sft-lora-1gpu: 72 measured launches, up to 36 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /job/out/full/max-batch/1024x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 2 base in /job/out/full/max-batch/1024x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 4 base in /job/out/full/max-batch/1024x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 8 base in /job/out/full/max-batch/1024x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /job/out/full/max-batch/1024x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 32 base in /job/out/full/max-batch/1024x32
+[compare] seq 1k, batch max: the base fits batch 16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /job/out/full/max-batch/2048x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 2 base in /job/out/full/max-batch/2048x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 4 base in /job/out/full/max-batch/2048x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /job/out/full/max-batch/2048x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 16 base in /job/out/full/max-batch/2048x16
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 12 base in /job/out/full/max-batch/2048x12
+[compare] seq 2k, batch max: the base fits batch 8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /job/out/full/max-batch/4096x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 2 base in /job/out/full/max-batch/4096x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 4 base in /job/out/full/max-batch/4096x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 8 base in /job/out/full/max-batch/4096x8
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 6 base in /job/out/full/max-batch/4096x6
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /job/out/full/max-batch/4096x5
+[compare] seq 4k, batch max: the base fits batch 5
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /job/out/full/max-batch/8192x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /job/out/full/max-batch/8192x2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 4 base in /job/out/full/max-batch/8192x4
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 3 base in /job/out/full/max-batch/8192x3
+[compare] seq 8k, batch max: the base fits batch 2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /job/out/full/max-batch/16384x1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 2 base in /job/out/full/max-batch/16384x2
+[compare] seq 16k, batch max: the base fits batch 1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /job/out/full/max-batch/32768x1
+[compare] seq 32k, batch max: the base fits batch - (not even 1)
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /job/out/full/1024x1/warm-up-head
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /job/out/full/1024x1/warm-up-base
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /job/out/full/1024x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /job/out/full/1024x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /job/out/full/1024x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /job/out/full/1024x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 base in /job/out/full/1024x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 1 head in /job/out/full/1024x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /job/out/full/1024x16/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /job/out/full/1024x16/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /job/out/full/1024x16/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /job/out/full/1024x16/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 head in /job/out/full/1024x16/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 1k, batch 16 base in /job/out/full/1024x16/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /job/out/full/2048x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /job/out/full/2048x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /job/out/full/2048x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /job/out/full/2048x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 base in /job/out/full/2048x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 1 head in /job/out/full/2048x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /job/out/full/2048x8/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /job/out/full/2048x8/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /job/out/full/2048x8/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /job/out/full/2048x8/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 head in /job/out/full/2048x8/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 2k, batch 8 base in /job/out/full/2048x8/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /job/out/full/4096x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /job/out/full/4096x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /job/out/full/4096x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /job/out/full/4096x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 base in /job/out/full/4096x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 1 head in /job/out/full/4096x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /job/out/full/4096x5/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /job/out/full/4096x5/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /job/out/full/4096x5/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /job/out/full/4096x5/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 head in /job/out/full/4096x5/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 4k, batch 5 base in /job/out/full/4096x5/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /job/out/full/8192x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /job/out/full/8192x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /job/out/full/8192x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /job/out/full/8192x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 base in /job/out/full/8192x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 1 head in /job/out/full/8192x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /job/out/full/8192x2/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /job/out/full/8192x2/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /job/out/full/8192x2/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /job/out/full/8192x2/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 head in /job/out/full/8192x2/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 8k, batch 2 base in /job/out/full/8192x2/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /job/out/full/16384x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /job/out/full/16384x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /job/out/full/16384x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /job/out/full/16384x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 base in /job/out/full/16384x1/base-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 16k, batch 1 head in /job/out/full/16384x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /job/out/full/32768x1/head-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /job/out/full/32768x1/base-1
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /job/out/full/32768x1/base-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /job/out/full/32768x1/head-2
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 head in /job/out/full/32768x1/head-3
+[compare] muse-glimmer-30b-sft-lora-1gpu seq 32k, batch 1 base in /job/out/full/32768x1/base-3
+muse-glimmer-30b-sft-lora-1gpu: base bbf5821241d1, head db0caf2cde7b
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    1,609.0             4,272.7    2.656      61.1      79.3  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 1k, batch 16                   2,562.3             3,710.7    1.448     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 1                    2,156.0             4,685.6    2.173      64.4      96.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 8                    2,544.5             3,675.1    1.444     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 1                    2,395.0             4,329.5    1.808      71.2     109.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 5                    2,520.0             3,582.3    1.422     125.3     116.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 1                    2,464.0             3,757.4    1.525      84.7     108.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 2                    2,501.6             3,568.8    1.427     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                   2,456.6             3,472.6    1.414     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 32k, batch 1                         -             3,220.1        -         -     111.6  does not fit on base
+gain (geometric mean over 9 of 10 points): 1.659 (+65.9%, 9 points outside noise)
+[compare] wrote /job/out/full/result.json
+[ar] 2026-12-08T14:16:33Z step full_run: ok (11181.2s) - wrote /job/out/full/result.json
+muse-glimmer-30b-sft-lora-1gpu: base bbf5821241d1, head db0caf2cde7b
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    1,609.0             4,272.7    2.656      61.1      79.3  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 1k, batch 16                   2,562.3             3,710.7    1.448     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 1                    2,156.0             4,685.6    2.173      64.4      96.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 8                    2,544.5             3,675.1    1.444     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 1                    2,395.0             4,329.5    1.808      71.2     109.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 5                    2,520.0             3,582.3    1.422     125.3     116.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 1                    2,464.0             3,757.4    1.525      84.7     108.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 2                    2,501.6             3,568.8    1.427     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                   2,456.6             3,472.6    1.414     111.8     114.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 32k, batch 1                         -             3,220.1        -         -     111.6  does not fit on base
+gain (geometric mean over 9 of 10 points): 1.659 (+65.9%, 9 points outside noise)
+
+result:
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 2335.5
+  value: 3875.4
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base bbf5821241d16218737b36fe9dba915892a99ee0, gain 1.6594 (+65.94%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 61.1/79.3; seq 1k, largest batch that fits (16) 111.8/114.6; seq 2k, batch 1 64.4/96.4; seq 2k, largest
+    batch that fits (8) 111.8/114.6; seq 4k, batch 1 71.2/109.4; seq 4k, largest batch that fits (5) 125.3/116.4; seq 8k,
+    batch 1 84.7/108.6; seq 8k, largest batch that fits (2) 111.8/114.6; seq 16k, batch 1 111.8/114.6; seq 16k, largest batch
+    that fits (1) 111.8/114.6; seq 32k, batch 1 -/111.6; seq 32k, largest batch that fits (1) -/111.6. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 37.2/37.4; seq 1k, largest batch that fits (16) 43.1/41.8; seq
+    2k, batch 1 38.7/37.6; seq 2k, largest batch that fits (8) 43.6/41.6; seq 4k, batch 1 38.4/37.7; seq 4k, largest batch
+    that fits (5) 45.0/43.7; seq 8k, batch 1 41.2/40.1; seq 8k, largest batch that fits (2) 44.4/42.7; seq 16k, batch 1 43.0/41.4;
+    seq 16k, largest batch that fits (1) 43.0/41.4; seq 32k, batch 1 -/46.6; seq 32k, largest batch that fits (1) -/46.6.
+    Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 39.7/38.5; seq 1k, largest
+    batch that fits (16) 68.4/59.4; seq 2k, batch 1 42.4/39.7; seq 2k, largest batch that fits (8) 69.2/59.4; seq 4k, batch
+    1 45.1/41.7; seq 4k, largest batch that fits (5) 77.2/66.5; seq 8k, batch 1 54.4/48.8; seq 8k, largest batch that fits
+    (2) 70.5/61.0; seq 16k, batch 1 71.2/60.3; seq 16k, largest batch that fits (1) 71.2/60.3; seq 32k, batch 1 -/87.1; seq
+    32k, largest batch that fits (1) -/87.1. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k, largest batch that fits (16) 1.3 (1.3 to 1.3)/1.1; seq 2k,
+    batch 1 1.9 (1.9 to 1.9)/1.9; seq 2k, largest batch that fits (8) 3.7 (3.7 to 3.7)/1.0; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.2;
+    seq 4k, largest batch that fits (5) 1.2 (1.2 to 1.2)/1.0; seq 8k, batch 1 1.8 (1.8 to 1.8)/1.0; seq 8k, largest batch
+    that fits (2) 1.2 (1.2 to 1.2)/0.9; seq 16k, batch 1 4.3 (4.3 to 4.3)/1.0; seq 16k, largest batch that fits (1) 4.3 (4.3
+    to 4.3)/1.0; seq 32k, batch 1 - (- to -)/1.0; seq 32k, largest batch that fits (1) - (- to -)/1.0. The update record,
+    printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient, base/head, and whether
+    every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 728/728, as the first base repeat; seq
+    1k, largest batch that fits (16) 728/728, as the first base repeat; seq 2k, batch 1 728/728, as the first base repeat;
+    seq 2k, largest batch that fits (8) 728/728, as the first base repeat; seq 4k, batch 1 728/728, as the first base repeat;
+    seq 4k, largest batch that fits (5) 728/728, as the first base repeat; seq 8k, batch 1 728/728, as the first base repeat;
+    seq 8k, largest batch that fits (2) 728/728, as the first base repeat; seq 16k, batch 1 728/728, as the first base repeat;
+    seq 16k, largest batch that fits (1) 728/728, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1609.0
+    value: 4272.7
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 2562.3
+    value: 3710.7
+  - label: seq 2k, batch 1
+    baseline: 2156.0
+    value: 4685.6
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 2544.5
+    value: 3675.1
+  - label: seq 4k, batch 1
+    baseline: 2395.0
+    value: 4329.5
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 2520.0
+    value: 3582.3
+  - label: seq 8k, batch 1
+    baseline: 2464.0
+    value: 3757.4
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 2501.6
+    value: 3568.8
+  - label: seq 16k, batch 1
+    baseline: 2456.6
+    value: 3472.6
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 2456.6
+    value: 3472.6
+
+[ar] 2026-12-08T14:16:36Z step full_run_report: ok (3.0s) - result block printed
+[ar] 2026-12-08T14:17:06Z done sync_ok=True
