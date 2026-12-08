@@ -457,8 +457,9 @@ parameters as well as the tokens', so it also runs the expert-bias gather's back
 path: the one-hot GEMM ([Grouped GEMM](../optimization/grouped-gemm.md#the-duplicate-index-gather-trap)), at those two
 receive sizes ([Limitations](#limitations)). Under `lowp_backend: native` with `lowp_backward_precision: fp8` the pass
 also warms DeepGEMM's weight-gradient kernel for each trainable expert bank (`warm_fp8_wgrad`). On a gpt-oss layer on the
-[fused expert FFN](../optimization/grouped-gemm.md#fused-gpt-oss-expert-ffn) the pass runs the fused kernels, whose one
-compile serves every receive length, as QuACK compiles per operand layout.
+[fused expert FFN](../optimization/grouped-gemm.md#fused-gpt-oss-expert-ffn) the pass launches both tiles of each fused
+GEMM, one for receives below 12,288 rows and one for the rest. Each compile serves every receive length, as QuACK
+compiles per operand layout.
 
 The warm-up's inputs are zeros, and its backward runs under identity saved-tensor hooks. The expert FFN's
 LoRA dropout draws, so the GEMM warm-up restores the RNG after it, and its backward leaves no gradient.
