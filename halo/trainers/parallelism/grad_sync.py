@@ -20,7 +20,7 @@ from halo.distributed.mesh import MeshDim, mesh_dim_names, tp_group
 from halo.distributed.tensor_parallel.plain_params import hand_sliced_suffixes, per_head_norm_param_names
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.parallelism.ep_layers import require_ep_config
-from halo.trainers.parallelism.grad_clipping import is_clipping_enabled
+from halo.trainers.parallelism.grad_clipping import is_clipping_enabled, optimizer_param_ids
 from halo.trainers.parallelism.parameter_memos import ParameterMemoMixin
 
 logger = logging.getLogger(__name__)
@@ -59,15 +59,19 @@ def claim_optimizer_step(trainer, marker_attr: str) -> bool:
     return True
 
 
-def _expert_scale_deferring_optimizer(trainer, expert_params: list[nn.Parameter]):
+def _expert_scale_deferring_optimizer(
+    trainer, expert_params: list[nn.Parameter] | None = None, *, expert_ids: set[int] | frozenset[int] | None = None
+):
     """Return the unwrapped optimizer when it supports per-subset deferred grad scaling (AdamWBF16) and owns every
     expert parameter holding a gradient; else ``None``."""
     optimizer = getattr(trainer, "optimizer", None)
     optimizer = getattr(optimizer, "optimizer", optimizer)
     if optimizer is None or not hasattr(optimizer, "defer_param_grad_scale"):
         return None
-    opt_ids = {id(p) for group in optimizer.param_groups for p in group["params"]}
-    if all(id(p) in opt_ids for p in expert_params if p.grad is not None):
+    opt_ids = optimizer_param_ids(trainer, optimizer)
+    if expert_ids is not None and expert_ids <= opt_ids:
+        return optimizer
+    if expert_params is not None and all(id(p) in opt_ids for p in expert_params if p.grad is not None):
         return optimizer
     return None
 
@@ -198,16 +202,23 @@ class GradientSyncMixin(ParameterMemoMixin):
             # an extra HBM sweep across all expert grads.
             if expert_divisor == 1:
                 return
+            expert_ids = self._get_sharded_expert_param_ids()
+            allow_defer = getattr(self, "_allow_deferred_expert_divide", False)
+            if allow_defer:
+                deferred = _expert_scale_deferring_optimizer(self, expert_ids=expert_ids)
+                if deferred is not None:
+                    deferred.defer_param_grad_scale(expert_ids, 1.0 / expert_divisor)
+                    self._deferred_expert_divisor = (self.state, self.state.global_step, expert_divisor)
+                    return
             clip_params = getattr(self, "_clip_step_params", None)
             if clip_params is not None:
-                expert_ids = self._get_sharded_expert_param_ids()
                 expert_params = [param for param in clip_params if id(param) in expert_ids]
             else:
                 expert_params, _world_params, _replica_params = self._classify_deferred_params(ep_cfg)
-            if getattr(self, "_allow_deferred_expert_divide", False):
+            if allow_defer:
                 deferred = _expert_scale_deferring_optimizer(self, expert_params)
                 if deferred is not None:
-                    deferred.defer_param_grad_scale(self._get_sharded_expert_param_ids(), 1.0 / expert_divisor)
+                    deferred.defer_param_grad_scale(expert_ids, 1.0 / expert_divisor)
                     self._deferred_expert_divisor = (self.state, self.state.global_step, expert_divisor)
                     return
             # Per-tensor div_, whose CUDA kernel multiplies by the reciprocal unlike _foreach_div_'s true divide, is

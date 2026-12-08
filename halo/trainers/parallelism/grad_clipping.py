@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from itertools import chain
 
 import torch
 import torch.distributed as dist
@@ -67,6 +68,27 @@ def scale_shards_to_max_norm_(
     the same reason."""
     if shards:
         torch._foreach_mul_(shards, clip_coefficient(max_norm, total_norm))
+
+
+def optimizer_param_ids(trainer, optimizer) -> frozenset[int]:
+    """Cached ``frozenset`` of ``id(p)`` across ``optimizer.param_groups``, validated in C against list swaps or
+    mutations so defer-eligibility checks do not rebuild a parameter-id set every step."""
+    groups = optimizer.param_groups
+    cached = getattr(trainer, "_optimizer_param_ids_cache", None)
+    if cached is not None:
+        c_opt, c_lists, c_ids_list, c_ids_set = cached
+        if (
+            c_opt is optimizer
+            and len(groups) == len(c_lists)
+            and all(g["params"] is gl for g, gl in zip(groups, c_lists, strict=True))
+            and list(map(id, chain.from_iterable(c_lists))) == c_ids_list
+        ):
+            return c_ids_set
+    group_lists = [g["params"] for g in groups]
+    ids_list = list(map(id, chain.from_iterable(group_lists)))
+    ids_set = frozenset(ids_list)
+    trainer._optimizer_param_ids_cache = (optimizer, group_lists, ids_list, ids_set)
+    return ids_set
 
 
 def _same_rank_group(a: dist.ProcessGroup | None, b: dist.ProcessGroup | None) -> bool:
@@ -202,6 +224,11 @@ class GradientClippingMixin(ParameterMemoMixin):
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        opt_ids = optimizer_param_ids(self, optimizer)
+        # When clipped params and optimizer params are the exact same parameter objects, their grad-bearing subsets
+        # are guaranteed identical without inspecting p.grad on every parameter.
+        if len(params) == len(opt_ids) and frozenset(map(id, params)) == opt_ids:
+            return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -283,7 +310,7 @@ class GradientClippingMixin(ParameterMemoMixin):
                 grad = param.grad
                 if grad is None:
                     continue
-                is_dtensor = isinstance(grad, DTensor)
+                is_dtensor = type(grad) is not torch.Tensor and isinstance(grad, DTensor)
                 local = grad._local_tensor if is_dtensor else grad
                 if id(param) in expert_ids:
                     expert_shards.append(local)

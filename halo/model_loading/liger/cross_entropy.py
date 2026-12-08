@@ -25,7 +25,7 @@ from halo.kernels.logprobs import (
 )
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
-from halo.models.introspection.module_tree import hidden_state_backbone
+from halo.models.introspection.module_tree import backbone_with_layers, hidden_state_backbone
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
 
@@ -201,6 +201,34 @@ def _fused_causal_lm_loss(
     return loss, token_accuracy
 
 
+@functools.lru_cache(maxsize=64)
+def _resolve_cache_name_for_func(func: Callable) -> str:
+    return resolve_cache_name(func)
+
+
+def _cached_cache_name(forward: Callable) -> str:
+    """Avoid per-step ``inspect.signature`` on a bound method whose underlying class function is static."""
+    func = getattr(forward, "__func__", None)
+    return _resolve_cache_name_for_func(func) if func is not None else resolve_cache_name(forward)
+
+
+def _composite_hidden_state_backbone(model: nn.Module) -> nn.Module | None:
+    """Resolve a composite model's backbone directly on ``self`` during forward, bypassing
+    ``hidden_state_backbone`` -> ``extract_model_from_parallel(..., recursive=True)`` (which walks every
+    submodule and queries ``importlib.metadata``) when ``self`` is already unwrapped (FSDP2 subclasses in place)."""
+    if (
+        hasattr(type(model), "_toolkit_inner_model_attr")
+        or hasattr(model, "_orig_mod")
+        or hasattr(model, "module")
+        or hasattr(model, "get_base_model")
+    ):
+        return hidden_state_backbone(model)
+    backbone = getattr(model, "base_model", None)
+    if backbone is not None and backbone is not model:
+        return backbone
+    return backbone_with_layers(model)
+
+
 def build_composite_lce_forward(
     original_forward: Callable,
     *,
@@ -230,7 +258,7 @@ def build_composite_lce_forward(
         explicit_router_logits = kwargs.get("output_router_logits")
         skip, transform = _resolve_fused_scoring(self, skip_logits, labels is not None or shift_labels is not None)
         if not skip:
-            orig_cache_name = resolve_cache_name(original_forward)
+            orig_cache_name = _cached_cache_name(original_forward)
             return original_forward(
                 self,
                 input_ids=input_ids,
@@ -250,10 +278,10 @@ def build_composite_lce_forward(
         if router_logits_flag is not None:
             backbone_kwargs["output_router_logits"] = router_logits_flag
 
-        backbone = hidden_state_backbone(self)
+        backbone = _composite_hidden_state_backbone(self)
         if backbone is None:
             raise ValueError(f"{type(self).__name__} exposes no backbone distinct from its head.")
-        cache_name = resolve_cache_name(backbone.forward)
+        cache_name = _cached_cache_name(backbone.forward)
         outputs = backbone(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -316,7 +344,7 @@ def build_lce_forward(router_aux_loss_in_head: bool = False, fp32_logits: bool =
         if router_logits_flag is not None:
             kwargs["output_router_logits"] = router_logits_flag
 
-        cache_name = resolve_cache_name(self.model.forward)
+        cache_name = _cached_cache_name(self.model.forward)
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
