@@ -1,10 +1,10 @@
 #!/usr/bin/env python
 """The fused gpt-oss expert FFN against the unfused grouped GEMMs it replaces and an fp32 per-expert reference, forward
 and every gradient, at gpt-oss-20b's ep2 expert shapes: receives with empty experts, one row per expert (the EP
-warm-up's), and rows equal to either GEMM's width, where QuACK's shape inference would misread the bias. On a padded
-receive every value the exact epilogues store matches the unfused path's bit for bit, and only a padded receive takes
-them. Each ``alpha``/``limit`` gets its own kernel, a frozen input skips its gradient, and padding rows past the receive
-change nothing. Hopper only: elsewhere the layer never takes this path."""
+warm-up's), and rows equal to either GEMM's width, where QuACK's shape inference would misread the bias. Every value the
+fused epilogues store matches the unfused path's bit for bit, at every receive length and every bf16 input to the
+activation. Each ``alpha``/``limit`` gets its own kernel, a frozen input skips its gradient, and padding rows past the
+receive change nothing. Hopper only: elsewhere the layer never takes this path."""
 
 import sys
 
@@ -12,13 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.gptoss_expert_ffn import (
-    FUSED_EXPERT_FFN_PADDED_MAX_ROWS,
-    _forward_gemms,
-    _fused_kernels,
-    fused_expert_ffn,
-    supports_fused_expert_ffn,
-)
+from halo.kernels.gptoss_expert_ffn import _fused_kernels, fused_expert_ffn, supports_fused_expert_ffn
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -37,10 +31,13 @@ COUNTS = (
     [HIDDEN // EXPERTS] * EXPERTS,
     [0] * 15 + [20000],
 )
-# Padded receives, which take the exact epilogues: 2,048 and 12,000 rows, with empty experts.
+# Receives with empty experts that the layer pads, of 2,048 and 12,000 rows, and that it doesn't, of 20,000 and 40,000:
+# the first two below the rows from which the unfused path's grouped GEMMs run QuACK, the last two above.
 ROUNDING_COUNTS = (
     [0, 300, 0, 200, 1, 0, 64, 500, 0, 0, 128, 17, 0, 300, 0, 538],
     [0, 1500, 0, 2000, 1, 0, 1000, 2500, 0, 0, 1500, 17, 0, 2000, 0, 1482],
+    [0, 2500, 0, 3000, 1, 0, 1500, 4000, 0, 0, 2000, 17, 0, 4500, 0, 2482],
+    [0, 5000, 0, 6000, 1, 0, 3000, 8000, 0, 0, 4000, 17, 0, 9000, 0, 4982],
 )
 # The share of a stored bf16 value's elements that may sit one ulp off the unfused path's.
 ULP_MISMATCH_MAX = 1e-3
@@ -151,35 +148,29 @@ def _fused(
     return {**grads, "down": inputs["down"].grad, "down_bias": inputs["down_bias"].grad}
 
 
-def _operands(case: dict) -> tuple[torch.Tensor, ...]:
-    """The fused FFN's operands on the case: bf16 tokens and weights, gate and up interleaved, and ``cu_seqlens``."""
+def _fused_stores(case: dict, alpha: float, limit: float) -> dict:
+    """What the fused epilogues store on the case: the gate and up preacts with their activation, and the preacts'
+    gradients."""
     bf16 = torch.bfloat16
-    return (
+    kernels = _fused_kernels(torch.device(DEV, torch.cuda.current_device()), alpha, limit)
+    cu_seqlens = F.pad(case["offs"], (1, 0))
+    fc1 = kernels.gate_up_act(
         case["tokens"].to(bf16),
         _interleave(case["gate"], case["up"]).to(bf16).contiguous(),
-        _interleave(case["gate_bias"], case["up_bias"]).to(bf16).contiguous(),
-        case["down"].to(bf16),
-        case["down_bias"].to(bf16),
-        F.pad(case["offs"], (1, 0)),
+        cu_seqlens_m=cu_seqlens,
+        bias=_interleave(case["gate_bias"], case["up_bias"]).to(bf16).contiguous(),
+        tuned=False,
     )
-
-
-def _exact_stores(case: dict) -> dict:
-    """What the exact epilogues store on the case: the gate and up preacts with their activation, and the preacts'
-    gradients."""
-    kernels = _fused_kernels(torch.device(DEV, torch.cuda.current_device()), ALPHA, LIMIT, True)
-    operands = _operands(case)
-    preact, postact, _ = _forward_gemms(kernels, *operands)
     grad_pre = kernels.down_dgrad_dact(
-        case["grad_out"].to(torch.bfloat16),
-        operands[3].transpose(-2, -1),
-        preact,
-        cu_seqlens_m=operands[5],
+        case["grad_out"].to(bf16),
+        case["down"].to(bf16).transpose(-2, -1),
+        fc1["D"],
+        cu_seqlens_m=cu_seqlens,
         tuned=False,
     )["D"]
-    stores = dict(zip(("gate_preact", "up_preact"), split_interleaved_gate_up(preact), strict=True))
+    stores = dict(zip(("gate_preact", "up_preact"), split_interleaved_gate_up(fc1["D"]), strict=True))
     stores.update(zip(("gate_preact_grad", "up_preact_grad"), split_interleaved_gate_up(grad_pre), strict=True))
-    return {**stores, "postact": postact}
+    return {**stores, "postact": fc1["postact"]}
 
 
 def _bf16_ulps(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
@@ -218,15 +209,14 @@ def test_fused_ffn_is_as_accurate_as_the_unfused_path():
 
 
 def test_fused_ffn_rounds_where_the_unfused_path_does():
-    """On a padded receive the expert output, the preacts and their activation, and the preacts' gradients equal the
-    unfused path's but for a rare one-ulp case: both paths round the same GEMM sums to bf16, add the bias, round again
-    and run the activation in Triton's op order, so the fused FFN trains the same model. The parameter and token
-    gradients, whose GEMMs differ (one token GEMM over the interleaved preact gradient, not two summed), are
-    reported."""
+    """The expert output, the preacts and their activation, and the preacts' gradients equal the unfused path's but for
+    a rare one-ulp case: both paths round the same GEMM sums to bf16, add the bias, round again and run the activation
+    in Triton's op order, so the fused FFN trains the same model. The parameter and token gradients, whose GEMMs differ
+    (one token GEMM over the interleaved preact gradient, not two summed), are reported."""
     for seed, counts in enumerate(ROUNDING_COUNTS):
         case = _case(counts, 31 + seed)
         unfused, fused = _unfused(case, ALPHA, LIMIT), _fused(case, ALPHA, LIMIT)
-        stores = {"out": fused["out"], **_exact_stores(case)}
+        stores = {"out": fused["out"], **_fused_stores(case, ALPHA, LIMIT)}
         gate, up = unfused["gate_preact"].float(), unfused["up_preact"].float()
         clamped = ((gate > LIMIT).float().mean().item(), (up.abs() > LIMIT).float().mean().item())
         report = [f"{sum(counts)} rows, clamped gate {clamped[0]:.2%} up {clamped[1]:.2%}"]
@@ -249,13 +239,13 @@ def test_fused_ffn_rounds_where_the_unfused_path_does():
         log("  " + "; ".join(report))
 
 
-def test_exact_epilogues_match_the_glu_kernel_on_every_bf16_value():
-    """The exact epilogues' activation and its gradient equal fused_glu's Triton kernels' bit for bit on every finite
+def test_fused_epilogues_match_the_glu_kernel_on_every_bf16_value():
+    """The fused epilogues' activation and its gradient equal fused_glu's Triton kernels' bit for bit on every finite
     bf16 gate, each paired with a shuffled finite up: the clamp bounds, both tails of the sigmoid and the subnormals,
     which random rows rarely reach. Identity tokens and incoming gradients make each accumulator one stored value. A
     gate past -2e38 overflows ``alpha`` times it to -inf, and both kernels' gradient there is NaN."""
     device = torch.device(DEV, torch.cuda.current_device())
-    kernels = _fused_kernels(device, ALPHA, LIMIT, True)
+    kernels = _fused_kernels(device, ALPHA, LIMIT)
     finite = torch.arange(-(2**15), 2**15, dtype=torch.int16, device=DEV).view(torch.bfloat16)
     finite = finite[finite.isfinite()]
     gate = F.pad(finite, (0, 2**16 - finite.numel())).view(256, 256)
@@ -287,25 +277,6 @@ def test_exact_epilogues_match_the_glu_kernel_on_every_bf16_value():
         differ = ((got.view(torch.int16) != want.view(torch.int16)) & ~(got.isnan() & want.isnan())).sum().item()
         log(f"  {name}: {differ} of {got.numel()} values differ from Triton's bits")
         assert differ == 0, f"{name}: {differ} values differ from fused_glu's Triton kernel"
-
-
-def test_a_receive_takes_the_epilogues_its_length_selects():
-    """A padded receive runs the exact epilogues and a longer one the fast: the exact set at 12,288 rows and above would
-    cost the long rows their speed, and the fast set below would cost the short rows their match with the unfused
-    path."""
-    for receive, exact in ((FUSED_EXPERT_FFN_PADDED_MAX_ROWS - 1, True), (FUSED_EXPERT_FFN_PADDED_MAX_ROWS, False)):
-        counts = [receive // 15] * 15 + [0]
-        counts[0] += receive - sum(counts)
-        case = _case(counts, 41)
-        device = torch.device(DEV, torch.cuda.current_device())
-        by_set = {
-            takes_exact: _forward_gemms(_fused_kernels(device, ALPHA, LIMIT, takes_exact), *_operands(case))[2]
-            for takes_exact in (True, False)
-        }
-        assert not torch.equal(by_set[True], by_set[False]), f"{receive} rows: both sets agree, so neither shows"
-        assert torch.equal(_fused(case, ALPHA, LIMIT)["out"], by_set[exact]), (
-            f"a receive of {receive} rows took the {'fast' if exact else 'exact'} epilogues"
-        )
 
 
 def test_each_alpha_and_limit_runs_its_own_kernel():
@@ -360,9 +331,8 @@ def run(ctx) -> dict:
     record_check(checks, "as_accurate_as_the_unfused_path", test_fused_ffn_is_as_accurate_as_the_unfused_path)
     record_check(checks, "rounds_where_the_unfused_path_does", test_fused_ffn_rounds_where_the_unfused_path_does)
     record_check(
-        checks, "every_bf16_value_matches_triton", test_exact_epilogues_match_the_glu_kernel_on_every_bf16_value
+        checks, "every_bf16_value_matches_triton", test_fused_epilogues_match_the_glu_kernel_on_every_bf16_value
     )
-    record_check(checks, "a_receive_takes_its_epilogues", test_a_receive_takes_the_epilogues_its_length_selects)
     record_check(checks, "each_alpha_and_limit_runs_its_own_kernel", test_each_alpha_and_limit_runs_its_own_kernel)
     record_check(
         checks, "a_frozen_input_skips_only_its_gradient", test_a_frozen_input_leaves_the_other_gradients_unchanged
