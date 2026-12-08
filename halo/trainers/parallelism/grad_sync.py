@@ -247,11 +247,11 @@ class GradientSyncMixin:
                 continue
             if id(param) in expert_ids:
                 expert_params.append(param)
-            elif id(param) in ep_ids or not isinstance(param.data, DTensor):
+            elif id(param) in ep_ids or not isinstance(param, DTensor):
                 world_params.append(param)
             elif ep_cfg.is_deferred_dp:
                 # Valid only when sharded over the EP group (1D mesh); any other mesh averages different slices.
-                mesh = param.data.device_mesh
+                mesh = param.device_mesh
                 if mesh.ndim != 1 or mesh.size() != ep_cfg.ep_group_size:
                     raise RuntimeError(
                         f"Deferred cross-replica DP sync expects FSDP sharding over the EP group "

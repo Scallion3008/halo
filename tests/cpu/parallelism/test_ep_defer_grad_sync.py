@@ -10,11 +10,14 @@ from unittest.mock import patch
 import pytest
 import torch
 import torch.nn as nn
+from torch.distributed.device_mesh import init_device_mesh
+from torch.distributed.tensor import Replicate, Shard, distribute_tensor
 
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from tests.common.distributed import fake_process_group
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
 
 _GS_MOD = "halo.distributed.expert_parallel.moe_layer.grad_sync"
@@ -235,11 +238,17 @@ class _FakeDTensor:
         self.device_mesh = SimpleNamespace(ndim=ndim, size=lambda: size)
 
 
-class _FakeParam:
-    def __init__(self, data):
+class _FakeParam(_FakeDTensor):
+    """A sharded parameter is the DTensor itself; ``.data`` would build an alias of it, every parameter every step."""
+
+    def __init__(self, ndim: int, size: int):
+        super().__init__(ndim, size)
         self.requires_grad = True
-        self.data = data
         self.grad = SimpleNamespace(_local_tensor=torch.zeros(2))
+
+    @property
+    def data(self):
+        raise AssertionError("the sweep's classification read .data, which builds a DTensor alias per parameter")
 
 
 def _deferred_sweep_host(**ep_attrs):
@@ -264,11 +273,61 @@ def _deferred_sweep_host(**ep_attrs):
         _get_sharded_expert_param_ids=lambda: set(),
         _get_ep_param_ids=lambda: set(),
         _top_level_model=lambda: SimpleNamespace(
-            named_parameters=lambda: [("layers.0.mlp.gate.weight", _FakeParam(_FakeDTensor(1, 4)))]
+            named_parameters=lambda: [("layers.0.mlp.gate.weight", _FakeParam(1, 4))]
         ),
     )
     host._classify_deferred_params = MethodType(DistributedTrainerMixin._classify_deferred_params, host)
     return host
+
+
+EP_GROUP = 4
+
+
+def _classified_names(deferred_dp: bool) -> tuple[list[str], list[str], list[str]]:
+    """Each parameter kind the sweep meets, registered as its owner registers it: an FSDP2 or TP shard as the DTensor
+    itself, an FSDP-ignored expert or router and an unsharded FSDP2 view as a plain tensor."""
+    with fake_process_group(rank=0, world_size=EP_GROUP):
+        ep_mesh = init_device_mesh("cpu", (EP_GROUP,))
+        model = nn.Module()
+        model.expert = nn.Parameter(torch.zeros(4, 2))
+        model.router = nn.Parameter(torch.zeros(4, 2))
+        model.plain = nn.Parameter(torch.zeros(4, 2))
+        model.shard = nn.Parameter(distribute_tensor(torch.zeros(8, 2), ep_mesh, [Shard(0)], src_data_rank=None))
+        model.frozen = nn.Parameter(distribute_tensor(torch.zeros(8, 2), ep_mesh, [Shard(0)], src_data_rank=None))
+        model.frozen.requires_grad_(False)
+        host = SimpleNamespace(
+            _get_sharded_expert_param_ids=lambda: {id(model.expert)},
+            _get_ep_param_ids=lambda: {id(model.expert), id(model.router)},
+            _top_level_model=lambda: model,
+        )
+        ep_cfg = SimpleNamespace(is_deferred_dp=deferred_dp, ep_group_size=EP_GROUP)
+        names = {id(param): name for name, param in model.named_parameters()}
+        legs = DistributedTrainerMixin._classify_deferred_params(host, ep_cfg)
+    return tuple([names[id(param)] for param in leg] for leg in legs)
+
+
+@pytest.mark.parametrize("deferred_dp", [True, False], ids=["deferred_dp", "dp_in_backward"])
+def test_each_parameter_kind_lands_in_its_sweep_leg(deferred_dp):
+    """Only a trainable non-EP shard is a replica; without deferred DP its own reduce-scatter syncs it."""
+    assert _classified_names(deferred_dp) == (["expert"], ["router", "plain"], ["shard"] if deferred_dp else [])
+
+
+def test_a_deferred_shard_off_the_ep_mesh_raises():
+    """Replicas average one slice each only when the shard's mesh is the EP group's."""
+    with fake_process_group(rank=0, world_size=EP_GROUP):
+        mesh = init_device_mesh("cpu", (2, 2))
+        model = nn.Module()
+        model.shard = nn.Parameter(
+            distribute_tensor(torch.zeros(4, 2), mesh, [Shard(0), Replicate()], src_data_rank=None)
+        )
+        host = SimpleNamespace(
+            _get_sharded_expert_param_ids=lambda: set(),
+            _get_ep_param_ids=lambda: set(),
+            _top_level_model=lambda: model,
+        )
+        ep_cfg = SimpleNamespace(is_deferred_dp=True, ep_group_size=EP_GROUP)
+        with pytest.raises(RuntimeError, match="expects FSDP sharding over the EP group"):
+            DistributedTrainerMixin._classify_deferred_params(host, ep_cfg)
 
 
 def test_deferred_replica_average_refuses_the_world_group_fallback():
