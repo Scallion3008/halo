@@ -1,9 +1,7 @@
-"""FA3 without the Python stack above its kernels. transformers' flash interface reaches ``flash_attn_3::fwd`` through
-its kwargs processing, FA3's autograd Function and a ``torch.library`` custom op (autograd, redispatch, dynamo-disable
-and aliasing layers), and its backward the same way: 541 us of host time per call forward and backward at
-gpt-oss-20b's 1k-token shape, against 367 us here, at 24 calls a step. :func:`fa3_direct_attention` calls the two C++
-ops with the arguments that stack hands them, so every kernel and its inputs stay as they were; any call outside the
-plain causal training shapes takes the stock interface."""
+"""FA3 without the Python stack above its kernels. :func:`fa3_direct_attention` calls ``flash_attn_3``'s two C++ ops
+with the arguments transformers' flash interface, FA3's autograd Function and its custom op would hand them, so every
+kernel and its inputs stay as they were while the host skips those layers. Any call outside the plain causal training
+shapes takes the stock interface."""
 
 from __future__ import annotations
 
