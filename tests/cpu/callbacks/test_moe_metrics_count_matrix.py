@@ -11,6 +11,7 @@ import torch
 
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
+from halo.models.moe.router_logits import DeclaredRouter
 
 EXPERTS = 8
 TOP_K = 2
@@ -100,6 +101,52 @@ def test_a_steps_second_count_adds_a_fresh_histogram():
     assert not callback._counters[0].any(), "the step end must zero the counters"
     callback._count(0, first, EXPERTS, None)
     assert torch.equal(callback._counters[0], sync_free_bincount(first, EXPERTS))
+
+
+class _StepEndClose(MoEMetricsCallback):
+    """The reference: every step closed at its end, behind a dims agreement and a read of the summary."""
+
+    def on_step_end(self, args, state, control, **kwargs):
+        super().on_step_end(args, state, control, **kwargs)
+        self._agreed_shape = None
+
+
+def _hook(callback, position: int, indices: torch.Tensor) -> None:
+    """A router forward as its hook sees it: GptOss's ``(logits, scores, indices)``."""
+    module = SimpleNamespace(training=True)
+    router = DeclaredRouter(name=f"router{position}", module=module, logits_index=0, folds_discard_slot=False)
+    logits = torch.zeros(indices.shape[0], EXPERTS)
+    callback._router_hook(position, router, module, (), (logits, torch.ones(indices.shape), indices))
+
+
+def _train(callback, steps: int, routers: int, idle_step: int | None = None):
+    """Each step runs 1 or 3 forwards of every router, on a token count per forward, and closes as transformers does:
+    optimizer step, global step + 1, step end, log. ``idle_step``'s second forward skips router 1."""
+    logged = []
+    for step in range(1, steps + 1):
+        for micro in range(3 if step % 2 else 1):
+            for position in range(routers):
+                if step == idle_step and micro == 1 and position == 1:
+                    continue
+                _hook(callback, position, _routing(1000 * step + 10 * micro + position, 5 + micro))
+        callback.on_optimizer_step(args=None, state=SimpleNamespace(global_step=step - 1), control=None)
+        callback.on_step_end(args=None, state=SimpleNamespace(global_step=step), control=None)
+        logs = {}
+        callback.on_log(args=None, state=None, control=None, logs=logs)
+        logged.append(logs)
+    return logged, callback.run_counts_record(steps, token_replicas=1)
+
+
+@pytest.mark.parametrize("idle_step", (None, 3), ids=("every-forward-whole", "a-forward-skips-a-router"))
+def test_an_agreed_matrix_closes_at_the_optimizer_step_with_the_step_ends_counts(idle_step):
+    want_logged, want_record = _train(_wired(_StepEndClose, 3), 5, 3, idle_step)
+    callback = _wired(MoEMetricsCallback, 3)
+    logged, record = _train(callback, 5, 3, idle_step)
+    assert callback._agreed_shape == (3, EXPERTS), "every router is a row of one matrix, yet no shape was agreed"
+    assert callback._closed_step == 5, "the last step did not close at its optimizer step"
+    assert all(entry for entry in want_logged)
+    assert logged == want_logged
+    assert record == want_record
 
 
 if __name__ == "__main__":

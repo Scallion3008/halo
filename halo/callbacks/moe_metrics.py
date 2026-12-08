@@ -15,7 +15,7 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.format import MOE_EXPERT_TOKEN_COUNTS_FILE
 from halo.hardware import current_device
-from halo.kernels.histogram import accumulate_bincount, bincount_into, sync_free_bincount
+from halo.kernels.histogram import accumulate_bincount, bincount_into, bincount_rows_into, sync_free_bincount
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.introspection.config_access import (
@@ -41,6 +41,11 @@ def compute_moe_load_metrics(
 ) -> dict[str, float]:
     """Summarize ``[num_layers, num_experts]`` token totals, already all-reduced if distributed; ``exclude_last_slot``
     drops a router's trailing discard slot (Zaya)."""
+    return _load_metrics(_load_metric_values(counts, exclude_last_slot).tolist(), counts.shape[0])
+
+
+def _load_metric_values(counts: torch.Tensor, exclude_last_slot: bool) -> torch.Tensor:
+    """:func:`compute_moe_load_metrics`' six scalars as one device tensor, in :func:`_load_metrics`' order."""
     if exclude_last_slot and counts.shape[-1] > 1:
         counts = counts[:, :-1]
 
@@ -57,8 +62,8 @@ def compute_moe_load_metrics(
     per_layer_cv = per_layer_std / per_layer_mean.clamp(min=1e-9)
     per_layer_dead = (counts == 0).float().mean(dim=-1)
 
-    # One device-to-host sync for all six scalars.
-    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = torch.stack(
+    # One device-to-host read for all six scalars.
+    return torch.stack(
         (
             per_layer_max.mean(),
             per_layer_min.mean(),
@@ -67,8 +72,11 @@ def compute_moe_load_metrics(
             per_layer_max[0],
             per_layer_max[-1],
         )
-    ).tolist()
+    )
 
+
+def _load_metrics(values: Sequence[float], num_layers: int) -> dict[str, float]:
+    load_max, load_min, load_cv, dead_frac, load_max_first, load_max_last = values
     return {
         "moe/load_max": load_max,
         "moe/load_min": load_min,
@@ -76,7 +84,7 @@ def compute_moe_load_metrics(
         "moe/dead_frac": dead_frac,
         "moe/load_max_first": load_max_first,
         "moe/load_max_last": load_max_last,
-        "moe/num_layers": float(counts.shape[0]),
+        "moe/num_layers": float(num_layers),
     }
 
 
@@ -310,6 +318,14 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._rows: set[int] = set()
         # Rows counted since the counters were last zeroed: a row's first count of a step scatters straight into it.
         self._counted: set[int] = set()
+        # Matrix-row selections the hooks hand to the step's close, which scatters a whole forward's in one launch.
+        self._deferred: list[tuple[int, torch.Tensor]] = []
+        # The ``[routers, experts]`` count matrix every rank was found to hold, every router a row of it. From then on
+        # the step closes behind the optimizer's kernels (``on_optimizer_step``) with no dims agreement, and its
+        # summary, ``_pending_values``, is read only at the log.
+        self._agreed_shape: tuple[int, int] | None = None
+        self._closed_step: int | None = None
+        self._pending_values: torch.Tensor | None = None
         self._hook_handles: list = []
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
@@ -351,6 +367,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._remove_hooks()
         routers = declared_routers(model)
         self._count_matrix, self._rows, self._counted = None, set(), set()
+        self._deferred, self._agreed_shape, self._closed_step, self._pending_values = [], None, None, None
         if routers:
             self._counters = [None] * len(routers)
             self._record_layer_passes(model, [router.module for router in routers])
@@ -369,23 +386,46 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             )
 
     @torch.no_grad()
+    def on_optimizer_step(self, args, state, control, **kwargs):
+        """Close the step, once the count matrix is agreed, while the device still runs the optimizer: the reduce and
+        the summary are launched behind its kernels, and nothing reads the device before the log."""
+        if self._agreed_shape is None:
+            return
+        # transformers counts the step only after this event.
+        step = state.global_step + 1
+        self._close_counts(step)
+        if step % self.log_every_n_steps == 0:
+            matrix = self._count_matrix
+            if get_global_world_size() > 1:
+                dist.all_reduce(matrix, op=dist.ReduceOp.SUM, group=self.reduce_group)
+            self._pending_values = _load_metric_values(matrix, self.exclude_last_slot)
+        self._reset_counters()
+        self._closed_step = step
+
+    @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
+        if self._closed_step == state.global_step:
+            return
         counters = self._counters
-        matrix = self._counters_matrix()
-        whole = matrix is not None and all(counter is not None for counter in counters)
-        self._count_step(state.global_step, counters, matrix if whole else None)
+        matrix = self._close_counts(state.global_step)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:
             self._reset_counters()
             return
 
         # Rank-uniform: a rank whose hook captured nothing still joins with the same shape or its peers hang, and on
-        # its CUDA device since NCCL rejects CPU tensors.
+        # its CUDA device since NCCL rejects CPU tensors. The negated entries give each rank's matrix shape and whether
+        # every router is a row of it, at the group's minimum.
         active = [c for c in counters if c is not None]
         device = active[0].device if active else current_device()
-        num_layers, max_e = rank_max(
-            [len(counters), max((c.shape[0] for c in active), default=0)], group=self.reduce_group
+        every_row = self._count_matrix is not None and len(self._rows) == len(counters) == self._count_matrix.shape[0]
+        rows, width = tuple(self._count_matrix.shape) if every_row else (0, 0)
+        num_layers, max_e, min_rows, min_width, all_rows = rank_max(
+            [len(counters), max((c.shape[0] for c in active), default=0), -rows, -width, -int(every_row)],
+            group=self.reduce_group,
         )
+        if all_rows == -1 and (-min_rows, -min_width) == (num_layers, max_e) and num_layers and max_e:
+            self._agreed_shape = (num_layers, max_e)
 
         if num_layers == 0 or max_e == 0:
             # Where wiring was declined the reason was logged at train begin, so this warning would misname the cause.
@@ -421,6 +461,12 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._first_log = False
         self._reset_counters()
 
+    def on_log(self, args, state, control, logs=None, **kwargs):
+        if self._pending_values is not None:
+            self._pending = _load_metrics(self._pending_values.tolist(), self._agreed_shape[0])
+            self._pending_values = None
+        super().on_log(args, state, control, logs=logs, **kwargs)
+
     def on_train_end(self, args, state, control, **kwargs):
         self._remove_hooks()
 
@@ -450,7 +496,39 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 )
             if indices is None:
                 indices = torch.topk(logits, self.topk, dim=-1).indices
-            self._count(position, indices, logits.shape[-1], resolve_expert_load_weights(indices))
+            weights = resolve_expert_load_weights(indices)
+            if weights is None and self._agreed_shape is not None:
+                self._deferred.append((position, indices))
+                return
+            self._count(position, indices, logits.shape[-1], weights)
+
+    def _flush_deferred(self) -> None:
+        """Scatter the deferred selections: a forward that ran every router once, in order and on one token count, in
+        one launch, any other selection on its own. Each row takes the same integer adds as a scatter per router."""
+        deferred, self._deferred = self._deferred, []
+        routers, start = len(self._counters), 0
+        while start < len(deferred):
+            window = deferred[start : start + routers]
+            if (
+                len(window) == routers
+                and all(position == expected for expected, (position, _) in enumerate(window))
+                and len({indices.shape for _, indices in window}) == 1
+            ):
+                bincount_rows_into(self._count_matrix, torch.stack([indices.reshape(-1) for _, indices in window]))
+                start += routers
+            else:
+                position, indices = deferred[start]
+                bincount_into(self._counters[position], indices)
+                start += 1
+        self._counted.update(position for position, _ in deferred)
+
+    def _close_counts(self, global_step: int) -> torch.Tensor | None:
+        """Add the step's counts into the run totals; the count matrix, or None where the counters are not its rows."""
+        self._flush_deferred()
+        matrix = self._counters_matrix()
+        whole = matrix is not None and all(counter is not None for counter in self._counters)
+        self._count_step(global_step, self._counters, matrix if whole else None)
+        return matrix
 
     def _count(self, position: int, indices: torch.Tensor, size: int, weights: torch.Tensor | None) -> None:
         """:func:`accumulate_bincount` into this router's counter, which is its row of the count matrix where the

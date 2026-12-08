@@ -25,6 +25,13 @@ def bincount_into(counts: torch.Tensor, indices: torch.Tensor, *, weights: torch
     return counts.scatter_add_(0, flat, occurrences.to(counts.dtype))
 
 
+def bincount_rows_into(counts: torch.Tensor, indices: torch.Tensor) -> torch.Tensor:
+    """Add the histogram of each row of ``indices`` ``[rows, n]`` into that row of ``counts`` ``[rows, size]`` in place,
+    one ``scatter_add_`` for every row: per row the adds :func:`bincount_into` makes."""
+    index = indices.long()
+    return counts.scatter_add_(1, index, _one(counts.dtype, index.device).expand(index.shape))
+
+
 @functools.cache
 def _one(dtype: torch.dtype, device: torch.device) -> torch.Tensor:
     """A normal tensor even when first asked for under inference mode."""

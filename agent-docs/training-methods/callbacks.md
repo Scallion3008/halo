@@ -69,7 +69,7 @@ Tracks per-expert load for any MoE model with a declared router. A forward hook 
 | `dead_frac` | Fraction of experts that got zero tokens this step |
 | `load_max_first` / `load_max_last` | Max-load ratio for the first / last MoE layer |
 
-The callback counts the router's own selection, not `topk(router_logits)`: a DeepSeek-style router selects over biased scores inside an `n_group` mask while publishing raw logits. Routers come from transformers' `_can_record_outputs["router_logits"]` declaration; one returning logits alone re-ranks them and warns once. Counters zero every step, after adding into the run's totals ([below](#expert-token-counts-over-the-run)), and `log_every_n_steps` follows `logging_steps`.
+The callback counts the router's own selection, not `topk(router_logits)`: a DeepSeek-style router selects over biased scores inside an `n_group` mask while publishing raw logits. Routers come from transformers' `_can_record_outputs["router_logits"]` declaration; one returning logits alone re-ranks them and warns once. Counters zero every step, after adding into the run's totals ([below](#expert-token-counts-over-the-run)), and `log_every_n_steps` follows `logging_steps`. Once the first logged step finds every rank's routers to be the rows of one count matrix of one shape, each step closes at `on_optimizer_step`: the hooks' selections are scattered a forward at a time, and the totals, the all-reduce and the summary queue behind the optimizer's kernels, read only at the log.
 
 It emits nothing in three cases:
 

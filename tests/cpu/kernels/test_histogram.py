@@ -7,7 +7,7 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
+from halo.kernels.histogram import accumulate_bincount, bincount_into, bincount_rows_into, sync_free_bincount
 
 
 def test_counts_match_bincount():
@@ -64,6 +64,20 @@ def test_weights_count_an_occurrence_that_many_times():
     assert sync_free_bincount(indices, 4, weights=weights).tolist() == [3.0, 1.0, 4.0, 0.0]
     counter = accumulate_bincount(torch.ones(4), indices, 4, weights=weights)
     assert counter.tolist() == [4.0, 2.0, 5.0, 1.0]
+
+
+@pytest.mark.parametrize("index_dtype", [torch.int32, torch.int64])
+def test_a_row_histogram_adds_into_each_row_what_bincount_into_adds(index_dtype):
+    """The MoE metrics' one scatter for a whole forward's routers, into counts already holding a step's earlier ones."""
+    generator = torch.Generator().manual_seed(0)
+    counts = torch.randint(0, 5, (3, 6), generator=generator).float()
+    indices = torch.randint(0, 6, (3, 10), generator=generator, dtype=torch.long).to(index_dtype)
+    want = counts.clone()
+    for row in range(3):
+        bincount_into(want[row], indices[row])
+    got = bincount_rows_into(counts, indices)
+    assert got is counts, "the row histogram must add in place"
+    assert torch.equal(counts, want)
 
 
 if __name__ == "__main__":
