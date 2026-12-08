@@ -28,6 +28,54 @@ _FWD_TILED_NUM_WARPS = 4
 # 1D chunked forward (hoisted weights, zero 2D register pressure) for D>256 (e.g. D=512 k_eq_v global layers).
 _FWD_1D_CTAS_PER_SM = 16
 _FWD_1D_MAX_CHUNK_T = 32
+_INT32_MAX = 0x7FFFFFFF
+
+_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_fwd_tiled_cache: dict[tuple, tuple] = {}
+_fwd_1d_cache: dict[tuple, tuple] = {}
+_bwd_cache: dict[tuple, tuple] = {}
+# Stream-local fp32 partials scratchpads keyed by ``(device_idx, stream_ptr, slot)`` (slot 0 = dwq, slot 1 = dwk).
+_bwd_dw_scratch: dict[tuple[int, int, int], torch.Tensor] = {}
+
+
+def _cuda_stream_ptr(device: torch.device, dev_idx: int) -> int:
+    if _get_raw_stream is not None:
+        return _get_raw_stream(dev_idx)
+    return torch.cuda.current_stream(device).cuda_stream
+
+
+def _lookup_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple) -> tuple | None:
+    entry = cache.get(key)
+    if entry is not None:
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None and dev_entry[0] is entry[0] and dev_entry[0]:
+                return entry
+    return None
+
+
+def _store_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple, ck) -> None:
+    if hasattr(ck, "run") and hasattr(ck, "function") and hasattr(ck, "packed_metadata"):
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None:
+                cache[key] = (dev_entry[0], ck.run, ck.function, ck.packed_metadata)
+
+
+def _stream_dw_scratch(
+    device: torch.device, dev_idx: int, stream_ptr: int, slot: int, rows: int, head_dim: int
+) -> torch.Tensor:
+    needed = rows * head_dim
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty((rows, head_dim), device=device, dtype=torch.float32)
+    key = (dev_idx, stream_ptr, slot)
+    buf = _bwd_dw_scratch.get(key)
+    if buf is None or buf.numel() < needed:
+        buf = torch.empty(needed, device=device, dtype=torch.float32)
+        _bwd_dw_scratch[key] = buf
+    return buf[:needed].view(rows, head_dim)
 
 
 def fused_qk_norm_rope_enabled() -> bool:
@@ -50,10 +98,12 @@ def _is_power_of_two(n: int) -> bool:
 
 def _is_vec_aligned(*tensors: torch.Tensor) -> bool:
     for t in tensors:
-        if t.data_ptr() % (_VEC_ALIGN * t.element_size()) != 0:
+        if t.data_ptr() & (_VEC_ALIGN * t.element_size() - 1):
             return False
-        for dim in range(t.ndim - 1):
-            if t.shape[dim] > 1 and (t.stride(dim) % _VEC_ALIGN) != 0:
+        shape = t.shape
+        strides = t.stride()
+        for dim in range(len(shape) - 1):
+            if shape[dim] > 1 and (strides[dim] & (_VEC_ALIGN - 1)):
                 return False
     return True
 
@@ -133,13 +183,47 @@ def can_use_fused_qkv_norm_rope(
     sin: torch.Tensor,
 ) -> bool:
     """Whether ``(q, k, v, q_weight, k_weight, cos, sin)`` satisfies the fused QKV Triton kernel's preconditions."""
-    if not (can_use_fused_norm_rope(q, q_weight, cos, sin) and can_use_fused_norm_rope(k, k_weight, cos, sin)):
+    if not (
+        fused_qk_norm_rope_enabled()
+        and q.is_cuda
+        and k.is_cuda
+        and q_weight.is_cuda
+        and k_weight.is_cuda
+        and cos.is_cuda
+        and sin.is_cuda
+    ):
         return False
-    if q.shape[0] != k.shape[0] or q.shape[1] != k.shape[1] or q.shape[3] != k.shape[3]:
+    if cos.requires_grad or sin.requires_grad:
         return False
-    if q.dtype != k.dtype:
+    if q.ndim != 4 or k.ndim != 4 or q_weight.ndim != 1 or k_weight.ndim != 1 or cos.ndim != 3 or sin.ndim != 3:
         return False
-    return v is None or (v.is_cuda and v.ndim == 4 and v.shape == k.shape and v.dtype == k.dtype)
+    if cos.shape != sin.shape:
+        return False
+    qd = q.dtype
+    if (
+        qd != k.dtype
+        or qd not in _SUPPORTED_DTYPES
+        or q_weight.dtype not in _SUPPORTED_DTYPES
+        or k_weight.dtype not in _SUPPORTED_DTYPES
+        or cos.dtype not in _SUPPORTED_DTYPES
+        or sin.dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
+    b, s, _, d = q.shape
+    if (
+        k.shape[0] != b
+        or k.shape[1] != s
+        or k.shape[3] != d
+        or q_weight.shape[0] != d
+        or k_weight.shape[0] != d
+        or cos.shape[0] not in (1, b)
+        or cos.shape[1] != s
+        or cos.shape[2] != d
+    ):
+        return False
+    if not (_MIN_HEAD_DIM <= d <= _MAX_HEAD_DIM and _is_power_of_two(d)):
+        return False
+    return v is None or (v.is_cuda and v.ndim == 4 and v.shape == k.shape and v.dtype == qd)
 
 
 def _fwd_1d_chunk_and_grid(n_tokens: int, total_h: int, device_index: int) -> tuple[int, int]:
@@ -231,16 +315,13 @@ def _qkv_norm_rope_fwd_tiled_kernel(
         h = pid_h
         w1 = tl.load(qw_ptr + d_offs).to(tl.float32)[None, :]
         w2 = tl.load(qw_ptr + HALF_DIM + d_offs).to(tl.float32)[None, :]
-        cos_base = (b * cos_sb + s * cos_ss)[:, None]
-        sin_base = (b * sin_sb + s * sin_ss)[:, None]
         x_base = (b * q_sb + s * q_ss + h * q_sh)[:, None]
-        y_base = (b * oq_sb + s * oq_ss + h * oq_sh)[:, None]
-        c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        x1 = tl.load(q_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        x2 = tl.load(q_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        x1 = tl.load(
+            q_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
+        x2 = tl.load(
+            q_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+        ).to(tl.float32)
         mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
         rstd = tl.rsqrt(mean_sq + eps)
         if STORE_RSTD:
@@ -248,26 +329,37 @@ def _qkv_norm_rope_fwd_tiled_kernel(
         rstd2d = rstd[:, None]
         z1 = x1 * rstd2d * w1
         z2 = x2 * rstd2d * w2
+        cos_base = (b * cos_sb + s * cos_ss)[:, None]
+        sin_base = (b * sin_sb + s * sin_ss)[:, None]
+        c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+        s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
         y1 = z1 * c1 - z2 * s1
         y2 = z2 * c2 + z1 * s2
-        tl.store(oq_ptr + y_base + d_offs[None, :], y1.to(oq_ptr.dtype.element_ty), mask=mask2d)
-        tl.store(oq_ptr + y_base + HALF_DIM + d_offs[None, :], y2.to(oq_ptr.dtype.element_ty), mask=mask2d)
+        y_base = (b * oq_sb + s * oq_ss + h * oq_sh)[:, None]
+        tl.store(
+            oq_ptr + y_base + d_offs[None, :], y1.to(oq_ptr.dtype.element_ty), mask=mask2d, eviction_policy="evict_first"
+        )
+        tl.store(
+            oq_ptr + y_base + HALF_DIM + d_offs[None, :],
+            y2.to(oq_ptr.dtype.element_ty),
+            mask=mask2d,
+            eviction_policy="evict_first",
+        )
     elif HAS_KV:
         rem = pid_h - n_q_heads
         if rem < n_kv_heads:
             h = rem
             w1 = tl.load(kw_ptr + d_offs).to(tl.float32)[None, :]
             w2 = tl.load(kw_ptr + HALF_DIM + d_offs).to(tl.float32)[None, :]
-            cos_base = (b * cos_sb + s * cos_ss)[:, None]
-            sin_base = (b * sin_sb + s * sin_ss)[:, None]
             x_base = (b * k_sb + s * k_ss + h * k_sh)[:, None]
-            y_base = (b * ok_sb + s * ok_ss + h * ok_sh)[:, None]
-            c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            x1 = tl.load(k_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            x2 = tl.load(k_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            x1 = tl.load(
+                k_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            x2 = tl.load(
+                k_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
             rstd = tl.rsqrt(mean_sq + eps)
             if STORE_RSTD:
@@ -275,29 +367,70 @@ def _qkv_norm_rope_fwd_tiled_kernel(
             rstd2d = rstd[:, None]
             xh1 = x1 * rstd2d
             xh2 = x2 * rstd2d
-            z1 = xh1 * w1
-            z2 = xh2 * w2
-            y1 = z1 * c1 - z2 * s1
-            y2 = z2 * c2 + z1 * s2
-            tl.store(ok_ptr + y_base + d_offs[None, :], y1.to(ok_ptr.dtype.element_ty), mask=mask2d)
-            tl.store(ok_ptr + y_base + HALF_DIM + d_offs[None, :], y2.to(ok_ptr.dtype.element_ty), mask=mask2d)
             if K_EQ_V:
                 ov_base = (b * ov_sb + s * ov_ss + h * ov_sh)[:, None]
-                tl.store(ov_ptr + ov_base + d_offs[None, :], xh1.to(ov_ptr.dtype.element_ty), mask=mask2d)
-                tl.store(ov_ptr + ov_base + HALF_DIM + d_offs[None, :], xh2.to(ov_ptr.dtype.element_ty), mask=mask2d)
+                tl.store(
+                    ov_ptr + ov_base + d_offs[None, :],
+                    xh1.to(ov_ptr.dtype.element_ty),
+                    mask=mask2d,
+                    eviction_policy="evict_first",
+                )
+                tl.store(
+                    ov_ptr + ov_base + HALF_DIM + d_offs[None, :],
+                    xh2.to(ov_ptr.dtype.element_ty),
+                    mask=mask2d,
+                    eviction_policy="evict_first",
+                )
+            z1 = xh1 * w1
+            z2 = xh2 * w2
+            cos_base = (b * cos_sb + s * cos_ss)[:, None]
+            sin_base = (b * sin_sb + s * sin_ss)[:, None]
+            c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            y1 = z1 * c1 - z2 * s1
+            y2 = z2 * c2 + z1 * s2
+            y_base = (b * ok_sb + s * ok_ss + h * ok_sh)[:, None]
+            tl.store(
+                ok_ptr + y_base + d_offs[None, :],
+                y1.to(ok_ptr.dtype.element_ty),
+                mask=mask2d,
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ok_ptr + y_base + HALF_DIM + d_offs[None, :],
+                y2.to(ok_ptr.dtype.element_ty),
+                mask=mask2d,
+                eviction_policy="evict_first",
+            )
         elif not K_EQ_V:
             h = rem - n_kv_heads
             x_base = (b * v_sb + s * v_ss + h * v_sh)[:, None]
             y_base = (b * ov_sb + s * ov_ss + h * ov_sh)[:, None]
-            x1 = tl.load(v_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            x2 = tl.load(v_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
+            x1 = tl.load(
+                v_ptr + x_base + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
+            x2 = tl.load(
+                v_ptr + x_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0, eviction_policy="evict_first"
+            ).to(tl.float32)
             mean_sq = (tl.sum(x1 * x1, axis=1) + tl.sum(x2 * x2, axis=1)) * inv_d
             rstd = tl.rsqrt(mean_sq + eps)
             if STORE_RSTD:
                 tl.store(rv_ptr + t_offs * n_kv_heads + h, rstd, mask=t_mask)
             rstd2d = rstd[:, None]
-            tl.store(ov_ptr + y_base + d_offs[None, :], (x1 * rstd2d).to(ov_ptr.dtype.element_ty), mask=mask2d)
-            tl.store(ov_ptr + y_base + HALF_DIM + d_offs[None, :], (x2 * rstd2d).to(ov_ptr.dtype.element_ty), mask=mask2d)
+            tl.store(
+                ov_ptr + y_base + d_offs[None, :],
+                (x1 * rstd2d).to(ov_ptr.dtype.element_ty),
+                mask=mask2d,
+                eviction_policy="evict_first",
+            )
+            tl.store(
+                ov_ptr + y_base + HALF_DIM + d_offs[None, :],
+                (x2 * rstd2d).to(ov_ptr.dtype.element_ty),
+                mask=mask2d,
+                eviction_policy="evict_first",
+            )
 
 
 @triton.jit(
@@ -739,6 +872,487 @@ def _qkv_norm_rope_bwd_kernel(
                 tl.store(dxv_ptr + dxv_base + HALF_DIM + offs, dvx2.to(dxv_ptr.dtype.element_ty))
 
 
+def _launch_fwd_tiled(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    qw_in: torch.Tensor,
+    kw_in: torch.Tensor,
+    cos_in: torch.Tensor,
+    sin_in: torch.Tensor,
+    oq: torch.Tensor,
+    ok: torch.Tensor,
+    ov: torch.Tensor,
+    rq: torch.Tensor,
+    rk: torch.Tensor,
+    rv: torch.Tensor,
+    s: int,
+    n_tokens: int,
+    hq: int,
+    hkv: int,
+    eps: float,
+    q_sb: int,
+    q_ss: int,
+    q_sh: int,
+    k_sb: int,
+    k_ss: int,
+    k_sh: int,
+    v_sb: int,
+    v_ss: int,
+    v_sh: int,
+    oq_sb: int,
+    oq_sh: int,
+    oq_ss: int,
+    ok_sb: int,
+    ok_sh: int,
+    ok_ss: int,
+    ov_sb: int,
+    ov_sh: int,
+    ov_ss: int,
+    cos_sb: int,
+    cos_ss: int,
+    sin_sb: int,
+    sin_ss: int,
+    *,
+    has_kv: bool,
+    k_eq_v: bool,
+    store_rstd: bool,
+    head_dim: int,
+    total_h: int,
+) -> None:
+    gx = (n_tokens + _FWD_TILED_BLOCK_T - 1) // _FWD_TILED_BLOCK_T
+    if gx <= 0 or total_h <= 0:
+        return
+    eps_f = float(eps)
+    ptr_or = (
+        q_in.data_ptr()
+        | k_in.data_ptr()
+        | v_in.data_ptr()
+        | qw_in.data_ptr()
+        | kw_in.data_ptr()
+        | cos_in.data_ptr()
+        | sin_in.data_ptr()
+        | oq.data_ptr()
+        | ok.data_ptr()
+        | ov.data_ptr()
+        | rq.data_ptr()
+        | rk.data_ptr()
+        | rv.data_ptr()
+    )
+    stride_or = (
+        q_sb
+        | q_ss
+        | q_sh
+        | k_sb
+        | k_ss
+        | k_sh
+        | v_sb
+        | v_ss
+        | v_sh
+        | oq_sb
+        | oq_sh
+        | oq_ss
+        | ok_sb
+        | ok_sh
+        | ok_ss
+        | ov_sb
+        | ov_sh
+        | ov_ss
+        | cos_sb
+        | cos_ss
+        | sin_sb
+        | sin_ss
+    )
+    can_direct = (
+        ((ptr_or | stride_or) & 15) == 0
+        and 0 <= stride_or <= _INT32_MAX
+        and n_tokens <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        dev_idx = q_in.get_device()
+        key = (
+            dev_idx,
+            q_in.dtype,
+            k_in.dtype,
+            qw_in.dtype,
+            kw_in.dtype,
+            cos_in.dtype,
+            sin_in.dtype,
+            oq.dtype,
+            has_kv,
+            k_eq_v,
+            store_rstd,
+            head_dim,
+            _FWD_TILED_BLOCK_T,
+            _FWD_TILED_NUM_WARPS,
+        )
+        entry = _lookup_compiled(_qkv_norm_rope_fwd_tiled_kernel, dev_idx, _fwd_tiled_cache, key)
+        if entry is not None:
+            st = _cuda_stream_ptr(q_in.device, dev_idx)
+            entry[1](
+                gx, total_h, 1, st, entry[2], entry[3], None, None, None,
+                q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                oq, ok, ov, rq, rk, rv,
+                s, n_tokens, hq, hkv, eps_f,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                cos_sb, cos_ss, sin_sb, sin_ss,
+            )  # fmt: skip
+            return
+    ck = _qkv_norm_rope_fwd_tiled_kernel[(gx, total_h)](
+        q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+        oq, ok, ov, rq, rk, rv,
+        s, n_tokens, hq, hkv, eps_f,
+        q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+        oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+        cos_sb, cos_ss, sin_sb, sin_ss,
+        HAS_KV=has_kv, K_EQ_V=k_eq_v, STORE_RSTD=store_rstd,
+        HALF_DIM=head_dim // 2, HEAD_DIM=head_dim, BLOCK_T=_FWD_TILED_BLOCK_T,
+        num_warps=_FWD_TILED_NUM_WARPS,
+    )  # fmt: skip
+    if can_direct:
+        _store_compiled(_qkv_norm_rope_fwd_tiled_kernel, dev_idx, _fwd_tiled_cache, key, ck)
+
+
+def _launch_fwd_1d(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    qw_in: torch.Tensor,
+    kw_in: torch.Tensor,
+    cos_in: torch.Tensor,
+    sin_in: torch.Tensor,
+    oq: torch.Tensor,
+    ok: torch.Tensor,
+    ov: torch.Tensor,
+    rq: torch.Tensor,
+    rk: torch.Tensor,
+    rv: torch.Tensor,
+    s: int,
+    n_tokens: int,
+    chunk_t: int,
+    hq: int,
+    hkv: int,
+    eps: float,
+    q_sb: int,
+    q_ss: int,
+    q_sh: int,
+    k_sb: int,
+    k_ss: int,
+    k_sh: int,
+    v_sb: int,
+    v_ss: int,
+    v_sh: int,
+    oq_sb: int,
+    oq_sh: int,
+    oq_ss: int,
+    ok_sb: int,
+    ok_sh: int,
+    ok_ss: int,
+    ov_sb: int,
+    ov_sh: int,
+    ov_ss: int,
+    cos_sb: int,
+    cos_ss: int,
+    sin_sb: int,
+    sin_ss: int,
+    *,
+    has_kv: bool,
+    k_eq_v: bool,
+    store_rstd: bool,
+    head_dim: int,
+    aligned: bool,
+    grid_t: int,
+    total_h: int,
+) -> None:
+    if grid_t <= 0 or total_h <= 0:
+        return
+    eps_f = float(eps)
+    num_warps = _num_warps_for_head_dim(head_dim)
+    ptr_or = (
+        q_in.data_ptr()
+        | k_in.data_ptr()
+        | v_in.data_ptr()
+        | qw_in.data_ptr()
+        | kw_in.data_ptr()
+        | cos_in.data_ptr()
+        | sin_in.data_ptr()
+        | oq.data_ptr()
+        | ok.data_ptr()
+        | ov.data_ptr()
+        | rq.data_ptr()
+        | rk.data_ptr()
+        | rv.data_ptr()
+    )
+    stride_or = (
+        q_sb
+        | q_ss
+        | q_sh
+        | k_sb
+        | k_ss
+        | k_sh
+        | v_sb
+        | v_ss
+        | v_sh
+        | oq_sb
+        | oq_sh
+        | oq_ss
+        | ok_sb
+        | ok_sh
+        | ok_ss
+        | ov_sb
+        | ov_sh
+        | ov_ss
+        | cos_sb
+        | cos_ss
+        | sin_sb
+        | sin_ss
+    )
+    can_direct = (
+        (ptr_or & 15) == 0
+        and 0 <= stride_or <= _INT32_MAX
+        and n_tokens <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        dev_idx = q_in.get_device()
+        key = (
+            dev_idx,
+            q_in.dtype,
+            k_in.dtype,
+            qw_in.dtype,
+            kw_in.dtype,
+            cos_in.dtype,
+            sin_in.dtype,
+            oq.dtype,
+            has_kv,
+            k_eq_v,
+            store_rstd,
+            head_dim,
+            aligned,
+            num_warps,
+        )
+        entry = _lookup_compiled(_qkv_norm_rope_fwd_kernel, dev_idx, _fwd_1d_cache, key)
+        if entry is not None:
+            st = _cuda_stream_ptr(q_in.device, dev_idx)
+            entry[1](
+                grid_t, total_h, 1, st, entry[2], entry[3], None, None, None,
+                q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                oq, ok, ov, rq, rk, rv,
+                s, n_tokens, chunk_t, hq, hkv, eps_f,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                cos_sb, cos_ss, sin_sb, sin_ss,
+            )  # fmt: skip
+            return
+    ck = _qkv_norm_rope_fwd_kernel[(grid_t, total_h)](
+        q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+        oq, ok, ov, rq, rk, rv,
+        s, n_tokens, chunk_t, hq, hkv, eps_f,
+        q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+        oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+        cos_sb, cos_ss, sin_sb, sin_ss,
+        HAS_KV=has_kv, K_EQ_V=k_eq_v, STORE_RSTD=store_rstd,
+        HALF_DIM=head_dim // 2, HEAD_DIM=head_dim, ALIGNED=aligned,
+        num_warps=num_warps,
+    )  # fmt: skip
+    if can_direct:
+        _store_compiled(_qkv_norm_rope_fwd_kernel, dev_idx, _fwd_1d_cache, key, ck)
+
+
+def _launch_bwd(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_arg: torch.Tensor,
+    qw_in: torch.Tensor,
+    kw_in: torch.Tensor,
+    cos_in: torch.Tensor,
+    sin_in: torch.Tensor,
+    rq: torch.Tensor,
+    rk: torch.Tensor,
+    rv_arg: torch.Tensor,
+    dq_in: torch.Tensor,
+    dk_in: torch.Tensor,
+    dv_in: torch.Tensor,
+    dxq: torch.Tensor,
+    dxk: torch.Tensor,
+    dxv: torch.Tensor,
+    dwq_p: torch.Tensor,
+    dwk_p: torch.Tensor,
+    s: int,
+    n_tokens: int,
+    hq: int,
+    hkv: int,
+    q_sb: int,
+    q_ss: int,
+    q_sh: int,
+    k_sb: int,
+    k_ss: int,
+    k_sh: int,
+    v_sb: int,
+    v_ss: int,
+    v_sh: int,
+    dq_sb: int,
+    dq_sh: int,
+    dq_ss: int,
+    dk_sb: int,
+    dk_sh: int,
+    dk_ss: int,
+    dv_sb: int,
+    dv_sh: int,
+    dv_ss: int,
+    dxq_sb: int,
+    dxq_ss: int,
+    dxq_sh: int,
+    dxk_sb: int,
+    dxk_ss: int,
+    dxk_sh: int,
+    dxv_sb: int,
+    dxv_ss: int,
+    dxv_sh: int,
+    cos_sb: int,
+    cos_ss: int,
+    sin_sb: int,
+    sin_ss: int,
+    *,
+    has_kv: bool,
+    k_eq_v: bool,
+    needs_dxq: bool,
+    needs_dxk: bool,
+    needs_dxv: bool,
+    needs_dwq: bool,
+    needs_dwk: bool,
+    head_dim: int,
+    aligned: bool,
+    p_tok: int,
+    total_h: int,
+    dev_idx: int,
+    stream_ptr: int,
+) -> None:
+    if p_tok <= 0 or total_h <= 0:
+        return
+    num_warps = _num_warps_for_head_dim(head_dim)
+    ptr_or = (
+        q_in.data_ptr()
+        | k_in.data_ptr()
+        | v_arg.data_ptr()
+        | qw_in.data_ptr()
+        | kw_in.data_ptr()
+        | cos_in.data_ptr()
+        | sin_in.data_ptr()
+        | rq.data_ptr()
+        | rk.data_ptr()
+        | rv_arg.data_ptr()
+        | dq_in.data_ptr()
+        | dk_in.data_ptr()
+        | dv_in.data_ptr()
+        | dxq.data_ptr()
+        | dxk.data_ptr()
+        | dxv.data_ptr()
+        | dwq_p.data_ptr()
+        | dwk_p.data_ptr()
+    )
+    stride_or = (
+        q_sb
+        | q_ss
+        | q_sh
+        | k_sb
+        | k_ss
+        | k_sh
+        | v_sb
+        | v_ss
+        | v_sh
+        | dq_sb
+        | dq_sh
+        | dq_ss
+        | dk_sb
+        | dk_sh
+        | dk_ss
+        | dv_sb
+        | dv_sh
+        | dv_ss
+        | dxq_sb
+        | dxq_ss
+        | dxq_sh
+        | dxk_sb
+        | dxk_ss
+        | dxk_sh
+        | dxv_sb
+        | dxv_ss
+        | dxv_sh
+        | cos_sb
+        | cos_ss
+        | sin_sb
+        | sin_ss
+    )
+    can_direct = (
+        (ptr_or & 15) == 0
+        and 0 <= stride_or <= _INT32_MAX
+        and n_tokens <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        key = (
+            dev_idx,
+            q_in.dtype,
+            k_in.dtype,
+            qw_in.dtype,
+            kw_in.dtype,
+            cos_in.dtype,
+            sin_in.dtype,
+            dq_in.dtype,
+            dk_in.dtype,
+            dv_in.dtype,
+            rq.dtype,
+            has_kv,
+            k_eq_v,
+            needs_dxq,
+            needs_dxk,
+            needs_dxv,
+            needs_dwq,
+            needs_dwk,
+            head_dim,
+            aligned,
+            num_warps,
+        )
+        entry = _lookup_compiled(_qkv_norm_rope_bwd_kernel, dev_idx, _bwd_cache, key)
+        if entry is not None:
+            entry[1](
+                p_tok, total_h, 1, stream_ptr, entry[2], entry[3], None, None, None,
+                q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in,
+                rq, rk, rv_arg,
+                dq_in, dk_in, dv_in,
+                dxq, dxk, dxv,
+                dwq_p, dwk_p,
+                s, n_tokens, hq, hkv,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                dq_sb, dq_sh, dq_ss, dk_sb, dk_sh, dk_ss, dv_sb, dv_sh, dv_ss,
+                dxq_sb, dxq_ss, dxq_sh, dxk_sb, dxk_ss, dxk_sh, dxv_sb, dxv_ss, dxv_sh,
+                cos_sb, cos_ss, sin_sb, sin_ss,
+            )  # fmt: skip
+            return
+    ck = _qkv_norm_rope_bwd_kernel[(p_tok, total_h)](
+        q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in,
+        rq, rk, rv_arg,
+        dq_in, dk_in, dv_in,
+        dxq, dxk, dxv,
+        dwq_p, dwk_p,
+        s, n_tokens, hq, hkv,
+        q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+        dq_sb, dq_sh, dq_ss, dk_sb, dk_sh, dk_ss, dv_sb, dv_sh, dv_ss,
+        dxq_sb, dxq_ss, dxq_sh, dxk_sb, dxk_ss, dxk_sh, dxv_sb, dxv_ss, dxv_sh,
+        cos_sb, cos_ss, sin_sb, sin_ss,
+        HAS_KV=has_kv, K_EQ_V=k_eq_v,
+        NEEDS_DXQ=needs_dxq, NEEDS_DXK=needs_dxk, NEEDS_DXV=needs_dxv,
+        NEEDS_DWQ=needs_dwq, NEEDS_DWK=needs_dwk,
+        HALF_DIM=head_dim // 2, HEAD_DIM=head_dim, ALIGNED=aligned,
+        num_warps=num_warps,
+    )  # fmt: skip
+    if can_direct:
+        _store_compiled(_qkv_norm_rope_bwd_kernel, dev_idx, _bwd_cache, key, ck)
+
+
 class _FusedNormRoPE(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -754,48 +1368,45 @@ class _FusedNormRoPE(torch.autograd.Function):
         cos_in = _ensure_unit_last_stride(cos)
         sin_in = _ensure_unit_last_stride(sin)
         b, s, hq, d = q_in.shape
-        out_dtype = torch.promote_types(torch.promote_types(q_in.dtype, cos_in.dtype), sin_in.dtype)
+        qd = q_in.dtype
+        out_dtype = (
+            qd
+            if (cos_in.dtype == qd and sin_in.dtype == qd)
+            else torch.promote_types(torch.promote_types(qd, cos_in.dtype), sin_in.dtype)
+        )
         oq = torch.empty((b, hq, s, d), device=q_in.device, dtype=out_dtype)
         n_tokens = b * s
-        need_grad = any(ctx.needs_input_grad[:2])
+        need_grad = ctx.needs_input_grad[0] or ctx.needs_input_grad[1]
         rq = torch.empty((n_tokens, hq), device=q_in.device, dtype=torch.float32) if need_grad else oq
         if n_tokens > 0 and hq > 0:
-            cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
-            sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
+            q_sb, q_ss, q_sh, _ = q_in.stride()
+            oq_sb, oq_sh, oq_ss, _ = oq.stride()
+            cos_s0, cos_ss, _ = cos_in.stride()
+            sin_s0, sin_ss, _ = sin_in.stride()
+            cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+            sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
             if d <= _FWD_TILED_MAX_HEAD_DIM:
-                _qkv_norm_rope_fwd_tiled_kernel[(triton.cdiv(n_tokens, _FWD_TILED_BLOCK_T), hq)](
+                _launch_fwd_tiled(
                     q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
                     oq, oq, oq, rq, rq, rq,
                     s, n_tokens, hq, 0, eps,
-                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                    0, 0, 0,
-                    0, 0, 0,
-                    oq.stride(0), oq.stride(1), oq.stride(2),
-                    0, 0, 0,
-                    0, 0, 0,
-                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                    HAS_KV=False, K_EQ_V=False, STORE_RSTD=need_grad,
-                    HALF_DIM=d // 2, HEAD_DIM=d, BLOCK_T=_FWD_TILED_BLOCK_T,
-                    num_warps=_FWD_TILED_NUM_WARPS,
+                    q_sb, q_ss, q_sh, 0, 0, 0, 0, 0, 0,
+                    oq_sb, oq_sh, oq_ss, 0, 0, 0, 0, 0, 0,
+                    cos_sb, cos_ss, sin_sb, sin_ss,
+                    has_kv=False, k_eq_v=False, store_rstd=need_grad, head_dim=d, total_h=hq,
                 )  # fmt: skip
             else:
                 aligned = _is_vec_aligned(q_in, oq, cos_in, sin_in)
-                dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
-                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, hq, dev_idx)
-                _qkv_norm_rope_fwd_kernel[(grid_t, hq)](
+                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, hq, q_in.get_device())
+                _launch_fwd_1d(
                     q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
                     oq, oq, oq, rq, rq, rq,
                     s, n_tokens, chunk_t, hq, 0, eps,
-                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                    0, 0, 0,
-                    0, 0, 0,
-                    oq.stride(0), oq.stride(1), oq.stride(2),
-                    0, 0, 0,
-                    0, 0, 0,
-                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                    HAS_KV=False, K_EQ_V=False, STORE_RSTD=need_grad,
-                    HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-                    num_warps=_num_warps_for_head_dim(d),
+                    q_sb, q_ss, q_sh, 0, 0, 0, 0, 0, 0,
+                    oq_sb, oq_sh, oq_ss, 0, 0, 0, 0, 0, 0,
+                    cos_sb, cos_ss, sin_sb, sin_ss,
+                    has_kv=False, k_eq_v=False, store_rstd=need_grad, head_dim=d,
+                    aligned=aligned, grid_t=grid_t, total_h=hq,
                 )  # fmt: skip
         if need_grad:
             ctx.set_materialize_grads(False)
@@ -805,7 +1416,7 @@ class _FusedNormRoPE(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None):
-        needs_dxq, needs_dwq = ctx.needs_input_grad[:2]
+        needs_dxq, needs_dwq = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if grad_q is None or not (needs_dxq or needs_dwq):
             return None, None, None, None, None
         q_in, qw_in, cos_in, sin_in, rq = ctx.saved_tensors
@@ -817,34 +1428,34 @@ class _FusedNormRoPE(torch.autograd.Function):
             return dxq, dwq, None, None, None
         dq_in = _ensure_unit_last_stride(grad_q)
         dxq = torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype) if needs_dxq else q_in
-        dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+        dev_idx = q_in.get_device()
+        stream_ptr = _cuda_stream_ptr(q_in.device, dev_idx)
         p_tok = _bwd_p_tok(n_tokens, hq, dev_idx)
-        dwq_p = torch.empty((hq * p_tok, d), device=q_in.device, dtype=torch.float32) if needs_dwq else dxq
-        cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
-        sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
+        dwq_p = _stream_dw_scratch(q_in.device, dev_idx, stream_ptr, 0, hq * p_tok, d) if needs_dwq else dxq
+        q_sb, q_ss, q_sh, _ = q_in.stride()
+        dq_sb, dq_sh, dq_ss, _ = dq_in.stride()
+        dxq_sb, dxq_ss, dxq_sh, _ = dxq.stride()
+        cos_s0, cos_ss, _ = cos_in.stride()
+        sin_s0, sin_ss, _ = sin_in.stride()
+        cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+        sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
         aligned = _is_vec_aligned(q_in, dq_in, dxq, cos_in, sin_in)
-        _qkv_norm_rope_bwd_kernel[(p_tok, hq)](
+        _launch_bwd(
             q_in, q_in, q_in, qw_in, qw_in, cos_in, sin_in,
             rq, rq, rq,
             dq_in, dq_in, dq_in,
             dxq, dxq, dxq,
             dwq_p, dwq_p,
             s, n_tokens, hq, 0,
-            q_in.stride(0), q_in.stride(1), q_in.stride(2),
-            0, 0, 0,
-            0, 0, 0,
-            dq_in.stride(0), dq_in.stride(1), dq_in.stride(2),
-            0, 0, 0,
-            0, 0, 0,
-            dxq.stride(0), dxq.stride(1), dxq.stride(2),
-            0, 0, 0,
-            0, 0, 0,
-            cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-            HAS_KV=False, K_EQ_V=False,
-            NEEDS_DXQ=needs_dxq, NEEDS_DXK=False, NEEDS_DXV=False,
-            NEEDS_DWQ=needs_dwq, NEEDS_DWK=False,
-            HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-            num_warps=_num_warps_for_head_dim(d),
+            q_sb, q_ss, q_sh, 0, 0, 0, 0, 0, 0,
+            dq_sb, dq_sh, dq_ss, 0, 0, 0, 0, 0, 0,
+            dxq_sb, dxq_ss, dxq_sh, 0, 0, 0, 0, 0, 0,
+            cos_sb, cos_ss, sin_sb, sin_ss,
+            has_kv=False, k_eq_v=False,
+            needs_dxq=needs_dxq, needs_dxk=False, needs_dxv=False,
+            needs_dwq=needs_dwq, needs_dwk=False,
+            head_dim=d, aligned=aligned, p_tok=p_tok, total_h=hq,
+            dev_idx=dev_idx, stream_ptr=stream_ptr,
         )  # fmt: skip
         dwq = dwq_p.sum(dim=0).to(qw_in.dtype) if needs_dwq else None
         return (dxq if needs_dxq else None), dwq, None, None, None
@@ -875,56 +1486,61 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
         b, s, hq, d = q_in.shape
         hkv = k_in.shape[2]
         n_tokens = b * s
-        out_dtype = torch.promote_types(torch.promote_types(q_in.dtype, cos_in.dtype), sin_in.dtype)
-        oq = torch.empty((b, hq, s, d), device=q_in.device, dtype=out_dtype)
-        ok = torch.empty((b, hkv, s, d), device=k_in.device, dtype=out_dtype)
-        ov = torch.empty((b, hkv, s, d), device=k_in.device, dtype=k_in.dtype)
-
-        need_grad = any(ctx.needs_input_grad[:5])
-        rq = torch.empty((n_tokens, hq), device=q_in.device, dtype=torch.float32) if need_grad else oq
-        rk = torch.empty((n_tokens, hkv), device=k_in.device, dtype=torch.float32) if need_grad else ok
-        rv = (
-            torch.empty((n_tokens, hkv), device=k_in.device, dtype=torch.float32) if (need_grad and not k_eq_v) else ov
+        qd = q_in.dtype
+        out_dtype = (
+            qd
+            if (cos_in.dtype == qd and sin_in.dtype == qd)
+            else torch.promote_types(torch.promote_types(qd, cos_in.dtype), sin_in.dtype)
         )
+        dev = q_in.device
+        oq = torch.empty((b, hq, s, d), device=dev, dtype=out_dtype)
+        ok = torch.empty((b, hkv, s, d), device=dev, dtype=out_dtype)
+        ov = torch.empty((b, hkv, s, d), device=dev, dtype=k_in.dtype)
+
+        nig = ctx.needs_input_grad
+        need_grad = nig[0] or nig[1] or nig[2] or nig[3] or nig[4]
+        rq = torch.empty((n_tokens, hq), device=dev, dtype=torch.float32) if need_grad else oq
+        rk = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if need_grad else ok
+        rv = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if (need_grad and not k_eq_v) else ov
 
         total_h = hq + hkv + (0 if k_eq_v else hkv)
         if n_tokens > 0 and total_h > 0:
-            cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
-            sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
+            q_sb, q_ss, q_sh, _ = q_in.stride()
+            k_sb, k_ss, k_sh, _ = k_in.stride()
+            v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_in.stride()[:3]
+            oq_sb, oq_sh, oq_ss, _ = oq.stride()
+            ok_sb, ok_sh, ok_ss, _ = ok.stride()
+            ov_sb, ov_sh, ov_ss, _ = ov.stride()
+            cos_s0, cos_ss, _ = cos_in.stride()
+            sin_s0, sin_ss, _ = sin_in.stride()
+            cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+            sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
             if d <= _FWD_TILED_MAX_HEAD_DIM:
-                _qkv_norm_rope_fwd_tiled_kernel[(triton.cdiv(n_tokens, _FWD_TILED_BLOCK_T), total_h)](
+                _launch_fwd_tiled(
                     q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
                     oq, ok, ov, rq, rk, rv,
                     s, n_tokens, hq, hkv, eps,
-                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                    k_in.stride(0), k_in.stride(1), k_in.stride(2),
-                    v_in.stride(0), v_in.stride(1), v_in.stride(2),
-                    oq.stride(0), oq.stride(1), oq.stride(2),
-                    ok.stride(0), ok.stride(1), ok.stride(2),
-                    ov.stride(0), ov.stride(1), ov.stride(2),
-                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                    HAS_KV=True, K_EQ_V=k_eq_v, STORE_RSTD=need_grad,
-                    HALF_DIM=d // 2, HEAD_DIM=d, BLOCK_T=_FWD_TILED_BLOCK_T,
-                    num_warps=_FWD_TILED_NUM_WARPS,
+                    q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                    oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                    cos_sb, cos_ss, sin_sb, sin_ss,
+                    has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d, total_h=total_h,
                 )  # fmt: skip
             else:
-                aligned = _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
-                dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
-                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, dev_idx)
-                _qkv_norm_rope_fwd_kernel[(grid_t, total_h)](
+                aligned = (
+                    _is_vec_aligned(q_in, k_in, oq, ok, ov, cos_in, sin_in)
+                    if k_eq_v
+                    else _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
+                )
+                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, q_in.get_device())
+                _launch_fwd_1d(
                     q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
                     oq, ok, ov, rq, rk, rv,
                     s, n_tokens, chunk_t, hq, hkv, eps,
-                    q_in.stride(0), q_in.stride(1), q_in.stride(2),
-                    k_in.stride(0), k_in.stride(1), k_in.stride(2),
-                    v_in.stride(0), v_in.stride(1), v_in.stride(2),
-                    oq.stride(0), oq.stride(1), oq.stride(2),
-                    ok.stride(0), ok.stride(1), ok.stride(2),
-                    ov.stride(0), ov.stride(1), ov.stride(2),
-                    cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-                    HAS_KV=True, K_EQ_V=k_eq_v, STORE_RSTD=need_grad,
-                    HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-                    num_warps=_num_warps_for_head_dim(d),
+                    q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                    oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                    cos_sb, cos_ss, sin_sb, sin_ss,
+                    has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d,
+                    aligned=aligned, grid_t=grid_t, total_h=total_h,
                 )  # fmt: skip
         if need_grad:
             ctx.set_materialize_grads(False)
@@ -949,11 +1565,12 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
         q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in, rq, rk, rv = ctx.saved_tensors
         k_eq_v = ctx.k_eq_v
-        needs_dxq = ctx.needs_input_grad[0] and grad_q is not None
-        needs_dwq = ctx.needs_input_grad[3] and grad_q is not None
-        needs_dxk = ctx.needs_input_grad[1] and (grad_k is not None or (k_eq_v and grad_v is not None))
-        needs_dwk = ctx.needs_input_grad[4] and grad_k is not None
-        needs_dxv = (not k_eq_v) and ctx.needs_input_grad[2] and grad_v is not None
+        nig = ctx.needs_input_grad
+        needs_dxq = nig[0] and grad_q is not None
+        needs_dwq = nig[3] and grad_q is not None
+        needs_dxk = nig[1] and (grad_k is not None or (k_eq_v and grad_v is not None))
+        needs_dwk = nig[4] and grad_k is not None
+        needs_dxv = (not k_eq_v) and nig[2] and grad_v is not None
 
         if not (needs_dxq or needs_dwq or needs_dxk or needs_dwk or needs_dxv):
             return None, None, None, None, None, None, None, None
@@ -973,61 +1590,73 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
                 None,
             )
 
+        dev = q_in.device
         # In real attention backward all three gradients are present; materialize zeros only for partial synthetic calls.
         dq_in = (
             _ensure_unit_last_stride(grad_q)
             if grad_q is not None
-            else torch.zeros((b, hq, s, d), device=q_in.device, dtype=ctx.out_dtype)
+            else torch.zeros((b, hq, s, d), device=dev, dtype=ctx.out_dtype)
         )
         dk_in = (
             _ensure_unit_last_stride(grad_k)
             if grad_k is not None
-            else torch.zeros((b, hkv, s, d), device=k_in.device, dtype=ctx.out_dtype)
+            else torch.zeros((b, hkv, s, d), device=dev, dtype=ctx.out_dtype)
         )
         dv_in = (
             _ensure_unit_last_stride(grad_v)
             if grad_v is not None
-            else torch.zeros((b, hkv, s, d), device=k_in.device, dtype=k_in.dtype)
+            else torch.zeros((b, hkv, s, d), device=dev, dtype=k_in.dtype)
         )
 
         total_h = hq + hkv + (0 if k_eq_v else hkv)
-        dev_idx = q_in.device.index if q_in.device.index is not None else torch.cuda.current_device()
+        dev_idx = q_in.get_device()
+        stream_ptr = _cuda_stream_ptr(dev, dev_idx)
         p_tok = _bwd_p_tok(n_tokens, total_h, dev_idx)
 
-        dxq = torch.empty(q_in.shape, device=q_in.device, dtype=q_in.dtype) if needs_dxq else q_in
-        dxk = torch.empty(k_in.shape, device=k_in.device, dtype=k_in.dtype) if needs_dxk else k_in
+        dxq = torch.empty(q_in.shape, device=dev, dtype=q_in.dtype) if needs_dxq else q_in
+        dxk = torch.empty(k_in.shape, device=dev, dtype=k_in.dtype) if needs_dxk else k_in
         v_arg = k_in if k_eq_v else v_in
         rv_arg = rk if k_eq_v else rv
-        dxv = dxk if k_eq_v else (torch.empty(v_in.shape, device=v_in.device, dtype=v_in.dtype) if needs_dxv else v_in)
+        dxv = dxk if k_eq_v else (torch.empty(v_in.shape, device=dev, dtype=v_in.dtype) if needs_dxv else v_in)
 
-        dwq_p = torch.empty((hq * p_tok, d), device=q_in.device, dtype=torch.float32) if needs_dwq else dxq
-        dwk_p = torch.empty((hkv * p_tok, d), device=k_in.device, dtype=torch.float32) if needs_dwk else dxk
-        cos_sb = 0 if cos_in.shape[0] == 1 else cos_in.stride(0)
-        sin_sb = 0 if sin_in.shape[0] == 1 else sin_in.stride(0)
-        aligned = _is_vec_aligned(q_in, k_in, v_arg, dq_in, dk_in, dv_in, dxq, dxk, dxv, cos_in, sin_in)
+        dwq_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 0, hq * p_tok, d) if needs_dwq else dxq
+        dwk_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 1, hkv * p_tok, d) if needs_dwk else dxk
 
-        _qkv_norm_rope_bwd_kernel[(p_tok, total_h)](
+        q_sb, q_ss, q_sh, _ = q_in.stride()
+        k_sb, k_ss, k_sh, _ = k_in.stride()
+        v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_arg.stride()[:3]
+        dq_sb, dq_sh, dq_ss, _ = dq_in.stride()
+        dk_sb, dk_sh, dk_ss, _ = dk_in.stride()
+        dv_sb, dv_sh, dv_ss, _ = dv_in.stride()
+        dxq_sb, dxq_ss, dxq_sh, _ = dxq.stride()
+        dxk_sb, dxk_ss, dxk_sh, _ = dxk.stride()
+        dxv_sb, dxv_ss, dxv_sh = (dxk_sb, dxk_ss, dxk_sh) if k_eq_v else dxv.stride()[:3]
+        cos_s0, cos_ss, _ = cos_in.stride()
+        sin_s0, sin_ss, _ = sin_in.stride()
+        cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+        sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
+        aligned = (
+            _is_vec_aligned(q_in, k_in, dq_in, dk_in, dv_in, dxq, dxk, cos_in, sin_in)
+            if k_eq_v
+            else _is_vec_aligned(q_in, k_in, v_arg, dq_in, dk_in, dv_in, dxq, dxk, dxv, cos_in, sin_in)
+        )
+
+        _launch_bwd(
             q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in,
             rq, rk, rv_arg,
             dq_in, dk_in, dv_in,
             dxq, dxk, dxv,
             dwq_p, dwk_p,
             s, n_tokens, hq, hkv,
-            q_in.stride(0), q_in.stride(1), q_in.stride(2),
-            k_in.stride(0), k_in.stride(1), k_in.stride(2),
-            v_arg.stride(0), v_arg.stride(1), v_arg.stride(2),
-            dq_in.stride(0), dq_in.stride(1), dq_in.stride(2),
-            dk_in.stride(0), dk_in.stride(1), dk_in.stride(2),
-            dv_in.stride(0), dv_in.stride(1), dv_in.stride(2),
-            dxq.stride(0), dxq.stride(1), dxq.stride(2),
-            dxk.stride(0), dxk.stride(1), dxk.stride(2),
-            dxv.stride(0), dxv.stride(1), dxv.stride(2),
-            cos_sb, cos_in.stride(1), sin_sb, sin_in.stride(1),
-            HAS_KV=True, K_EQ_V=k_eq_v,
-            NEEDS_DXQ=needs_dxq, NEEDS_DXK=needs_dxk, NEEDS_DXV=needs_dxv,
-            NEEDS_DWQ=needs_dwq, NEEDS_DWK=needs_dwk,
-            HALF_DIM=d // 2, HEAD_DIM=d, ALIGNED=aligned,
-            num_warps=_num_warps_for_head_dim(d),
+            q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+            dq_sb, dq_sh, dq_ss, dk_sb, dk_sh, dk_ss, dv_sb, dv_sh, dv_ss,
+            dxq_sb, dxq_ss, dxq_sh, dxk_sb, dxk_ss, dxk_sh, dxv_sb, dxv_ss, dxv_sh,
+            cos_sb, cos_ss, sin_sb, sin_ss,
+            has_kv=True, k_eq_v=k_eq_v,
+            needs_dxq=needs_dxq, needs_dxk=needs_dxk, needs_dxv=needs_dxv,
+            needs_dwq=needs_dwq, needs_dwk=needs_dwk,
+            head_dim=d, aligned=aligned, p_tok=p_tok, total_h=total_h,
+            dev_idx=dev_idx, stream_ptr=stream_ptr,
         )  # fmt: skip
 
         dwq = dwq_p.sum(dim=0).to(qw_in.dtype) if needs_dwq else None
