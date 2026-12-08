@@ -11,14 +11,16 @@ from transformers import modeling_flash_attention_utils as flash_utils
 
 _FLASH_ENTRY_POINTS = ("flash_attn_func", "flash_attn_varlen_func")
 # Per label, where its kernel's entry points live.
-_ENTRY_POINTS = {
-    "flash_attention_4": ("flash_attn.cute", _FLASH_ENTRY_POINTS),
-    "flash_attention_3": ("flash_attn_interface", _FLASH_ENTRY_POINTS),
-    "flash_attention_2": ("flash_attn", _FLASH_ENTRY_POINTS),
-    "sdpa": ("torch.nn.functional", ("scaled_dot_product_attention",)),
-    "sdpa_flex_sliding": ("halo.models.attention.sdpa_flex_sliding", ("_block_sparse_attention",)),
-    "qsa_block_sparse": ("halo.models.families.qwen4_exp.sparse_attention", ("block_sparse_attention",)),
-}
+_ENTRY_POINTS = (
+    ("flash_attention_4", "flash_attn.cute", _FLASH_ENTRY_POINTS),
+    ("flash_attention_3", "flash_attn_interface", _FLASH_ENTRY_POINTS),
+    # Halo's direct FA3 path calls FA3's C++ ops past flash_attn_interface's entry points.
+    ("flash_attention_3", "halo.models.attention.fa3_direct", ("_fa3_forward",)),
+    ("flash_attention_2", "flash_attn", _FLASH_ENTRY_POINTS),
+    ("sdpa", "torch.nn.functional", ("scaled_dot_product_attention",)),
+    ("sdpa_flex_sliding", "halo.models.attention.sdpa_flex_sliding", ("_block_sparse_attention",)),
+    ("qsa_block_sparse", "halo.models.families.qwen4_exp.sparse_attention", ("block_sparse_attention",)),
+)
 
 
 def _counted(fn, label: str, calls: Counter):
@@ -35,7 +37,7 @@ def kernel_calls() -> Iterator[Counter]:
     """Calls per label over the body. transformers re-imports the flash entry points on its next call, either side."""
     calls: Counter = Counter()
     originals = []
-    for label, (module_name, names) in _ENTRY_POINTS.items():
+    for label, module_name, names in _ENTRY_POINTS:
         try:
             module = importlib.import_module(module_name)
         except ImportError:  # An image carries the flash builds of its GPU generation.
