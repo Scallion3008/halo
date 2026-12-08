@@ -1,7 +1,9 @@
 """Peeling framework, toolkit and PEFT wrappers off a live model, and respelling wrapped names as hub-model ones."""
 
+import weakref
+
 import torch
-from accelerate.utils import extract_model_from_parallel, is_peft_model
+from accelerate.utils import extract_model_from_parallel
 from peft import PeftModel
 
 # The levels a ``PeftModel`` and ``UlyssesModel`` insert above the base model, in live names and saved adapter keys.
@@ -10,11 +12,24 @@ _CP_WRAPPER_MODULE_LEVEL = "model."
 # The attribute a Ulysses attention wrapper keeps the module it replaced under: a level the hub tree lacks.
 CP_ATTENTION_INNER_ATTR = "original_attention"
 
+# Each wrapper's inner module, held weakly on both sides: a model that is its own inner module would otherwise keep
+# itself alive.
+_framework_inner: "weakref.WeakKeyDictionary[torch.nn.Module, weakref.ref[torch.nn.Module]]" = (
+    weakref.WeakKeyDictionary()
+)
+
 
 def unwrap_framework_wrappers(model: torch.nn.Module) -> torch.nn.Module:
     """An ``OptimizedModule`` names its parameters ``_orig_mod.*``, so a state dict through it writes a checkpoint
     ``from_pretrained`` and vLLM read zero tensors from; hence ``keep_torch_compile=False``."""
-    return extract_model_from_parallel(model, recursive=True, keep_torch_compile=False)
+    # accelerate probes for optional packages through package metadata on every call, a filesystem walk a per-step
+    # caller pays for; a wrapper's inner module never changes, so one walk per model answers every later call.
+    cached = _framework_inner.get(model)
+    inner = cached() if cached is not None else None
+    if inner is None:
+        inner = extract_model_from_parallel(model, recursive=True, keep_torch_compile=False)
+        _framework_inner[model] = weakref.ref(inner)
+    return inner
 
 
 def unwrap_toolkit_wrappers(model: torch.nn.Module) -> torch.nn.Module:
@@ -33,7 +48,7 @@ def base_transformers_model(model: torch.nn.Module) -> torch.nn.Module:
     """Under every wrapper, PEFT included. A wrapper answers ``.model`` with what it wraps, so the same name read off
     the wrapper lands one level above the plain tree's."""
     base = unwrap_toolkit_wrappers(model)
-    return unwrap_toolkit_wrappers(base.get_base_model()) if is_peft_model(base) else base
+    return unwrap_toolkit_wrappers(base.get_base_model()) if isinstance(base, PeftModel) else base
 
 
 def plain_module_name(name: str) -> str:

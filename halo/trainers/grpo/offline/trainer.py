@@ -51,6 +51,7 @@ from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_p
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
 from halo.models.families.qwen3 import install_qwen3_qk_norm_rope
 from halo.models.introspection.context_window import is_bounded_length
+from halo.models.introspection.unwrapping import unwrap_framework_wrappers
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -571,7 +572,7 @@ class OfflineGRPOTrainer(
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
-            unwrapped = self.accelerator.unwrap_model(model)
+            unwrapped = unwrap_framework_wrappers(model)
             if self._can_pack_full_logits(unwrapped, input_ids.size(0)):
                 return self._packed_full_logits_logps(unwrapped, input_ids, attention_mask, logits_to_keep)
             if self._sdpa_upgradable:
