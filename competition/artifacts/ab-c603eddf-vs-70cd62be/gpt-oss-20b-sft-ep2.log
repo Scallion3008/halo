@@ -1,0 +1,98 @@
+WARNING: Environment variable TMPDIR already has value [/ls/tmp], will not forward new value [/var/tmp/pbs.753344.hopper-m-02] from parent process environment
+[compare] scratch root /ls/ref (from --root)
+[compare] gpt-oss-20b-sft-ep2: 72 measured launches, up to 36 largest-batch probes and 2 discarded warm-up launches, each a model load and 25 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x1
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 2 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x2
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 4 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x4
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x8
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 16 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x16
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 12 base in /out/gpt-oss-20b-sft-ep2/max-batch/1024x12
+[compare] seq 1k, batch max: the base fits batch 8
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x1
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 2 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x2
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 4 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x4
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 8 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x8
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x6
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 7 base in /out/gpt-oss-20b-sft-ep2/max-batch/2048x7
+[compare] seq 2k, batch max: the base fits batch 6
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/4096x1
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 base in /out/gpt-oss-20b-sft-ep2/max-batch/4096x2
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 4 base in /out/gpt-oss-20b-sft-ep2/max-batch/4096x4
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 3 base in /out/gpt-oss-20b-sft-ep2/max-batch/4096x3
+[compare] seq 4k, batch max: the base fits batch 2
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/8192x1
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 2 base in /out/gpt-oss-20b-sft-ep2/max-batch/8192x2
+[compare] seq 8k, batch max: the base fits batch 1
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/16384x1
+[compare] seq 16k, batch max: the base fits batch - (not even 1)
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 base in /out/gpt-oss-20b-sft-ep2/max-batch/32768x1
+[compare] seq 32k, batch max: the base fits batch - (not even 1)
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 head in /out/gpt-oss-20b-sft-ep2/1024x1/warm-up-head
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 base in /out/gpt-oss-20b-sft-ep2/1024x1/warm-up-base
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 base in /out/gpt-oss-20b-sft-ep2/1024x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 head in /out/gpt-oss-20b-sft-ep2/1024x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 head in /out/gpt-oss-20b-sft-ep2/1024x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 base in /out/gpt-oss-20b-sft-ep2/1024x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 base in /out/gpt-oss-20b-sft-ep2/1024x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 1 head in /out/gpt-oss-20b-sft-ep2/1024x1/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 head in /out/gpt-oss-20b-sft-ep2/1024x8/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 base in /out/gpt-oss-20b-sft-ep2/1024x8/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 base in /out/gpt-oss-20b-sft-ep2/1024x8/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 head in /out/gpt-oss-20b-sft-ep2/1024x8/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 head in /out/gpt-oss-20b-sft-ep2/1024x8/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 1k, batch 8 base in /out/gpt-oss-20b-sft-ep2/1024x8/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 base in /out/gpt-oss-20b-sft-ep2/2048x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 head in /out/gpt-oss-20b-sft-ep2/2048x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 head in /out/gpt-oss-20b-sft-ep2/2048x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 base in /out/gpt-oss-20b-sft-ep2/2048x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 base in /out/gpt-oss-20b-sft-ep2/2048x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 1 head in /out/gpt-oss-20b-sft-ep2/2048x1/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 head in /out/gpt-oss-20b-sft-ep2/2048x6/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 base in /out/gpt-oss-20b-sft-ep2/2048x6/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 base in /out/gpt-oss-20b-sft-ep2/2048x6/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 head in /out/gpt-oss-20b-sft-ep2/2048x6/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 head in /out/gpt-oss-20b-sft-ep2/2048x6/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 2k, batch 6 base in /out/gpt-oss-20b-sft-ep2/2048x6/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 base in /out/gpt-oss-20b-sft-ep2/4096x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 head in /out/gpt-oss-20b-sft-ep2/4096x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 head in /out/gpt-oss-20b-sft-ep2/4096x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 base in /out/gpt-oss-20b-sft-ep2/4096x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 base in /out/gpt-oss-20b-sft-ep2/4096x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 1 head in /out/gpt-oss-20b-sft-ep2/4096x1/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 head in /out/gpt-oss-20b-sft-ep2/4096x2/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 base in /out/gpt-oss-20b-sft-ep2/4096x2/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 base in /out/gpt-oss-20b-sft-ep2/4096x2/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 head in /out/gpt-oss-20b-sft-ep2/4096x2/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 head in /out/gpt-oss-20b-sft-ep2/4096x2/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 4k, batch 2 base in /out/gpt-oss-20b-sft-ep2/4096x2/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 base in /out/gpt-oss-20b-sft-ep2/8192x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 head in /out/gpt-oss-20b-sft-ep2/8192x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 head in /out/gpt-oss-20b-sft-ep2/8192x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 base in /out/gpt-oss-20b-sft-ep2/8192x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 base in /out/gpt-oss-20b-sft-ep2/8192x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 8k, batch 1 head in /out/gpt-oss-20b-sft-ep2/8192x1/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 head in /out/gpt-oss-20b-sft-ep2/16384x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 base in /out/gpt-oss-20b-sft-ep2/16384x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 base in /out/gpt-oss-20b-sft-ep2/16384x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 head in /out/gpt-oss-20b-sft-ep2/16384x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 head in /out/gpt-oss-20b-sft-ep2/16384x1/head-3
+[compare] gpt-oss-20b-sft-ep2 seq 16k, batch 1 base in /out/gpt-oss-20b-sft-ep2/16384x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 base in /out/gpt-oss-20b-sft-ep2/32768x1/base-1
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 head in /out/gpt-oss-20b-sft-ep2/32768x1/head-1
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 head in /out/gpt-oss-20b-sft-ep2/32768x1/head-2
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 base in /out/gpt-oss-20b-sft-ep2/32768x1/base-2
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 base in /out/gpt-oss-20b-sft-ep2/32768x1/base-3
+[compare] gpt-oss-20b-sft-ep2 seq 32k, batch 1 head in /out/gpt-oss-20b-sft-ep2/32768x1/head-3
+gpt-oss-20b-sft-ep2: base 70cd62be9e92, head c603eddfd450
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    4,516.1             5,128.1    1.136      82.0      81.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 1k, batch 8                   14,353.1            17,316.9    1.206     100.6      98.7  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 1                    8,215.8             9,847.7    1.199      82.0      81.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 6                   15,069.7            18,260.6    1.212     119.7     117.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 1                   11,464.4            13,638.8    1.190      82.0      81.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 2                   13,921.3            16,550.1    1.189     100.6      99.1  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 1                   13,350.7            15,749.4    1.180     100.6      99.3  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                         -                   -        -         -         -  does not fit on base and head
+seq 32k, batch 1                         -                   -        -         -         -  does not fit on base and head
+gain (geometric mean over 7 of 9 points): 1.187 (+18.7%, 7 points outside noise)
+[compare] wrote /out/gpt-oss-20b-sft-ep2/result.json

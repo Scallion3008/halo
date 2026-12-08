@@ -17,9 +17,10 @@ update this file in the same commit as the manifest, and state no number here th
 
 Eleven changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopper.
 
-- The expert FFN of a receive of 12,288 rows or more runs as QuACK varlen GEMMs whose epilogues add the expert biases,
-  apply the clamped SwiGLU and, in the backward, its gradient (`halo/kernels/gptoss_expert_ffn.py`). The bias gathers,
-  the activation pass and the gate/up split leave the step.
+- The expert FFN of every bf16 receive runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the
+  clamped SwiGLU and, in the backward, its gradient (`halo/kernels/gptoss_expert_ffn.py`). The bias gathers, the
+  activation pass and the gate/up split leave the step. The epilogues round to bf16 where the unfused path does, so both
+  train the same model. A receive under 12,288 rows is padded to a multiple of 256, so QuACK reuses its launch plans.
 - AdamWBF16 launches up to 256 tensors per call on sm_90 and caps registers at 48, where 32 spilled
   (`halo/optimizers/adamw_bf16.py`): the shard step falls from 40.3 to 35.9 ms of GPU time.
 - The expert-gradient divide of a single EP group, a 19 GB pass every step, folds into AdamWBF16's deferred gradient
@@ -43,21 +44,21 @@ Eleven changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopp
 
 ## Result
 
-10,735.1 to 12,590.6 tokens/s per GPU, +17.28%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
+10,796.6 to 12,815.3 tokens/s per GPU, +18.70%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
 seed 42, 3 interleaved repeats per side against base 70cd62be. Every point is outside noise and passed every check.
 
 | Point | Base | This branch |
 |---|---|---|
-| seq 1k, batch 1 | 4,399.6 | 5,117.2 |
-| seq 1k, largest batch (8) | 14,296.8 | 17,116.7 |
-| seq 2k, batch 1 | 8,210.5 | 9,133.1 |
-| seq 2k, largest batch (6) | 14,991.8 | 18,038.2 |
-| seq 4k, batch 1 | 11,499.8 | 13,589.3 |
-| seq 4k, largest batch (2) | 13,885.4 | 16,423.4 |
-| seq 8k, batch 1 and largest batch (1) | 13,289.7 | 15,573.8 |
+| seq 1k, batch 1 | 4,516.1 | 5,128.1 |
+| seq 1k, largest batch (8) | 14,353.1 | 17,316.9 |
+| seq 2k, batch 1 | 8,215.8 | 9,847.7 |
+| seq 2k, largest batch (6) | 15,069.7 | 18,260.6 |
+| seq 4k, batch 1 | 11,464.4 | 13,638.8 |
+| seq 4k, largest batch (2) | 13,921.3 | 16,550.1 |
+| seq 8k, batch 1 and largest batch (1) | 13,350.7 | 15,749.4 |
 
 16k and 32k do not fit on two H200 for the base or this branch. The run's log, result and per-launch records are in
-`competition/artifacts/ab-fe178375-vs-70cd62be/`.
+`competition/artifacts/ab-c603eddf-vs-70cd62be/`.
 
 ## How to reproduce
 
@@ -75,15 +76,13 @@ Nothing beyond the libraries the Halo image already ships (QuACK, DeepEP).
 
 Measured only on 2x H200.
 
-The fused expert FFN takes receives of 12,288 rows or more, so the 1k batch-1 point and most of 2k batch 1 run the
-unfused path. Where it runs, it rounds once where the unfused path rounds after each GEMM and the
-bias add, so the step-1 loss differs slightly from the base's: 4.445747 against 4.454865 at 8k tokens, batch 1. Every check
-passed, and at 1k tokens, batch 1 the step-1 loss is bit-identical.
+The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at 5 of the 7 points and sits
+one fp32 ulp above it at 2k tokens, batch 1 and 4k tokens, batch 2.
 
-The V1 buffer is chosen only for a job that is one
-node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs; every other shape keeps V2, which was not re-measured.
-The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picked a batch it
-then fit in only 1 of 3 repeats, which fails that point for any branch.
+The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs;
+every other shape keeps V2, which was not re-measured.
+The kit's largest batch at 1k sits at the base's memory limit: in some runs the base's search picks batch 12, which the
+base then fits in only some repeats, and that fails the point for any branch.
 
 ## Acknowledgment
 
