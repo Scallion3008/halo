@@ -51,6 +51,7 @@ _RECOMPUTE_SORTED_MIN_BYTES = 256 * 1024 * 1024
 # High-memory GPUs (e.g. 268 GiB B300) hold 1 GiB/layer of sorted tokens comfortably and skip the backward gather.
 _LARGE_MEM_DEVICE_BYTES = 200 * 1024**3
 _LARGE_MEM_RECOMPUTE_SCALE = 4
+_NULL_CONTEXT = contextlib.nullcontext()
 
 _device_total_memory_bytes: dict[int, int] = {}
 
@@ -98,7 +99,8 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
 
         if packed:
             width = gate_or_gate_up.shape[-1] // 2
-            gate, up = gate_or_gate_up[:, :width], gate_or_gate_up[:, width:]
+            gate = gate_or_gate_up.narrow(1, 0, width)
+            up = gate_or_gate_up.narrow(1, width, width)
         else:
             assert up_or_none is not None
             gate, up = gate_or_gate_up, up_or_none
@@ -155,11 +157,14 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
 
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
-        g_raw = materialize_grouped_mm_grad(gather_rows(grad_out, sorted_token_idx))
+        g_raw = gather_rows(grad_out, sorted_token_idx)
+        if g_raw.stride(0) == 0 or g_raw.stride(1) == 0:
+            g_raw = materialize_grouped_mm_grad(g_raw)
 
         if ctx.packed:
             width = gate_or_gate_up.shape[-1] // 2
-            gate, up = gate_or_gate_up[:, :width], gate_or_gate_up[:, width:]
+            gate = gate_or_gate_up.narrow(1, 0, width)
+            up = gate_or_gate_up.narrow(1, width, width)
         else:
             gate, up = gate_or_gate_up, up_or_none
 
@@ -180,7 +185,8 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
         if needs_glu:
             if ctx.packed:
                 grad_gate = torch.empty_like(gate_or_gate_up)
-                dgate, dup = grad_gate[:, :width], grad_gate[:, width:]
+                dgate = grad_gate.narrow(1, 0, width)
+                dup = grad_gate.narrow(1, width, width)
             else:
                 dgate = torch.empty_like(gate)
                 dup = torch.empty_like(up)
@@ -493,9 +499,10 @@ class EPExpertComputeMixin:
         x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
 
         has_lora = bool(self._expert_adapters_enabled and self._expert_lora_attrs)
-        amp_ctx = torch.amp.autocast("cuda", dtype=output_dtype) if has_lora else contextlib.nullcontext()
+        amp_ctx = torch.amp.autocast("cuda", dtype=output_dtype) if has_lora else _NULL_CONTEXT
+        stores_fused_glu = self._stores_fused_glu
         with amp_ctx:
-            if self._stores_fused_glu:
+            if stores_fused_glu:
                 can_recompute = not (
                     has_lora and "gate_up_proj" in self._expert_lora_attrs
                 ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.gate_up_proj.requires_grad)
