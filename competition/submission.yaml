@@ -31,10 +31,10 @@ track: "opt-gpt-oss"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "gpt-oss-20b SFT at ep2 on H200: a fused QuACK expert FFN, a leaner optimizer step and fewer host stalls"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Eleven changes to the training step of gpt-oss-20b SFT with expert parallelism on Hopper. (1) The expert FFN of a receive of 12,288 rows or more runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the clamped SwiGLU and, in the backward, its gradient (halo/kernels/gptoss_expert_ffn.py): the bias gathers, the activation pass and the gate/up split leave the step. (2) AdamWBF16 (halo/optimizers/adamw_bf16.py) launches up to 256 tensors per call on sm_90 and caps registers at 48, where 32 spilled: the 2-GPU shard step falls from 40.3 to 35.9 ms of GPU time. (3) The expert-gradient divide of a single EP group, a 19 GB read-and-write pass every step, folds into AdamWBF16's deferred gradient scale as a per-tensor factor, and clipping scales the expert norms to match (halo/trainers/parallelism/grad_sync.py, grad_clipping.py); the divisor is a power of two, so the update is bit-identical. (4) The expert-bias gradient (halo/kernels/moe_permute.py) builds its one-hot token-major, which keeps cuBLAS off its unaligned kernel when a receive length is not a multiple of 8: 3.3x faster. (5) gpt-oss's LM head projects only the rows that carry a label under Liger's skip_logits (halo/model_loading/liger/), about 75% of the rows. (6) bf16 grouped GEMMs of 16K rows and more run on Hopper through QuACK's varlen GEMM (halo/kernels/grouped_mm.py), bit-identical to torch's grouped_mm and 6 to 18% faster at gpt-oss's expert shapes. (7) ep_buffer_backend auto runs a job that is one 2-GPU EP group on a Hopper GPU over DeepEP's V1 CUDA-IPC buffer at 96 SMs (halo/distributed/expert_parallel/deepep/backends.py); DeepEP's V2 buffer pads gpt-oss's hidden size 2880 to 3072 and runs on 22 SMs at ep2. Every other shape keeps V2. (8) The local grad norm reduces each gradient shard of 2^24 elements or more with its own vector_norm and the rest in one _foreach_norm (halo/trainers/parallelism/grad_clipping.py): 9.1 to 6.0 ms over one rank's 19.5 GiB of gradients on an H200. (9) The EP router and replicated-parameter gradients all-reduce in one bucket per dtype at the end of each backward, where each of 48 per step stalled the compute stream (halo/distributed/expert_parallel/moe_layer/grad_sync.py). (10) Under ZeRO-2 each FSDP2 group gathers the next one from its forward pre-hook, so a gather no longer runs alone after the EP dispatch has drained the device (halo/distributed/fsdp.py). (11) Two host lookups leave the optimizer step: the clip takes its FSDP shard group from the parameters it already holds instead of unwrapping the model, and the deferred-gradient sweep asks isinstance(param, DTensor) instead of building a DTensor alias per parameter through param.data (halo/trainers/parallelism/)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "70cd62be9e925056afac9b8fa005bb72573079f8"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure gpt-oss-20b-sft-ep2 --point 8192x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/gpt-oss-20b-sft-ep2.yaml"        # path of the configuration it uses, if any
+  gpus: 2           # GPUs it needs, 1 to 8, on one node
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,33 +68,78 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
-
-# ------------------------------------------------------------------------------------------------------------
-# 4. Optimization tracks                                                                         (opt-* only)
-# ------------------------------------------------------------------------------------------------------------
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 10735.1
+  value: 12590.6
+  conditions: 'reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.1728 (+17.28%):
+    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 16k, batch 1 does not fit on the base and head; seq 16k, largest batch that fits (1) does not fit on the base and
+    head; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base
+    and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak
+    allocated GiB, base/head: seq 1k, batch 1 82.0/81.9; seq 1k, largest batch that fits (8) 100.6/98.7; seq 2k, batch 1 82.0/81.9;
+    seq 2k, largest batch that fits (6) 119.7/117.4; seq 4k, batch 1 82.0/81.9; seq 4k, largest batch that fits (2) 100.6/99.0;
+    seq 8k, batch 1 100.6/99.3; seq 8k, largest batch that fits (1) 100.6/99.3; seq 16k, batch 1 -/-; seq 16k, largest batch
+    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end
+    of step 1, base/head: seq 1k, batch 1 29.6/30.5; seq 1k, largest batch that fits (8) 29.7/30.1; seq 2k, batch 1 29.4/29.9;
+    seq 2k, largest batch that fits (6) 30.0/29.9; seq 4k, batch 1 29.5/29.6; seq 4k, largest batch that fits (2) 29.9/29.8;
+    seq 8k, batch 1 30.0/30.4; seq 8k, largest batch that fits (1) 30.0/30.4; seq 16k, batch 1 -/-; seq 16k, largest batch
+    that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start
+    of the measured window, base/head: seq 1k, batch 1 30.5/31.3; seq 1k, largest batch that fits (8) 32.0/32.1; seq 2k, batch
+    1 30.4/30.8; seq 2k, largest batch that fits (6) 33.3/32.7; seq 4k, batch 1 30.9/30.9; seq 4k, largest batch that fits
+    (2) 32.3/31.8; seq 8k, batch 1 32.5/32.5; seq 8k, largest batch that fits (1) 32.5/32.5; seq 16k, batch 1 -/-; seq 16k,
+    largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm,
+    the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 144.0 (143.8 to 144.0)/143.9;
+    seq 1k, largest batch that fits (8) 83.6 (83.6 to 83.6)/85.1; seq 2k, batch 1 114.8 (114.7 to 114.9)/114.9; seq 2k, largest
+    batch that fits (6) 72.6 (72.6 to 72.6)/71.3; seq 4k, batch 1 94.1 (94.0 to 94.1)/95.8; seq 4k, largest batch that fits
+    (2) 78.2 (78.2 to 78.2)/77.5; seq 8k, batch 1 80.2 (80.2 to 80.2)/79.0; seq 8k, largest batch that fits (1) 80.2 (80.2
+    to 80.2)/79.0; seq 16k, batch 1 - (- to -)/-; seq 16k, largest batch that fits (1) - (- to -)/-; seq 32k, batch 1 - (-
+    to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest parameters
+    an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps matched
+    the first base repeat''s: seq 1k, batch 1 435/387, as the first base repeat; seq 1k, largest batch that fits (8) 435/387,
+    as the first base repeat; seq 2k, batch 1 435/387, as the first base repeat; seq 2k, largest batch that fits (6) 435/387,
+    as the first base repeat; seq 4k, batch 1 435/387, as the first base repeat; seq 4k, largest batch that fits (2) 435/387,
+    as the first base repeat; seq 8k, batch 1 435/387, as the first base repeat; seq 8k, largest batch that fits (1) 435/387,
+    as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 4399.6
+    value: 5117.2
+  - label: seq 1k, largest batch that fits (8)
+    baseline: 14296.8
+    value: 17116.7
+  - label: seq 2k, batch 1
+    baseline: 8210.5
+    value: 9133.1
+  - label: seq 2k, largest batch that fits (6)
+    baseline: 14991.8
+    value: 18038.2
+  - label: seq 4k, batch 1
+    baseline: 11499.8
+    value: 13589.3
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 13885.4
+    value: 16423.4
+  - label: seq 8k, batch 1
+    baseline: 13289.7
+    value: 15573.8
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 13289.7
+    value: 15573.8
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The reference row gpt-oss-20b-sft-ep2 fixes its data: UltraChat 200k, split train_sft, revision 8049631c405ae6576f93f445c6b8166f76f5505a."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,12 +200,12 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/ab-fe178375-vs-70cd62be/"]       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5"}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+notes: "Every change to a path in .github/sensitive-paths was approved by the participant after an account of its mechanism and reach: the DeepEP backend choice, the expert-divide fold, the fused FFN's EP-layer hooks (gpt_oss.py, compute.py, moe_permute.py), the clip and grad norm (grad_clipping.py), the deferred-sweep check (trainers/parallelism/grad_sync.py), the FSDP2 prefetch (fsdp.py) and the router-gradient bucketing (moe_layer/grad_sync.py). QuACK 0.6.4 ships in the public Hopper image, so nothing is installed."           # free form: anything else the judges should know
+limitations: "Measured only on 2x H200 (the gpt-oss-20b-sft-ep2 row). 16k and 32k tokens do not fit on two H200 for the base or for this branch, so the row scores 1k to 8k. The fused expert FFN takes receives of 12,288 rows or more; below that QuACK's per-shape host plans cost more than they save, so the 1k batch-1 point and most of 2k batch 1 run the unfused path. The fused FFN rounds once where the unfused path rounds after each GEMM and the bias add, so where it runs the step-1 loss differs slightly from the base's: 4.445747 against 4.454865 at 8k tokens, batch 1. Every check passed on every repeat, and at 1k tokens, batch 1 the step-1 loss is bit-identical. The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs; wider EP, several EP groups and other GPUs keep V2, and V1 was not measured there. The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picked a batch it then fit in only 1 of 3 repeats, which fails that point for any branch."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "openai/gpt-oss-20b"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep2"}  # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
