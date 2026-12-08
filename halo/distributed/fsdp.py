@@ -17,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
     FSDPMeshInfo,
     TrainingState,
     _cast_fp_tensor,
+    compiled_autograd_enabled,
     is_bw,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
@@ -43,10 +44,14 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Decoder layers per FSDP2 shard group under ZeRO-2; a group all-gathers and reduce-scatters once for all of them.
-# ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
-# prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
+# Decoder layers per FSDP2 shard group under ZeRO-2, at the least; a group all-gathers and reduce-scatters once for all
+# of them. ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group
+# and its prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+# A ZeRO-2 unit takes further layers while the parameters it shards fit this budget. Every group costs the host about
+# 2 ms a step in hooks, copies and collectives at any size, which decides a host-bound step of small layers (EP's
+# non-expert weights, a small dense model). Two layers of an 8B dense model already hold more.
+UNIT_MAX_BYTES = 640 * 2**20
 
 # The first two shard groups each ZeRO-2 root's forward gathers (its own, then the embedding backbone's), by root.
 _forward_heads: "weakref.WeakKeyDictionary[nn.Module, tuple[FSDPParamGroup, ...]]" = weakref.WeakKeyDictionary()
@@ -201,30 +206,41 @@ def _layer_units(
     left_out: list["IdentityParamSet"],
     layers_per_unit: int,
     calls: Sequence[int] | None = None,
+    max_bytes: int = 0,
 ) -> list[list[int]]:
-    """Indices of consecutive decoder layers, up to ``layers_per_unit`` per unit. A layer whose trainable dtype
-    (outside ``splits`` and ``left_out``) differs from its unit's opens the next, since FSDP2 asserts one per group, and
-    so does a layer called a different number of times per forward (``calls``, a looped model's loop bound): the unit's
-    hooks gather at its first layer and reduce after its last, which a layer called alone between them would skip."""
+    """Indices of consecutive decoder layers, ``layers_per_unit`` per unit and more while the parameters the unit shards
+    (outside ``splits`` and ``left_out``) fit ``max_bytes``. A layer whose trainable dtype differs from its unit's opens
+    the next, since FSDP2 asserts one per group, and so does a layer called a different number of times per forward
+    (``calls``, a looped model's loop bound): the unit's hooks gather at its first layer and reduce after its last,
+    which a layer called alone between them would skip."""
     units: list[list[int]] = []
     unit_dtypes: set[torch.dtype] = set()
+    unit_bytes = 0
     for index, layer in enumerate(layers):
         in_split = IdentityParamSet(p for module in splits[index] for p in module.parameters())
-        dtypes = {
-            p.dtype for p in layer.parameters() if p.requires_grad and p not in left_out[index] and p not in in_split
-        }
+        sharded = [p for p in layer.parameters() if p not in left_out[index] and p not in in_split]
+        dtypes = {p.dtype for p in sharded if p.requires_grad}
+        size = sum(p.numel() * p.element_size() for p in sharded)
         same_calls = calls is None or not units or calls[units[-1][0]] == calls[index]
-        if units and len(units[-1]) < layers_per_unit and len(unit_dtypes | dtypes) <= 1 and same_calls:
+        room = units and (len(units[-1]) < layers_per_unit or unit_bytes + size <= max_bytes)
+        if room and len(unit_dtypes | dtypes) <= 1 and same_calls:
             units[-1].append(index)
             unit_dtypes |= dtypes
+            unit_bytes += size
         else:
             units.append([index])
             unit_dtypes = dtypes
+            unit_bytes = size
     return units
 
 
 def layers_per_shard_group(reshard_after_forward: bool) -> int:
+    """The fewest decoder layers a unit takes before its byte budget (:func:`unit_max_bytes`) lets it grow."""
     return 1 if reshard_after_forward else LAYERS_PER_UNIT
+
+
+def unit_max_bytes(reshard_after_forward: bool) -> int:
+    return 0 if reshard_after_forward else UNIT_MAX_BYTES
 
 
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
@@ -323,6 +339,108 @@ def gather_forward_head(groups: Sequence[FSDPParamGroup]) -> None:
             group.unshard(async_op=True)
 
 
+def _head_only_root_group(model: nn.Module, backbone: nn.Module) -> FSDPParamGroup | None:
+    """The root's shard group where it holds an untied output head alone and ``backbone``, the root's base model, feeds
+    it; else ``None``."""
+    if not isinstance(model, FSDPModule) or not isinstance(model, PreTrainedModel) or model.base_model is not backbone:
+        return None
+    group = model._get_fsdp_state()._fsdp_param_group
+    head = model.get_output_embeddings()
+    if group is None or head is None:
+        return None
+    in_head, in_backbone = IdentityParamSet(head.parameters()), IdentityParamSet(backbone.parameters())
+    params = [fsdp_param.sharded_param for fsdp_param in group.fsdp_params]
+    return group if all(p in in_head and p not in in_backbone for p in params) else None
+
+
+class _GraphAlive:
+    """Rides in an autograd node's ``metadata``, so a weak reference to it dies with the graph."""
+
+
+class _HeadReduce:
+    """Reduces a head-only root group from a hook on the backbone output's gradient, which fires once the head's
+    backward has run, while that output's graph is the only one outstanding. A second one before the hook fires (a
+    second forward before the backward, or a second backbone call in one) could take the head's backward after the
+    first output's hook, so it disarms every outstanding hook and the final callback reduces, as it does without them.
+    A graph freed without a backward no longer counts."""
+
+    def __init__(self, group: FSDPParamGroup):
+        self.group = group
+        self.outstanding: list[tuple[list[bool], weakref.ref]] = []
+
+    def watch(self, hidden: torch.Tensor) -> None:
+        self.outstanding = [(armed, alive) for armed, alive in self.outstanding if alive() is not None]
+        armed = [not self.outstanding]
+        for other, _ in self.outstanding:
+            other[0] = False
+        alive = _GraphAlive()
+        hidden.grad_fn.metadata[_GraphAlive] = alive
+        self.outstanding.append((armed, weakref.ref(alive)))
+        hidden.register_hook(functools.partial(self._reached, armed))
+
+    def _reached(self, armed: list[bool], _grad: torch.Tensor) -> None:
+        self.outstanding = [entry for entry in self.outstanding if entry[0] is not armed]
+        if armed[0]:
+            self.group.post_backward()
+            # FSDP2 hooks the root's pre-backward on every output, and one whose gradient comes later (gpt-oss's router
+            # logits, requested hidden states) would gather the head again for nothing. A group in its backward skips
+            # them; the final callback's post-backward then finds nothing left to reduce and finishes the group.
+            self.group._training_state = TrainingState.PRE_BACKWARD
+
+
+def _install_head_last(model: nn.Module, backbone: nn.Module) -> bool:
+    """Gather a head-only root group at the backbone's output instead of the root's pre-forward, and reduce it once the
+    gradient reaches that output (:class:`_HeadReduce`) instead of in the backward's final callback; returns whether it
+    did. FSDP2 gathers the root's group first, so the embedding waits behind both groups' all-gathers, and the root's
+    inputs (token ids) carry no gradient to hook, so its reduce-scatter waits for the end of the backward."""
+    group = _head_only_root_group(model, backbone)
+    if group is None:
+        return False
+    state = model._get_fsdp_state()
+    # A one-module state's pre-forward hook has a handle of its own.
+    if state._pre_forward_hook_handle is state._post_forward_hook_handle:
+        return False
+    state._pre_forward_hook_handle.remove()
+    head = model.get_output_embeddings()
+    policy = state._mp_policy
+    cast = (
+        functools.partial(_cast_fp_tensor, policy.param_dtype)
+        if policy.cast_forward_inputs and policy.param_dtype
+        else None
+    )
+    reduce = _HeadReduce(group)
+
+    @disable_if_config_true
+    def root_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        # FSDPState._pre_forward, but for the group's pre-forward, which the backbone's output runs.
+        if state._training_state == TrainingState.PRE_BACKWARD:
+            if not group.is_unsharded:
+                group.unshard()
+                group.wait_for_unshard()
+            return args, kwargs
+        state._training_state = TrainingState.FORWARD
+        args, kwargs = state._root_pre_forward(module, args, kwargs)
+        if cast is not None:
+            args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
+        return args, kwargs
+
+    @disable_if_config_true
+    def backbone_post_forward(module: nn.Module, args: tuple, output):
+        if is_bw() or state._state_ctx.iter_forward_root is not state:
+            return output
+        group.pre_forward(head, (), {})
+        hidden = output[0]
+        # Where FSDP2 registers no post-backward hook either (traceable FSDP2 reduces from the final callback alone).
+        hooks = torch._dynamo.config.skip_fsdp_hooks and not compiled_autograd_enabled()
+        if hooks and torch.is_grad_enabled() and isinstance(hidden, torch.Tensor) and hidden.grad_fn is not None:
+            reduce.watch(hidden)
+        return output
+
+    model.register_forward_pre_hook(root_pre_forward, prepend=True, with_kwargs=True)
+    backbone.register_forward_hook(backbone_post_forward)
+    return True
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -410,6 +528,7 @@ def apply_fsdp2_per_layer(
     layers = decoder_layers(underlying_model)
     if layers is None:
         _reject_unreachable_decoder_layers(model)
+    multimodal = config_declares_multimodality(getattr(model, "config", None))
 
     sharded = 0
     split_off: list[str] = []
@@ -422,8 +541,12 @@ def apply_fsdp2_per_layer(
         left_out = [_left_out((layer,), root_reserved) for layer in layers]
         splits = [_uniform_dtype_split(layer, scoped) for layer, scoped in zip(layers, left_out, strict=True)]
         per_unit = layers_per_shard_group(reshard_after_forward) if layers_per_unit is None else layers_per_unit
+        max_bytes = unit_max_bytes(reshard_after_forward) if layers_per_unit is None else 0
         layer_calls = module_calls(model)
-        units = _layer_units(trunk, splits, left_out, per_unit, [layer_calls.get(id(layer), 1) for layer in trunk])
+        calls = [layer_calls.get(id(layer), 1) for layer in trunk]
+        units = _layer_units(trunk, splits, left_out, per_unit, calls, max_bytes)
+        if is_global_main_process():
+            logger.info(f"    - Decoder layers per shard group: {[len(unit) for unit in units]}")
         forward_order += [embed_backbone, *(trunk[unit[0]] for unit in units)]
         if head is not None:
             units.append([len(trunk)])
@@ -456,10 +579,19 @@ def apply_fsdp2_per_layer(
     # ZeRO-2 holds every group gathered from its forward to its backward, so gathering one group early leaves the peak
     # where it was; under ZeRO-3 the forward would hold one more group.
     if not reshard_after_forward:
+        below_root = model is not embed_backbone and layers is not None
+        if (
+            below_root
+            and find_mtp_head(model) is None
+            and not multimodal
+            and _install_head_last(model, embed_backbone)
+        ):
+            forward_order.append(model)
         _install_forward_prefetch(forward_order)
-        _record_forward_head(model, forward_order)
+        # Head-last gathers the root's group at the last unit: the step-start gather takes the embedding's alone.
+        _record_forward_head(model, forward_order[1:2] if forward_order[-1] is model else forward_order)
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    if multimodal:
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
     return sharded
@@ -487,7 +619,6 @@ def _apply_fsdp2(
         logger.info(f"    - DP group size: {dp_mesh.size()}")
         logger.info(f"    - Mixed precision: {mp_policy.param_dtype}")
         logger.info(f"    - reshard_after_forward: {reshard_after_forward}")
-        logger.info(f"    - Decoder layers per shard group: {layers_per_shard_group(reshard_after_forward)}")
         if not mp_policy.cast_forward_inputs:
             logger.info("    - cast_forward_inputs: False (model maintains an fp32 inter-layer residual)")
         if ignored_params:

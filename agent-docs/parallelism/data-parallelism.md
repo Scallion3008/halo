@@ -78,11 +78,16 @@ raises when comparing EP's fused 3D expert weights against standard 2D weights.
 
 ### Shard groups
 
-Under ZeRO-2 (the default) each shard group is one unit of two consecutive decoder layers (`LAYERS_PER_UNIT`,
-`halo/distributed/fsdp.py`), beside one group for the module that embeds the input ids and one for the root. A
-unit all-gathers its parameters in one collective and reduce-scatters its gradients in one, so it issues half the
-collectives, copy launches and FSDP2 hook calls of one-layer groups, the host work every group adds to a
-host-bound step.
+Under ZeRO-2 (the default) each shard group is one unit of consecutive decoder layers, beside one group for the
+module that embeds the input ids and one for the root. A unit takes two layers (`LAYERS_PER_UNIT`,
+`halo/distributed/fsdp.py`), then further layers while the parameters it shards fit `UNIT_MAX_BYTES` (640 MiB).
+EP's FSDP-ignored experts do not count, so gpt-oss-20b at ep2 (51 MiB of sharded weights a layer) gets two units
+of twelve, while two layers of a dense 8B model already pass the budget and stay a unit of two. A unit all-gathers
+its parameters in one collective and reduce-scatters its gradients in one, so it issues fewer collectives, copy
+launches and FSDP2 hook calls than one-layer groups. Each group costs the host about 2 ms a step whatever its size,
+which decides a host-bound step of small layers. On gpt-oss-20b ep2 on 2× H200, units of twelve against units of
+two gave +7.6% at 1k × 1 and +3.5% at 2k × 1, and stayed flat at 8k × 1 and 2k × 6. Units of 8 and 24
+measured the same within noise. The single unit of 24 held 6 GiB more reserved memory at 2k × 1.
 
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
 trainable dtype, outside its nested groups, differs from the unit's. FSDP2 shards each parameter on its own, so
@@ -94,10 +99,14 @@ three rounds) is gpt-oss-20b ep1 +11.3%, Qwen3-8B CP2 +8.2%, gpt-oss-20b ep4 × 
 gpt-oss-20b ep2 +1.4%, Qwen3-8B FSDP2 +0.8%, gpt-oss-20b ep8 −0.5%.
 
 ZeRO-2 keeps every layer's parameters gathered from its forward to its backward at any unit size, so a unit adds
-gradient memory. Until its first layer's backward ends, a unit holds its later layer's unreduced gradients and
+gradient memory. Until its first layer's backward ends, a unit holds its later layers' unreduced gradients and
 gathered parameters, which a one-layer group would have reduced and freed. Its reduce-scatter buffer, in the
-reduce dtype, spans both layers. That adds 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at sequence
-length 4096, about one decoder layer of bf16 weights.
+reduce dtype, spans the unit. Units of two add 0.36 GiB on Qwen3-8B FSDP2 and 1.54 GiB on gpt-oss-20b ep1 at
+sequence length 4096, about one decoder layer of bf16 weights. The byte budget bounds a grown unit's addition near
+twice the budget; gpt-oss-20b ep2's units of twelve added 0.5 GiB allocated and 2.5 GiB reserved at 8k × 1.
+
+With 2 ranks a reduce-scatter adds two values per element, so any unit size trains bit for bit alike. With more
+ranks NCCL picks its algorithm by message size, so a bigger unit can change the order of the sum and its rounding.
 
 ZeRO-3 (`fsdp_reshard_after_forward: true`) keeps one decoder layer per group. FSDP2 holds the running group and
 the one its prefetch gathers, so units of two would gather four layers at the backward's peak instead of two, the
@@ -119,7 +128,26 @@ The current stream orders them after the optimizer step that wrote their shards,
 copies out. On gpt-oss-20b ep2 each is an embedding-sized gather of about 2 ms. From the root's pre-forward they ran
 back to back while the forward's first host read waited on both. Issued at the step's start, they overlap the host's
 work up to the forward. Nothing is gathered before the root's first forward has made FSDP2's streams, nor under ZeRO-3
-or PP.
+or PP. Where the head gathers last (below), the root's group is left out and the step's start gathers the embedding
+group's alone; on gpt-oss-20b ep2 the two together measured +0.87% at 8k × 1 against +0.47% for head-last alone.
+
+FSDP2's root gathers its own group first, and a root whose inputs are token ids carries no gradient for its
+post-backward hook, so it reduces from the backward's final callback. Where the root's group holds an untied output
+head alone (`_install_head_last`, `halo/distributed/fsdp.py`), the wrap moves both ends under ZeRO-2. The root's
+pre-forward keeps FSDP2's root work (the wait for the optimizer, the input cast) but gathers nothing; the base
+model's post-forward gathers the head, which the last unit prefetched. A hook on the gradient of the base model's
+output reduces the head once its backward has run, beside the layers' backward. The group then reads as still in its
+backward, so a root output whose gradient comes later (gpt-oss's router logits, requested hidden states) does not
+gather the head again through FSDP2's root pre-backward hook. Two outputs alive at once (two
+forwards before a backward, or the base model called twice in one forward) could take the head's backward after the
+first output's hook, so both leave the reduce to the final callback, as without the hook. A PEFT-wrapped root, a
+tied head, a composite, an MTP head or a root holding more than the head keeps FSDP2's hooks. On gpt-oss-20b ep2 on
+2× H200 the head is 1.16 GB gathered: FSDP2's order made the embedding wait 3.5 ms (1k × 1) to 4.5 ms (8k × 1) behind
+two all-gathers each step, and left its 2.5 ms reduce-scatter with nothing to overlap at the end of the backward.
+Over units of twelve alone, gathering the head last and reducing it early gave +0.5% at 8k × 1 (three rounds) and
+moved 1k × 1 to 4k × 2 within noise. Freed before the backward's peak, the head left 7.3 GiB less reserved at 2k × 6
+and 1.1 to 1.6 GiB less allocated at 1k × 1 to 4k × 1; at 8k × 1 and 2k × 6 the early reduce-scatter's buffers
+meet the activation peak, 0.5 GiB more allocated.
 
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
 `halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's

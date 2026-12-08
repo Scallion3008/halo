@@ -26,6 +26,7 @@ from torch.distributed.fsdp._fully_shard import _fsdp_param_group, _fsdp_state
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, is_bw
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.checkpoint.format import optimizer_shard_filename
 from halo.checkpoint.parallel.optimizer import OptimizerShardStore
@@ -114,6 +115,8 @@ SHAPE_CASES = [
 ]
 CASES = DENSE_CASES + PARTIAL_GC_CASES + SHAPE_CASES
 PREFETCH_CASES = [case for case in CASES if not case.raf]
+# ZeRO-2 cases whose root holds the untied head alone; a PEFT wrapper is no transformers model.
+HEAD_LAST_CASES = [case for case in PREFETCH_CASES if case.variant != "lora"]
 MESH_4_CASES = [Case(layers=3, gc=gc) for gc in ("nonreentrant", "reentrant")]
 
 
@@ -220,6 +223,10 @@ def _layout(model: nn.Module) -> list[list]:
     ]
 
 
+def _is_head(fqn: str) -> bool:
+    return fqn.startswith("lm_head.")
+
+
 def _layer_index(fqn: str) -> int | None:
     match = re.search(r"\blayers\.(\d+)\.", fqn)
     return int(match[1]) if match else None
@@ -231,6 +238,8 @@ class _CollectiveLog:
 
     def __init__(self):
         self.reduces: list[tuple[bool, bool]] = []
+        # Per reduce of the output head's group: whether it ran after the backward.
+        self.head_reduces: list[bool] = []
         # ("gather" | "compute", decoder layer index or None, in backward)
         self.events: list[tuple[str, int | None, bool]] = []
         self.completed = 0
@@ -260,10 +269,13 @@ class _CollectiveLog:
 
         def foreach_reduce(fsdp_params, *args, **kwargs):
             self.reduces.append((self._after_backward, ".layers." in fsdp_params[0]._param_fqn))
+            if _is_head(fsdp_params[0]._param_fqn):
+                self.head_reduces.append(self._after_backward)
             return real_reduce(fsdp_params, *args, **kwargs)
 
         def foreach_all_gather(fsdp_params, *args, **kwargs):
-            self.events.append(("gather", _layer_index(fsdp_params[0]._param_fqn), is_bw()))
+            fqn = fsdp_params[0]._param_fqn
+            self.events.append(("gather", "head" if _is_head(fqn) else _layer_index(fqn), is_bw()))
             return real_gather(fsdp_params, *args, **kwargs)
 
         def callback(state):
@@ -277,15 +289,18 @@ class _CollectiveLog:
         ):
             yield
 
-    def take(self) -> tuple[int, int, int, list[int], list[list]]:
-        """Reduces, layer reduces after the backward, completions, [forward, backward] gathers, the forward's events."""
+    def take(self) -> tuple[int, int, int, list[int], list[list], list[bool]]:
+        """Reduces, layer reduces after the backward, completions, [forward, backward] gathers, the forward's events,
+        and whether each of the head's reduces came after the backward."""
         gathers = [sum(kind == "gather" and in_bw == bw for kind, _, in_bw in self.events) for bw in (False, True)]
         order = [[kind, index] for kind, index, in_bw in self.events if not in_bw]
         counts = (len(self.reduces), sum(after and layer for after, layer in self.reduces), self.completed)
+        head_reduces = list(self.head_reduces)
         self.reduces.clear()
+        self.head_reduces.clear()
         self.events.clear()
         self.completed = 0
-        return (*counts, gathers, order)
+        return (*counts, gathers, order, head_reduces)
 
 
 def _set_window_end(model: nn.Module, case: Case, is_last: bool) -> None:
@@ -369,12 +384,13 @@ def _train(case: Case, unit: int, mesh, tp_mesh=None) -> dict:
     log.watch_layers(model)
     record = {"groups": groups, "param_groups": len(fsdp.fsdp2_param_groups(model)), "loss": [], "grads": []}
     record |= {"weights": [], "reduces": [], "layer_reduces_after_backward": [], "completed": [], "settled": []}
-    record |= {"gathers": [], "forward_order": [], "unit_starts": _unit_starts(model)}
+    record |= {"gathers": [], "forward_order": [], "head_reduces": [], "unit_starts": _unit_starts(model)}
     for step in range(STEPS):
         record["loss"].append(_step(case, model, step, log))
         record["settled"].append(_settled(model))
         record["grads"].append([_digest(p.grad) if p.grad is not None else None for p in params])
-        reduces, after, completed, gathers, order = log.take()
+        reduces, after, completed, gathers, order, head_reduces = log.take()
+        record["head_reduces"].append(head_reduces)
         record["reduces"].append(reduces)
         record["layer_reduces_after_backward"].append(after)
         record["completed"].append(completed)
@@ -417,7 +433,7 @@ def _no_recompute_registration_case(mesh) -> dict:
 def _dtype_blind_units_case(mesh) -> dict:
     """Negative control: the float64 layer grouped with its neighbor."""
 
-    def blind(layers, splits, left_out, layers_per_unit, calls=None):
+    def blind(layers, splits, left_out, layers_per_unit, calls=None, max_bytes=0):
         return [list(range(len(layers)))[i : i + layers_per_unit] for i in range(0, len(layers), layers_per_unit)]
 
     with patch.object(fsdp, "_layer_units", blind):
@@ -427,6 +443,75 @@ def _dtype_blind_units_case(mesh) -> dict:
 def _no_prefetch_case(case: Case, mesh) -> dict:
     with patch.object(fsdp, "_install_forward_prefetch", lambda chain: None):
         return _attempt(_train, case, 2, mesh)
+
+
+def _no_head_last_case(case: Case, mesh) -> dict:
+    with patch.object(fsdp, "_install_head_last", lambda model, backbone: False):
+        return _attempt(_train, case, 2, mesh)
+
+
+def _head_reduce_after_dropped_forwards_case(mesh) -> dict:
+    """Whether each backward's head reduce came after the backward: after a forward whose graph is dropped unused, and
+    for one backward over two forwards."""
+    case = Case(gc="off", layers=3)
+    model, _ = _wrap(case, 2, mesh)
+    groups = fsdp.fsdp2_param_groups(model)
+    log = _CollectiveLog()
+    rank = dist.get_rank()
+    out = {"dropped": []}
+    with log.watch():
+        for step in range(STEPS):
+            dropped = _loss(model, _rows(case, step, 0, rank))
+            del dropped
+            _loss(model, _rows(case, step, 1, rank)).backward()
+            with log.after_backward():
+                fsdp.complete_fsdp2_post_backward(groups)
+            out["dropped"].append(log.take()[-1])
+            model.zero_grad()
+        both = _loss(model, _rows(case, STEPS, 0, rank)) + _loss(model, _rows(case, STEPS, 1, rank))
+        both.backward()
+        with log.after_backward():
+            fsdp.complete_fsdp2_post_backward(groups)
+        out["two_forwards"] = log.take()[-1]
+    return out
+
+
+def _late_output_gradient_case(mesh, head_last: bool, retain: bool = False) -> dict:
+    """Gathers per step, [forward, backward], head reduces and gradients, with the hidden states among the root's
+    outputs: their gradients reach the root's pre-backward hooks after the head's backward. ``retain`` runs each
+    backward twice over a retained graph, whose second pass needs the head the first one resharded."""
+    case = Case(gc="off", layers=3)
+    install = fsdp._install_head_last if head_last else (lambda model, backbone: False)
+    with patch.object(fsdp, "_install_head_last", install):
+        model, _ = _wrap(case, 2, mesh)
+    # What the trainer registers after wrapping: transformers keys output capture on the class FSDP2 replaced.
+    for sub in model.modules():
+        if getattr(sub, "_can_record_outputs", None) and str(sub.__class__) not in _CAN_RECORD_REGISTRY:
+            _CAN_RECORD_REGISTRY[sub] = sub._can_record_outputs
+    groups = fsdp.fsdp2_param_groups(model)
+    log = _CollectiveLog()
+    rank = dist.get_rank()
+    out = {"gathers": [], "head_reduces": [], "grads": []}
+    with log.watch():
+        for step in range(STEPS):
+            (ids,) = _rows(case, step, 0, rank)
+            output = model(input_ids=ids, output_hidden_states=True)
+            loss = F.cross_entropy(output.logits.float()[:, :-1].reshape(-1, VOCAB), ids[:, 1:].reshape(-1))
+            assert all(hidden.requires_grad for hidden in output.hidden_states)
+            if retain:
+                loss.backward(retain_graph=True)
+                with log.after_backward():
+                    fsdp.complete_fsdp2_post_backward(groups)
+            loss.backward()
+            with log.after_backward():
+                fsdp.complete_fsdp2_post_backward(groups)
+            fsdp.reject_unfinished_fsdp2_backward(groups)
+            taken = log.take()
+            out["gathers"].append(taken[3])
+            out["head_reduces"].append(taken[5])
+            out["grads"].append([_digest(param.grad) for param in model.parameters() if param.grad is not None])
+            model.zero_grad()
+    return out
 
 
 def _torch_forward_prefetch_case(mesh) -> dict:
@@ -500,7 +585,14 @@ def _worker(rank: int, out: str) -> None:
     results["no_recompute_registration"] = _no_recompute_registration_case(mesh)
     results["dtype_blind_units"] = _dtype_blind_units_case(mesh)
     results["no_prefetch"] = {case.name: _no_prefetch_case(case, mesh) for case in PREFETCH_CASES}
+    results["no_head_last"] = {case.name: _no_head_last_case(case, mesh) for case in HEAD_LAST_CASES}
     results["torch_forward_prefetch"] = _torch_forward_prefetch_case(mesh)
+    results["head_reduce_after_dropped_forwards"] = _attempt(_head_reduce_after_dropped_forwards_case, mesh)
+    results["late_output_gradient"] = {
+        f"{name}|retain={retain}": _attempt(_late_output_gradient_case, mesh, head_last, retain)
+        for name, head_last in (("head_last", True), ("torch", False))
+        for retain in (False, True)
+    }
     results["resume"] = _attempt(_resume_case, mesh, Path(f"{out}.checkpoints"))
     with open(f"{out}.{rank}", "w") as fh:
         json.dump(results, fh)
@@ -669,6 +761,89 @@ def test_the_prefetch_changes_neither_training_nor_how_often_a_step_gathers(runs
             assert run[key] == control[key], f"{case.name}: {key} differs without the prefetch"
 
 
+@pytest.mark.parametrize("case", HEAD_LAST_CASES, ids=lambda case: case.name)
+def test_the_head_is_gathered_last_and_reduced_inside_a_lone_forwards_backward(runs, case):
+    """Under ZeRO-2 the head's group is gathered from the last unit's forward, not ahead of the embedding, and a
+    backward of one forward reduces it once the gradient reaches the backbone's output. Several forwards before the
+    backward (rows, or the pipeline's microbatches) leave the reduce to the final callback (or the pipeline's own
+    post-backward call), as without it."""
+    lone = case.rows == 1 and not case.pipeline
+    for rank_runs in runs:
+        for unit in (1, *UNIT_SIZES):
+            run = _ok(rank_runs["cases"][f"{case.name}|{unit}"], case.name)
+            order = [tuple(event) for event in run["forward_order"][0]]
+            head = order.index(("gather", "head"))
+            assert head > order.index(("gather", run["unit_starts"][-1])), (unit, order)
+            if lone:
+                assert all(step and not any(step) for step in run["head_reduces"]), (unit, run["head_reduces"])
+            elif not case.pipeline:
+                assert run["head_reduces"] == [[True]] * STEPS, (unit, run["head_reduces"])
+
+
+def test_an_output_gradient_after_the_head_reduce_gathers_nothing_again(runs):
+    """FSDP2's root pre-backward hook, on an output whose gradient comes after the head's early reduce, would gather the
+    head again in the backward; the backward gathers nothing, as under FSDP2's own hooks. A second backward over a
+    retained graph gathers what the first resharded, the head included, as FSDP2's own hooks do."""
+    for rank_runs in runs:
+        late = rank_runs["late_output_gradient"]
+        for retain in (False, True):
+            head_last = _ok(late[f"head_last|retain={retain}"], f"late_output_gradient head_last|retain={retain}")
+            torch_hooks = _ok(late[f"torch|retain={retain}"], f"late_output_gradient torch|retain={retain}")
+            assert head_last["gathers"] == torch_hooks["gathers"], (
+                retain,
+                head_last["gathers"],
+                torch_hooks["gathers"],
+            )
+            assert head_last["grads"] == torch_hooks["grads"], retain
+            assert head_last["head_reduces"] == [[False] * (1 + retain)] * STEPS, head_last["head_reduces"]
+        assert all(backward == 0 for _, backward in late["head_last|retain=False"]["gathers"])
+
+
+def test_a_dropped_forward_leaves_the_next_backward_its_early_head_reduce(runs):
+    """A graph freed without a backward stops counting as outstanding; two live ones leave the reduce to the final
+    callback."""
+    for rank_runs in runs:
+        run = _ok(rank_runs["head_reduce_after_dropped_forwards"], "head_reduce_after_dropped_forwards")
+        assert run["dropped"] == [[False]] * STEPS, run
+        assert run["two_forwards"] == [True], run
+
+
+@pytest.mark.parametrize("case", HEAD_LAST_CASES, ids=lambda case: case.name)
+def test_gathering_the_head_last_changes_neither_training_nor_how_often_a_step_gathers(runs, case):
+    """The same losses, gradients, weights and collective counts as the root's own hooks give, which gather the head
+    first and reduce it from the final callback."""
+    for rank_runs in runs:
+        run = _ok(rank_runs["cases"][f"{case.name}|2"], case.name)
+        control = _ok(rank_runs["no_head_last"][case.name], f"{case.name} without the head last")
+        for key in ("loss", "grads", "weights", "layout", "gathers", "reduces"):
+            assert run[key] == control[key], f"{case.name}: {key} differs without the head last"
+        order = [tuple(event) for event in control["forward_order"][0]]
+        assert order.index(("gather", "head")) == 0, order
+        if not case.pipeline:
+            assert all(step and all(step) for step in control["head_reduces"]), control["head_reduces"]
+
+
+def test_the_head_last_takes_only_an_untied_head_alone_in_the_root(single_rank_mesh):
+    """A tied head is the embedding's group's, and a root holding more than its head keeps FSDP2's own hooks."""
+    policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
+
+    def wrapped(model: nn.Module) -> nn.Module:
+        apply_fsdp2_per_layer(model, single_rank_mesh, policy, False, IdentityParamSet())
+        return model
+
+    untied, _ = _build(Case(gc="off", layers=2), None)
+    assert fsdp._head_only_root_group(wrapped(untied), untied.model) is not None
+    torch.manual_seed(0)
+    family, _ = FAMILIES["dense"]
+    tied = tiny_family_model(
+        family, overrides={"num_hidden_layers": 2, "vocab_size": VOCAB, "tie_word_embeddings": True}
+    )
+    assert fsdp._head_only_root_group(wrapped(tied), tied.model) is None
+    extra, _ = _build(Case(gc="off", layers=2), None)
+    extra.register_parameter("logit_bias", nn.Parameter(torch.zeros(VOCAB)))
+    assert fsdp._head_only_root_group(wrapped(extra), extra.model) is None
+
+
 def test_negative_control_torchs_own_forward_prefetch_gathers_in_a_recompute(runs):
     """FSDP2 prefetches from its pre-forward, which a recompute running the hooks reaches after the next unit's backward
     resharded it."""
@@ -702,15 +877,43 @@ def test_units_on_hsdp_and_tp_meshes_train_bit_for_bit(mesh_4_runs, mesh, case):
         _assert_same_training(rank_runs, f"{mesh}|{case.name}")
 
 
-@pytest.mark.parametrize(("raf", "expected"), [(False, [[0, 1], [2, 3]]), (True, [[0], [1], [2], [3]])])
-def test_the_wrap_groups_layers_under_zero2_and_not_under_zero3(single_rank_mesh, raf, expected):
-    """ZeRO-3's backward would hold the running and the prefetched unit gathered."""
-    model, _ = _build(Case(gc="off"), None)
+@pytest.mark.parametrize(
+    ("raf", "budget_layers", "expected"),
+    [
+        (False, 0, [[0, 1], [2, 3], [4]]),
+        (False, 3, [[0, 1, 2], [3, 4]]),
+        (False, None, [[0, 1, 2, 3, 4]]),
+        (True, None, [[0], [1], [2], [3], [4]]),
+    ],
+)
+def test_the_wrap_grows_units_to_the_byte_budget_under_zero2_and_not_under_zero3(
+    single_rank_mesh, raf, budget_layers, expected
+):
+    """ZeRO-3's backward would hold the running and the prefetched unit gathered. ``budget_layers`` sets the budget to
+    that many layers' bytes (``None`` keeps the default, which the tiny layers fit whole); below two layers the unit
+    still takes two."""
+    model, _ = _build(Case(gc="off", layers=5), None)
+    (layer_bytes,) = {sum(p.numel() * p.element_size() for p in layer.parameters()) for layer in model.model.layers}
+    budget = fsdp.UNIT_MAX_BYTES if budget_layers is None else budget_layers * layer_bytes
+    assert budget_layers is not None or 5 * layer_bytes <= budget
     policy = mixed_precision_policy(torch.bfloat16, fp32_reduce=True, cast_forward_inputs=True)
-    groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
+    with patch.object(fsdp, "UNIT_MAX_BYTES", budget):
+        groups = apply_fsdp2_per_layer(model, single_rank_mesh, policy, raf, IdentityParamSet())
     states = [layer._get_fsdp_state() for layer in model.model.layers]
     units = [[index for index, state in enumerate(states) if state is each] for each in dict.fromkeys(states)]
     assert units == expected and groups == len(expected) + 2, (units, groups)
+
+
+def test_a_units_byte_budget_counts_only_the_parameters_it_shards():
+    """EP's FSDP-ignored experts stay out of the budget, so a stack of small non-expert layers grows its units; counted,
+    they would keep the two-layer floor."""
+    layers = [nn.ModuleDict({"attn": nn.Linear(4, 4), "experts": nn.Linear(64, 64)}) for _ in range(4)]
+    attn_bytes = sum(p.numel() * p.element_size() for p in layers[0]["attn"].parameters())
+    experts = [IdentityParamSet(layer["experts"].parameters()) for layer in layers]
+    nothing = [IdentityParamSet() for _ in layers]
+    no_splits = [[] for _ in layers]
+    assert fsdp._layer_units(layers, no_splits, experts, 2, None, 3 * attn_bytes) == [[0, 1, 2], [3]]
+    assert fsdp._layer_units(layers, no_splits, nothing, 2, None, 3 * attn_bytes) == [[0, 1], [2, 3]]
 
 
 def test_the_unit_hooks_internals_exist(single_rank_mesh):
