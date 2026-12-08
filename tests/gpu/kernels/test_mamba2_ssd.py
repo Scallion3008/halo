@@ -9,7 +9,9 @@ import functools
 import os
 
 import torch
+from torch.utils.checkpoint import checkpoint
 
+from halo.kernels import mamba2_ssd
 from halo.kernels.mamba2_ssd import mamba2_ssd_chunk_scan
 from halo.models.families import nemotron_h
 from tests.common.harness import gpu_test_main, record_check
@@ -260,6 +262,85 @@ def test_recompute_states_memory_and_exact_grads(device: torch.device) -> None:
     for idx, (gs, gr) in enumerate(zip(grads_save, grads_recomp, strict=True)):
         rel = fro_rel_err(gr, gs)
         assert rel <= 1e-5, f"recompute_states grad[{idx}] drifted by {rel:.3e}"
+
+
+def test_gc_checkpoint_avoids_double_state_recompute(device: torch.device) -> None:
+    """Auto recompute_states saves states & cb_ls inside GC recompute (2x calls, not 3x) for both reentrant modes
+    while still recomputing on un-checkpointed large-batch layers (>= 40960 tokens)."""
+    torch.manual_seed(_SEED)
+    B, L, H, P, G, N, Q = 12, 4096, 64, 64, 8, 128, 128
+    x0 = torch.randn(B, L, H, P, device=device, dtype=torch.bfloat16)
+    dt0 = torch.randn(B, L, H, device=device, dtype=torch.bfloat16) - 2.0
+    A0 = -torch.exp(torch.randn(H, device=device, dtype=torch.float32) * 0.5 - 1.0)
+    B0 = torch.randn(B, L, G, N, device=device, dtype=torch.bfloat16) * 0.5
+    C0 = torch.randn(B, L, G, N, device=device, dtype=torch.bfloat16) * 0.5
+    D0 = torch.ones(H, device=device, dtype=torch.bfloat16)
+    bias0 = torch.ones(H, device=device, dtype=torch.bfloat16)
+    dout = torch.randn(B, L, H, P, device=device, dtype=torch.bfloat16)
+
+    def run_counted(use_reentrant: bool | None):
+        xs = [t.clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, bias0)]
+        counts = {"fwd_state": 0, "cb_ls": 0}
+        orig_fwd_state = mamba2_ssd._run_fwd_pass_state
+        orig_cb_ls = mamba2_ssd._chunk_cb_ls_kernel
+
+        def counted_fwd_state(*args, **kwargs):
+            counts["fwd_state"] += 1
+            return orig_fwd_state(*args, **kwargs)
+
+        class _CountedCB:
+            def __getitem__(self, grid):
+                launcher = orig_cb_ls[grid]
+
+                def _call(*args, **kwargs):
+                    counts["cb_ls"] += 1
+                    return launcher(*args, **kwargs)
+
+                return _call
+
+        def fn(x, dt, A, Bm, Cm, D, bias):
+            return mamba2_ssd_chunk_scan(x, dt, A, Bm, Cm, Q, D, bias, None, True, (0.0, float("inf")), False, None)
+
+        mamba2_ssd._run_fwd_pass_state = counted_fwd_state
+        mamba2_ssd._chunk_cb_ls_kernel = _CountedCB()
+        try:
+            torch.cuda.synchronize()
+            mem_before = torch.cuda.memory_allocated(device)
+            y = fn(*xs) if use_reentrant is None else checkpoint(fn, *xs, use_reentrant=use_reentrant)
+            torch.cuda.synchronize()
+            saved_bytes = torch.cuda.memory_allocated(device) - mem_before
+            y.backward(dout)
+        finally:
+            mamba2_ssd._run_fwd_pass_state = orig_fwd_state
+            mamba2_ssd._chunk_cb_ls_kernel = orig_cb_ls
+        return y.detach(), [t.grad.clone() for t in xs], counts, saved_bytes
+
+    y_plain, grads_plain, counts_plain, bytes_plain = run_counted(None)
+    assert counts_plain["fwd_state"] == 2, f"un-checkpointed 49k should recompute states (2x): {counts_plain}"
+    assert counts_plain["cb_ls"] == 2, f"un-checkpointed 49k should recompute cb_ls (2x): {counts_plain}"
+    for ur in (True, False):
+        y_gc, grads_gc, counts_gc, _ = run_counted(ur)
+        log(f"  GC use_reentrant={ur} at 12x4096: counts={counts_gc}")
+        assert counts_gc["fwd_state"] == 2, f"GC use_reentrant={ur} ran fwd_state {counts_gc['fwd_state']}x (expected 2)"
+        assert counts_gc["cb_ls"] == 2, f"GC use_reentrant={ur} ran cb_ls {counts_gc['cb_ls']}x (expected 2)"
+        assert torch.equal(y_gc, y_plain)
+        for idx, (gp, gg) in enumerate(zip(grads_plain, grads_gc, strict=True)):
+            rel = fro_rel_err(gg, gp)
+            assert rel <= 1e-5, f"GC use_reentrant={ur} grad[{idx}] drifted by {rel:.3e}"
+    # Verify un-checkpointed auto recompute actually saved >= 300 MiB vs recompute_states=False.
+    xs = [t.clone().requires_grad_(True) for t in (x0, dt0, A0, B0, C0, D0, bias0)]
+    torch.cuda.synchronize()
+    mem_before = torch.cuda.memory_allocated(device)
+    y_norec = mamba2_ssd_chunk_scan(
+        xs[0], xs[1], xs[2], xs[3], xs[4], Q, xs[5], xs[6], None, True, (0.0, float("inf")), False, None,
+        recompute_states=False,
+    )
+    torch.cuda.synchronize()
+    bytes_norec = torch.cuda.memory_allocated(device) - mem_before
+    y_norec.backward(dout)
+    saved_mib = (bytes_norec - bytes_plain) / 2**20
+    log(f"  un-checkpointed 12x4096 auto recompute saved {saved_mib:.1f} MiB")
+    assert saved_mib >= 300.0, f"expected >=300 MiB saved on un-checkpointed 49k layer, got {saved_mib:.1f} MiB"
 
 
 def test_memory_savings_vs_reference(device: torch.device) -> None:
@@ -529,6 +610,11 @@ def run(ctx):
         checks,
         "recompute_states_memory_and_exact_grads",
         functools.partial(test_recompute_states_memory_and_exact_grads, device),
+    )
+    record_check(
+        checks,
+        "gc_checkpoint_avoids_double_state_recompute",
+        functools.partial(test_gc_checkpoint_avoids_double_state_recompute, device),
     )
     record_check(
         checks,
