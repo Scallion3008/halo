@@ -588,8 +588,10 @@ def apply_fsdp2_per_layer(
         ):
             forward_order.append(model)
         _install_forward_prefetch(forward_order)
-        # Head-last gathers the root's group at the last unit: the step-start gather takes the embedding's alone.
-        _record_forward_head(model, forward_order[1:2] if forward_order[-1] is model else forward_order)
+        # Head-last gathers the root's group at the last unit: the step-start gather takes the embedding's alone. A
+        # root with no layer list that embeds itself has no order.
+        head_last = bool(forward_order) and forward_order[-1] is model
+        _record_forward_head(model, forward_order[1:2] if head_last else forward_order)
 
     if multimodal:
         for module in {embed_backbone, model}:
