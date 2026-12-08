@@ -233,27 +233,38 @@ def _all_reduce_columns(
     layout: Schema,
     group: dist.ProcessGroup | None,
     extra_sums: Sequence[Count] = (),
-) -> tuple[list[float], list[float], list[float], list[float]]:
+    local_tensors: Sequence[torch.Tensor] = (),
+) -> tuple[list[float], list[float], list[float], list[float], list[float]]:
     """COLLECTIVE over ``group``: ``header``, the summed columns and ``extra_sums`` in one float64 SUM all-reduce, the
-    max-folded ones in one MAX all-reduce, read back in one host sync."""
+    max-folded ones in one MAX all-reduce, and rank-local ``local_tensors`` concatenated onto the same single host
+    readback without entering any all-reduce."""
     sums, maxes = rank_fold.columns(layout)
-    if not (header or sums or extra_sums or maxes):
-        return [], [], [], []
-    columns = _column(
-        [*header, *sums, *extra_sums, *maxes],
-        rank_fold.device or _home_device(extra_sums) or collective_device(group),
-    )
+    if not (header or sums or extra_sums or maxes or local_tensors):
+        return [], [], [], [], []
+    base = [*header, *sums, *extra_sums, *maxes]
+    device = rank_fold.device or _home_device(extra_sums) or _home_device(local_tensors) or collective_device(group)
+    columns = _column(base, device) if base else torch.empty(0, dtype=torch.float64, device=device)
+    if local_tensors:
+        tail = [tensor.detach().reshape(-1).to(device, torch.float64) for tensor in local_tensors]
+        columns = torch.cat([columns, *tail]) if columns.numel() else torch.cat(tail)
     summed = len(header) + len(sums) + len(extra_sums)
+    maxed_end = summed + len(maxes)
     if is_multi_rank_run():
         columns = columns.to(collective_device(group))
         if summed:
             dist.all_reduce(columns[:summed], group=group)
         if maxes:
-            dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
+            dist.all_reduce(columns[summed:maxed_end], op=dist.ReduceOp.MAX, group=group)
     reduced = columns.tolist()
     header_end = len(header)
     sums_end = header_end + len(sums)
-    return reduced[:header_end], reduced[header_end:sums_end], reduced[sums_end:summed], reduced[summed:]
+    return (
+        reduced[:header_end],
+        reduced[header_end:sums_end],
+        reduced[sums_end:summed],
+        reduced[summed:maxed_end],
+        reduced[maxed_end:],
+    )
 
 
 def _decoded(
@@ -278,17 +289,19 @@ def _reduce_over_layout(
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
     extra_sums: Sequence[Count] = (),
-) -> tuple[dict[str, tuple[str, State]], list[float]] | None:
-    """COLLECTIVE over ``group``. The world states over ``layout`` and reduced ``extra_sums``, or None on every rank
-    when a rank's keys do not fit it or, with ``key_mismatch_error``, the ranks hold different keys."""
+    local_tensors: Sequence[torch.Tensor] = (),
+) -> tuple[dict[str, tuple[str, State]], list[float], list[float]] | None:
+    """COLLECTIVE over ``group``. The world states over ``layout``, reduced ``extra_sums`` and read-back
+    ``local_tensors``, or None on every rank when a rank's keys do not fit it or, with ``key_mismatch_error``, the
+    ranks hold different keys."""
     held = {key for key, _ in schema}
     header = [float(not set(schema) <= set(layout)), float(bool(schema)), *(float(key in held) for key, _ in layout)]
-    (misfits, recording, *holders), sums, extras, maxes = _all_reduce_columns(
-        rank_fold, header, layout, group, extra_sums=extra_sums
+    (misfits, recording, *holders), sums, extras, maxes, local_out = _all_reduce_columns(
+        rank_fold, header, layout, group, extra_sums=extra_sums, local_tensors=local_tensors
     )
     if misfits or (key_mismatch_error is not None and any(0 < count < recording for count in holders)):
         return None
-    return _decoded(layout, sums, maxes, holders), extras
+    return _decoded(layout, sums, maxes, holders), extras, local_out
 
 
 def _reduce_over_gathered_schemas(
@@ -298,17 +311,20 @@ def _reduce_over_gathered_schemas(
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
     extra_sums: Sequence[Count] = (),
-) -> tuple[dict[str, tuple[str, State]], Schema, list[float]]:
-    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, that union, and reduced
-    ``extra_sums``; :func:`_union_schema` raises on every rank alike."""
+    local_tensors: Sequence[torch.Tensor] = (),
+) -> tuple[dict[str, tuple[str, State]], Schema, list[float], list[float]]:
+    """COLLECTIVE over ``group``. The world states over the union of the ranks' keys, that union, reduced
+    ``extra_sums`` and read-back ``local_tensors``; :func:`_union_schema` raises on every rank alike."""
     gathered = _gathered((schema, _pooled_states(records)), group)
     union = _union_schema([rank_schema for rank_schema, _ in gathered], key_mismatch_error)
-    _, sums, extras, maxes = _all_reduce_columns(rank_fold, [], union, group, extra_sums=extra_sums)
+    _, sums, extras, maxes, local_out = _all_reduce_columns(
+        rank_fold, [], union, group, extra_sums=extra_sums, local_tensors=local_tensors
+    )
     world = _decoded(union, sums, maxes)
     for key, kind in union:
         if _pooled(kind):
             world[key] = (kind, _fold(kind, [pooled[key][1] for _, pooled in gathered if key in pooled]))
-    return world, union, extras
+    return world, union, extras, local_out
 
 
 def _world_states_with_sums(
@@ -317,18 +333,28 @@ def _world_states_with_sums(
     group: dist.ProcessGroup | None,
     key_mismatch_error: MismatchErrorFactory | None,
     extra_sums: Sequence[Count],
-) -> tuple[dict[str, tuple[str, State]], Schema, list[float]]:
-    """COLLECTIVE over ``group``. As :func:`_world_states`, carrying ``extra_sums`` in the same SUM all-reduce."""
+    local_tensors: Sequence[torch.Tensor] = (),
+) -> tuple[dict[str, tuple[str, State]], Schema, list[float], list[float]]:
+    """COLLECTIVE over ``group``. As :func:`_world_states`, carrying ``extra_sums`` in the same SUM all-reduce and
+    ``local_tensors`` on the same host readback."""
     rank_fold, schema = _RankFold(records), _schema(records)
     if is_multi_rank_run() and not any(_pooled(kind) for _, kind in layout):
-        reduced = _reduce_over_layout(rank_fold, schema, layout, group, key_mismatch_error, extra_sums=extra_sums)
+        reduced = _reduce_over_layout(
+            rank_fold, schema, layout, group, key_mismatch_error, extra_sums=extra_sums, local_tensors=local_tensors
+        )
         if reduced is not None:
-            world, extras = reduced
-            return world, layout, extras
-    world, union, extras = _reduce_over_gathered_schemas(
-        rank_fold, records, schema, group, key_mismatch_error, extra_sums=extra_sums
+            world, extras, local_out = reduced
+            return world, layout, extras, local_out
+    world, union, extras, local_out = _reduce_over_gathered_schemas(
+        rank_fold,
+        records,
+        schema,
+        group,
+        key_mismatch_error,
+        extra_sums=extra_sums,
+        local_tensors=local_tensors,
     )
-    return world, tuple(sorted({**dict(layout), **dict(union)}.items())), extras
+    return world, tuple(sorted({**dict(layout), **dict(union)}.items())), extras, local_out
 
 
 def _world_states(
@@ -340,7 +366,7 @@ def _world_states(
     """COLLECTIVE over ``group``. While every rank's keys fit ``layout``, one SUM and one MAX all-reduce carry
     everything, so no width or host work grows with the world. A key outside it, a mismatch or a percentile takes one
     object gather."""
-    world, updated_layout, _ = _world_states_with_sums(records, layout, group, key_mismatch_error, ())
+    world, updated_layout, _, _ = _world_states_with_sums(records, layout, group, key_mismatch_error, ())
     return world, updated_layout
 
 
@@ -442,11 +468,27 @@ class WorldMetrics:
     ) -> tuple[dict[str, float], list[float]]:
         """COLLECTIVE over ``group`` (the world when None): as :meth:`flush`, carrying ``extra_sums`` in the same
         SUM all-reduce and host readback."""
-        records, self._records = self._records, {}
-        states, self._layouts[group], extras = _world_states_with_sums(
-            records, self._layouts.get(group, ()), group, key_mismatch_error, extra_sums
+        world, extras, _ = self.flush_with_extras(
+            extra_sums, (), target, group=group, key_mismatch_error=key_mismatch_error
         )
-        return self._emit_world(states, target), extras
+        return world, extras
+
+    def flush_with_extras(
+        self,
+        extra_sums: Sequence[Count],
+        local_tensors: Sequence[torch.Tensor] = (),
+        target: MutableMapping[str, list[float]] | None = None,
+        *,
+        group: dist.ProcessGroup | None = None,
+        key_mismatch_error: MismatchErrorFactory | None = None,
+    ) -> tuple[dict[str, float], list[float], list[float]]:
+        """COLLECTIVE over ``group`` (the world when None): as :meth:`flush_with_sums`, also concatenating rank-local
+        1D ``local_tensors`` onto the same single host readback without all-reducing them."""
+        records, self._records = self._records, {}
+        states, self._layouts[group], extras, local_out = _world_states_with_sums(
+            records, self._layouts.get(group, ()), group, key_mismatch_error, extra_sums, local_tensors
+        )
+        return self._emit_world(states, target), extras, local_out
 
     @staticmethod
     def _emit_world(

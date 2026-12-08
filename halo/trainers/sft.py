@@ -30,7 +30,12 @@ from halo.runtime.ranks import get_global_world_size, is_global_main_process
 from halo.trainers.construction.ctor_slots import get_ctor_arg, get_ctor_config, resolve_ctor_positions
 from halo.trainers.construction.trainer_rules import reject_cp_packed_collator, reject_multi_document_collator
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
-from halo.trainers.metrics.token_metrics import apply_drained_token_counts, pending_token_counts
+from halo.trainers.loop.dataloaders import UNPADDED_ATTENTION_MASK_KEY
+from halo.trainers.metrics.token_metrics import (
+    apply_drained_token_counts,
+    pending_token_counts,
+    take_step_work_for_log,
+)
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -136,6 +141,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
     # False for a subclass whose own loss records none of the loss metrics below: their per-log flush would be a
     # world collective carrying nothing.
     RECORDS_LOSS_METRICS: ClassVar[bool] = True
+    ELIDES_ALL_ONES_ATTENTION_MASK: ClassVar[bool] = True
 
     def __init__(self, *args, **kwargs):
         _replace_chunked_nll_loss_type(get_ctor_config(args, kwargs, _CTOR_POSITIONS))
@@ -186,6 +192,7 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         """Under CP, the wrapper's loss on this rank's chunk. Metrics are recorded for the once-per-log flush, where
         TRL gathers and reads them per micro-batch."""
         self._warn_once_on_empty_labels(inputs)
+        inputs.pop(UNPADDED_ATTENTION_MASK_KEY, None)
         prediction_loss_only = inputs.pop("_prediction_loss_only", None)
         inputs["use_cache"] = False
         config = self.parallelism_config
@@ -276,12 +283,21 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
             self._drain_loss_metrics()
         super().log(logs, start_time)
 
+    @property
+    def supports_deferred_log_step_work(self) -> bool:
+        """True when ``_pre_drain_log_metrics`` will fold step-work counters into the log-step all-reduce."""
+        return (
+            self._pp_runner is None
+            and self.RECORDS_LOSS_METRICS
+            and self.model.training
+            and hasattr(self, "state")
+            and self.state.global_step != 0
+        )
+
     def _pre_drain_log_metrics(self, tr_loss: torch.Tensor) -> float | None:
-        """COLLECTIVE outside PP. Reduce ``tr_loss`` in the same all-reduce and host readback as loss metrics and
-        token counts, avoiding HF's separate ``nested_gather(tr_loss).mean().item()``."""
-        if self._pp_runner is not None or not self.RECORDS_LOSS_METRICS or not self.model.training:
-            return None
-        if not (hasattr(self, "state") and self.state.global_step != 0):
+        """COLLECTIVE outside PP. Reduce ``tr_loss`` in the same all-reduce and host readback as loss metrics,
+        token counts, deferred efficiency step work and pending MoE load stats, avoiding separate collectives."""
+        if not self.supports_deferred_log_step_work:
             return None
         _, tr_loss_sum = self._drain_loss_metrics(include_token_counts=True, tr_loss=tr_loss)
         if tr_loss_sum is None:
@@ -308,13 +324,56 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         mode = "train" if self.model.training else "eval"
         tr_loss_sum: float | None = None
         if include_token_counts:
+            callbacks = getattr(getattr(self, "callback_handler", None), "callbacks", ())
+            deferred_efficiency = [cb for cb in callbacks if getattr(cb, "has_deferred_step", False)]
+            moe_pending: list[tuple[object, int, int, float]] = []
+            local_tensors: list[torch.Tensor] = []
+
             extras = pending_token_counts(self)
+            tr_loss_idx: int | None = None
             if tr_loss is not None:
+                tr_loss_idx = len(extras)
                 extras.append(tr_loss)
-            world, reduced = self._loss_metrics[mode].flush_with_sums(extras)
+
+            wait_idx: int | None = None
+            wait_local = 0.0
+            cpu_flops = 0.0
+            cpu_docs = 0
+            attn_slice: tuple[int, int] | None = None
+            if deferred_efficiency:
+                wait_local, cpu_flops, cpu_docs, attn_accum = take_step_work_for_log(self)
+                if getattr(getattr(self, "args", None), "include_num_input_tokens_seen", None) == "all":
+                    wait_idx = len(extras)
+                    extras.append(wait_local)
+                if attn_accum is not None:
+                    attn_slice = (0, attn_accum.numel())
+                    local_tensors.append(attn_accum)
+
+            offset = sum(t.numel() for t in local_tensors)
+            for cb in callbacks:
+                take_stats = getattr(cb, "take_pending_stats_tensor", None)
+                if take_stats is not None:
+                    pending = take_stats()
+                    if pending is not None:
+                        stats_tensor, num_layers = pending
+                        n_vals = stats_tensor.numel()
+                        moe_pending.append((cb, offset, n_vals, num_layers))
+                        local_tensors.append(stats_tensor)
+                        offset += n_vals
+
+            world, reduced, local_out = self._loss_metrics[mode].flush_with_extras(extras, local_tensors)
             apply_drained_token_counts(self, *reduced[:3])
-            if tr_loss is not None:
-                tr_loss_sum = reduced[3]
+            if tr_loss_idx is not None:
+                tr_loss_sum = reduced[tr_loss_idx]
+            if deferred_efficiency:
+                gpu_flops, gpu_docs = (
+                    (local_out[attn_slice[0]], int(local_out[attn_slice[0] + 1])) if attn_slice is not None else (0.0, 0)
+                )
+                data_wait = reduced[wait_idx] / get_global_world_size() if wait_idx is not None else wait_local
+                for cb in deferred_efficiency:
+                    cb.complete_deferred_step(self.state, cpu_flops + gpu_flops, cpu_docs + gpu_docs, data_wait)
+            for cb, start, count, num_layers in moe_pending:
+                cb.resolve_pending_stats(local_out[start : start + count], num_layers)
         else:
             world = self._loss_metrics[mode].flush()
         if world:

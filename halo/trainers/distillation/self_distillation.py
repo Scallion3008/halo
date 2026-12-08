@@ -96,6 +96,7 @@ class DistributedSelfDistillationTrainer(
     LOSS_READS_LOGITS = True
     # Its loss stores its terms through StoredMetricsMixin and records none of the SFT loss metrics.
     RECORDS_LOSS_METRICS = False
+    ELIDES_ALL_ONES_ATTENTION_MASK = False
     _chunked_loss_modules: _ChunkedLossModules | None = None
     PP_REFUSAL = (
         "the privileged-teacher term needs a second, no-grad forward of the WHOLE model per batch on "
