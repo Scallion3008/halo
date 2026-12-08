@@ -22,7 +22,7 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.hardware import current_device
 from halo.models.gradient_checkpointing import active_recompute_scope
 from halo.models.moe.family_specs import MoEFamilySpec
@@ -34,9 +34,26 @@ logger = logging.getLogger(__name__)
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
+# Default minimum tokens per rank to launch the sibling dense/shared MLP on a side stream. Below this floor,
+# stream/event + eager-backward Python overhead exceeds the DeepEP time hidden (nsys 2x B300 1024x1: 14-19 ms
+# overhead vs 0.95 ms hidden).
+_DEFAULT_SHARED_OVERLAP_MIN_TOKENS = 4096
+
+
 def shared_overlap_enabled() -> bool:
     """Whether dual-stream overlap of shared/dense MLPs with DeepEP is enabled (default on; ``0`` disables)."""
     return env_flag("HALO_EP_SHARED_OVERLAP", default=True)
+
+
+def shared_overlap_min_tokens() -> int:
+    """Minimum token count per rank for dual-stream shared/dense MLP overlap (``0`` always overlaps)."""
+    return env_non_negative_int("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", _DEFAULT_SHARED_OVERLAP_MIN_TOKENS)
+
+
+def bwd_combine_overlap_enabled() -> bool:
+    """Whether two-phase backward overlaps dense-MLP phase-1 backward with DeepEP ``dispatch_backward``
+    (``combine_impl``) on the side stream (default on; ``0`` disables)."""
+    return env_flag("HALO_EP_BWD_COMBINE_OVERLAP", default=True)
 
 
 def _side_stream_for(device: torch.device | int) -> torch.cuda.Stream:
@@ -125,15 +142,47 @@ class _EagerSideStreamJoin(torch.autograd.Function):
         box = ctx.box
         side_out_graph = box.pop("side_out_graph", None)
         detached_x = box.pop("detached_x", None)
+        mid_graph = box.pop("mid_graph", None)
+        detached_mid = box.pop("detached_mid", None)
         if grad_side is not None and side_out_graph is not None:
             side.wait_stream(current)
             grad_side.record_stream(side)
             with torch.cuda.stream(side):
                 torch.autograd.backward(side_out_graph, grad_side)
-            if detached_x is not None:
+            if mid_graph is not None and detached_mid is not None:
+                # Two-phase backward: Phase 2 (down_proj + post_ffn_ln_1) overlapped combine_bwd (dispatch_impl).
+                # Defer Phase 1 (glu + gate/up) until DeepEP dispatch_backward (combine_impl) starts so it neither
+                # contends with persistent grouped_mm nor leaves 44-SM combine_impl uncovered.
+                grad_mid = detached_mid.grad
+                detached_mid.grad = None
+                box["mid_graph"] = mid_graph
+                box["grad_mid"] = grad_mid
+                box["detached_x"] = detached_x
+
+                def _finish_phase1(ready_event: torch.cuda.Event | None = None) -> None:
+                    mg = box.pop("mid_graph", None)
+                    gm = box.pop("grad_mid", None)
+                    dx = box.pop("detached_x", None)
+                    box.pop("finish_phase1", None)
+                    if mg is None or gm is None:
+                        return
+                    if ready_event is not None:
+                        side.wait_event(ready_event)
+                    with torch.cuda.stream(side):
+                        torch.autograd.backward(mg, gm)
+                    if dx is not None:
+                        box["side_grad"] = dx.grad
+                        dx.grad = None
+                    torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+
+                box["finish_phase1"] = _finish_phase1
+                torch.autograd.Variable._execution_engine.queue_callback(_finish_phase1)
+            elif detached_x is not None:
                 box["side_grad"] = detached_x.grad
                 detached_x.grad = None
-            torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+                torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
+            else:
+                torch.autograd.Variable._execution_engine.queue_callback(partial(current.wait_stream, side))
         return grad_main, None, None, None, None
 
 
@@ -195,21 +244,123 @@ class _SideStreamBackwardWait(torch.autograd.Function):
         return grad_output, None
 
 
+class _BwdCombineEventMarker(torch.autograd.Function):
+    """Identity in forward; in backward, records a CUDA event on ``current_stream`` right after expert compute
+    backward finishes and right before DeepEP ``dispatch_backward`` (``combine_impl``) runs."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, event_box: dict):
+        ctx.event_box = event_box
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if grad_output is not None and grad_output.is_cuda:
+            ev = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(grad_output.device))
+            ctx.event_box["ev"] = ev
+        return grad_output, None
+
+
+class _BwdAfterDispatchCombineHook(torch.autograd.Function):
+    """Identity in forward; in backward, runs immediately after DeepEP ``dispatch_backward`` enqueues
+    ``combine_impl`` on the comm stream and triggers ``callback(ready_event)`` to launch non-contending side-stream
+    work concurrently with ``combine_impl``."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, callback: Callable[[torch.cuda.Event | None], None], event_box: dict):
+        ctx.callback = callback
+        ctx.event_box = event_box
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        ev = ctx.event_box.pop("ev", None)
+        ctx.callback(ev)
+        return grad_output, None, None
+
+
+class _AttachSideGrad(torch.autograd.Function):
+    """Identity on ``anchor`` in forward; in backward, delivers the side-stream input gradient stored in ``box`` to
+    ``side_input`` without an extra add kernel (used when ``side_input`` has no other consumer on ``current_stream``).
+
+    When ``wait_here`` is ``False``, records ``box['wait_stream'] = side`` so a stream-aware downstream consumer
+    (such as fused triple RMSNorm backward) waits right before reading ``side_grad``, extending overlap across
+    sibling ops like router backward.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        anchor: torch.Tensor,
+        side_input: torch.Tensor,
+        box: dict,
+        side: torch.cuda.Stream,
+        current: torch.cuda.Stream,
+        wait_here: bool = True,
+    ):
+        del side_input
+        ctx.box = box
+        ctx.side = side
+        ctx.current = current
+        ctx.wait_here = wait_here
+        return anchor.view_as(anchor)
+
+    @staticmethod
+    def backward(ctx, grad_anchor: torch.Tensor | None):
+        finish = ctx.box.pop("finish_phase1", None)
+        if finish is not None:
+            finish(None)
+        side_grad = ctx.box.pop("side_grad", None)
+        if side_grad is not None:
+            if ctx.wait_here:
+                ctx.current.wait_stream(ctx.side)
+            else:
+                ctx.box["wait_stream"] = ctx.side
+            if side_grad.is_cuda:
+                side_grad.record_stream(ctx.current)
+        return grad_anchor, side_grad, None, None, None, None
+
+
 class _TwoPhaseSideHandle:
     """Deferred phase-2 handle returned by a two-phase ``side_fn`` in :func:`run_with_side_stream`: phase 1 runs on
     ``side`` beside DeepEP dispatch; ``launch_phase2(ev)`` runs phase 2 on ``side`` after DeepEP combine is enqueued on
     ``current`` (waiting only on the pre-combine event ``ev``, so combine acquires its SMs first without starvation)."""
 
-    __slots__ = ("_phase2_fn", "_side", "_current", "out")
+    __slots__ = (
+        "_phase2_fn",
+        "_side",
+        "_current",
+        "out",
+        "mid_graph",
+        "detached_mid",
+        "shared_box",
+        "external_grad_attach",
+    )
 
-    def __init__(self, phase2_fn: Callable[[], torch.Tensor], side: torch.cuda.Stream, current: torch.cuda.Stream):
+    def __init__(
+        self,
+        phase2_fn: Callable[[], torch.Tensor] | None,
+        side: torch.cuda.Stream,
+        current: torch.cuda.Stream,
+        *,
+        out: torch.Tensor | None = None,
+        mid_graph: torch.Tensor | None = None,
+        detached_mid: torch.Tensor | None = None,
+        shared_box: dict | None = None,
+        external_grad_attach: bool = False,
+    ):
         self._phase2_fn = phase2_fn
         self._side = side
         self._current = current
-        self.out: torch.Tensor | None = None
+        self.out: torch.Tensor | None = out
+        self.mid_graph = mid_graph
+        self.detached_mid = detached_mid
+        self.shared_box = shared_box
+        self.external_grad_attach = external_grad_attach
 
     def launch_phase2(self, ready_event: torch.cuda.Event | None = None) -> None:
-        if self.out is not None:
+        if self.out is not None or self._phase2_fn is None:
             return
         if ready_event is not None:
             self._side.wait_event(ready_event)
@@ -261,18 +412,28 @@ def run_with_side_stream(
             current.wait_stream(side)
             side_out_graph.record_stream(current)
             return main_out, side_out_graph
-        box = {"side_out_graph": side_out_graph, "detached_x": detached_x}
+        handle = side_out_raw if isinstance(side_out_raw, _TwoPhaseSideHandle) else None
+        box: dict = handle.shared_box if (handle is not None and handle.shared_box is not None) else {}
+        box["side_out_graph"] = side_out_graph
+        box["detached_x"] = detached_x
+        if handle is not None and handle.mid_graph is not None and handle.detached_mid is not None:
+            box["mid_graph"] = handle.mid_graph
+            box["detached_mid"] = handle.detached_mid
         if main_out.requires_grad:
+            if not (handle is not None and handle.external_grad_attach):
 
-            def _add_side_grad(grad: torch.Tensor) -> torch.Tensor:
-                side_grad = box.pop("side_grad", None)
-                if side_grad is None:
-                    return grad
-                current.wait_stream(side)
-                side_grad.record_stream(current)
-                return grad + side_grad
+                def _add_side_grad(grad: torch.Tensor) -> torch.Tensor:
+                    finish = box.pop("finish_phase1", None)
+                    if finish is not None:
+                        finish(None)
+                    side_grad = box.pop("side_grad", None)
+                    if side_grad is None:
+                        return grad
+                    current.wait_stream(side)
+                    side_grad.record_stream(current)
+                    return grad + side_grad
 
-            x.register_hook(_add_side_grad)
+                x.register_hook(_add_side_grad)
             return _EagerSideStreamJoin.apply(main_out, side_out_graph.detach(), box, side, current)
         return main_out, _DetachedSideStreamJoin.apply(x, side_out_graph.detach(), box, side, current)
     # Applied on ``current`` so ``_SideStreamFork.backward`` runs on ``current`` and joins ``side`` back to it.
@@ -332,6 +493,7 @@ class EPMoELayerBase(
     _ROUTER_ATTR: str | None = "gate"
     _allow_shared_overlap: bool = True
     _pending_after_combine: Callable[[torch.cuda.Event | None], None] | None = None
+    _pending_after_bwd_combine: Callable[[torch.cuda.Event | None], None] | None = None
 
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
@@ -377,13 +539,20 @@ class EPMoELayerBase(
 
     def can_overlap_shared(self, tensor: torch.Tensor) -> bool:
         """Whether this layer may run its shared/dense MLP branch on the side stream for ``tensor``."""
-        return (
+        if not (
             self._allow_shared_overlap
             and self.ep_size > 1
             and tensor.is_cuda
             and shared_overlap_enabled()
             and not torch.compiler.is_compiling()
-        )
+        ):
+            return False
+        min_tokens = shared_overlap_min_tokens()
+        if min_tokens > 0:
+            shape = getattr(tensor, "shape", None)
+            if shape is not None and len(shape) >= 2 and shape[-1] > 0 and tensor.numel() // shape[-1] < min_tokens:
+                return False
+        return True
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor, **kwargs): ...
@@ -467,6 +636,7 @@ class EPMoELayerBase(
         # Cleared when activation offloading is active, whose saved-tensor hooks assume the default stream.
         self._allow_shared_overlap: bool = True
         self._pending_after_combine: Callable[[torch.cuda.Event | None], None] | None = None
+        self._pending_after_bwd_combine: Callable[[torch.cuda.Event | None], None] | None = None
 
     def _adopt_routing(self, original_layer: nn.Module) -> None:
         """Read the routing knobs the forward consumes. An override calls ``super()`` first and may read the router."""
@@ -599,6 +769,7 @@ class EPMoELayerBase(
         input_dtype: torch.dtype,
         *,
         after_combine: Callable[[torch.cuda.Event | None], None] | None = None,
+        after_bwd_combine: Callable[[torch.cuda.Event | None], None] | None = None,
     ) -> torch.Tensor:
         """Dispatch -> expert compute -> combine, with the expert-TP sum in token space outside that span:
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
@@ -620,10 +791,18 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
+        bwd_event_box: dict | None = None
+        if after_bwd_combine is not None and flat.is_cuda and torch.is_grad_enabled() and flat.requires_grad:
+            bwd_event_box = {}
+            flat = _BwdAfterDispatchCombineHook.apply(flat, after_bwd_combine, bwd_event_box)
+
         with self._perf("ep.dispatch"):
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
+
+        if bwd_event_box is not None and recv_x.requires_grad:
+            recv_x = _BwdCombineEventMarker.apply(recv_x, bwd_event_box)
 
         with self._perf("ep.expert_compute"):
             output = self._compute_experts(
