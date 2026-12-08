@@ -116,11 +116,11 @@ def test_should_use_fast_2816_gates_width_rows_device_and_flags():
     assert _should_use_fast_2816(cpu_big, None) is False
     assert _should_use_fast_2816(torch.empty(_FAST_2816_MIN_ROWS, 512, dtype=torch.bfloat16), w_wrong_width) is False
 
-    # Small row count (< 8192, e.g. 1k*1..4k*1) must never enter fast 2816 path.
+    # Tiny row count (< _FAST_2816_MIN_ROWS, e.g. 1-token decode) must never enter fast 2816 path.
     fake_small = SimpleNamespace(
         is_cuda=True,
-        shape=(4096, _FAST_2816_WIDTH),
-        numel=lambda: 4096 * _FAST_2816_WIDTH,
+        shape=(_FAST_2816_MIN_ROWS - 1, _FAST_2816_WIDTH),
+        numel=lambda: (_FAST_2816_MIN_ROWS - 1) * _FAST_2816_WIDTH,
         dtype=torch.bfloat16,
     )
     with (

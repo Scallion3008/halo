@@ -1,10 +1,8 @@
-"""Blackwell SM100+ RMSNorm and fused residual-add + RMSNorm kernels (Gemma casting mode).
+"""Blackwell SM100+ RMSNorm and fused multi-consumer / residual-add RMSNorm kernels (Gemma casting mode).
 
-For Gemma-4's hidden width ``N = 2816`` (``2048 + 512 + 256``, zero wasted lanes / column masks), dispatches large
-Blackwell (SM100+) norms through high-occupancy persistent Triton kernels with cached ``CompiledKernel.run`` launch
-(4 waves × 148 SMs backward + 176-CTA parallel ``dW`` reduction), and provides fused ``residual + rms_norm(x, w)`` and
-``rms_norm(a + b, w)`` kernels. Other large widths on Blackwell keep ``quack.rmsnorm``; small shapes, weightless norms,
-and non-Blackwell devices fall back to ``torch.nn.functional.rms_norm``.
+Routes Gemma-4's ``N = 2816`` weighted norms and fused residual/triple-consumer norms through wave-scaled Triton
+kernels with cached ``CompiledKernel.run`` launches; other large Blackwell norms use ``quack.rmsnorm``, and small
+shapes, weightless norms, and non-Blackwell devices fall back to ``torch.nn.functional.rms_norm``.
 """
 
 from __future__ import annotations
@@ -30,16 +28,20 @@ _QUACK_SMALL_HEAD_MIN_ROWS = 32_768
 _QUACK_SMALL_HEAD_MIN_NUMEL = 8_000_000
 
 # Tuned on B300 (148 SMs) for Gemma 4 hidden width N = 2816:
-# Direct CompiledKernel.run Triton beats F.rms_norm from rows >= 8192 (74.6 us vs 101.2 us) and beats quack across
-# every shape 8k..32k (1.3x-1.5x GPU, ~2x lower CPU launch overhead) while keeping F.rms_norm below 8192 (zero
-# 1k*1..4k*1 regression).
+# Direct CompiledKernel.run Triton beats F.rms_norm and quack from rows >= 8192 (1.3x-1.5x GPU, ~2x lower CPU
+# launch overhead; triple-consumer norm+skip fuses 3 norms + 3 residual adds into one pass). Below 8192 rows,
+# F.rms_norm avoids Python autograd.Function overhead and preserves exact bf16 router-tie parity at 1k..4k.
 _FAST_2816_WIDTH = 2816
 _FAST_2816_MIN_ROWS = 8192
 _FAST_2816_BWD_WAVES = 4
 _FAST_2816_BWD_STAGES = 3
+_FAST_2816_TRIPLE_BWD_WAVES = 2
+_FAST_2816_TRIPLE_BWD_STAGES = 2
 _FAST_2816_SUM_BLOCK_P = 64
-_FAST_2816_SUM_BLOCK_C = 16
+_FAST_2816_SUM_BLOCK_C = 32
 _FAST_2816_SUM_BLOCKS = triton.cdiv(_FAST_2816_WIDTH, _FAST_2816_SUM_BLOCK_C)
+_FAST_2816_TRIPLE_SUM_BLOCK_C = 64
+_FAST_2816_TRIPLE_SUM_BLOCKS = 3 * triton.cdiv(_FAST_2816_WIDTH, _FAST_2816_TRIPLE_SUM_BLOCK_C)
 
 
 def quack_rms_norm_enabled() -> bool:
@@ -210,6 +212,153 @@ def _rmsnorm_bwd_2816_kernel(
         tl.store(part_ptr + pbase + c2, acc2)
 
 
+@triton.jit(do_not_specialize=["rows", "eps"], do_not_specialize_on_alignment=["w1_ptr", "w2_ptr", "w3_ptr"])
+def _triple_rmsnorm_fwd_2816_kernel(
+    x_ptr,
+    w1_ptr,
+    w2_ptr,
+    w3_ptr,
+    y1_ptr,
+    y2_ptr,
+    y3_ptr,
+    rstd_ptr,
+    rows,
+    eps,
+):
+    row = tl.program_id(0).to(tl.int64)
+    base = row * 2816
+    c0 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 2048), 8), 8)
+    c1 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 512), 8), 8) + 2048
+    c2 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 256), 8), 8) + 2560
+
+    x0f = tl.load(x_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+    x1f = tl.load(x_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+    x2f = tl.load(x_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+    ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
+    inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
+    tl.store(rstd_ptr + row, inv_rms)
+
+    x0n = x0f * inv_rms
+    x1n = x1f * inv_rms
+    x2n = x2f * inv_rms
+    out_ty = y1_ptr.dtype.element_ty
+
+    tl.store(y1_ptr + base + c0, (x0n * tl.load(w1_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y1_ptr + base + c1, (x1n * tl.load(w1_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y1_ptr + base + c2, (x2n * tl.load(w1_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+
+    tl.store(y2_ptr + base + c0, (x0n * tl.load(w2_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y2_ptr + base + c1, (x1n * tl.load(w2_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y2_ptr + base + c2, (x2n * tl.load(w2_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+
+    tl.store(y3_ptr + base + c0, (x0n * tl.load(w3_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y3_ptr + base + c1, (x1n * tl.load(w3_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    tl.store(y3_ptr + base + c2, (x2n * tl.load(w3_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+
+
+@triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["w1_ptr", "w2_ptr", "w3_ptr"])
+def _triple_rmsnorm_bwd_2816_kernel(
+    x_ptr,
+    w1_ptr,
+    w2_ptr,
+    w3_ptr,
+    dy1_ptr,
+    dy2_ptr,
+    dy3_ptr,
+    dskip_ptr,
+    rstd_ptr,
+    dx_ptr,
+    part_ptr,
+    rows,
+    HAS_SKIP: tl.constexpr,
+    WEIGHT_GRAD: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
+    c0 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 2048), 8), 8)
+    c1 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 512), 8), 8) + 2048
+    c2 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 256), 8), 8) + 2560
+
+    if WEIGHT_GRAD:
+        a10 = tl.zeros([2048], dtype=tl.float32)
+        a11 = tl.zeros([512], dtype=tl.float32)
+        a12 = tl.zeros([256], dtype=tl.float32)
+        a20 = tl.zeros([2048], dtype=tl.float32)
+        a21 = tl.zeros([512], dtype=tl.float32)
+        a22 = tl.zeros([256], dtype=tl.float32)
+        a30 = tl.zeros([2048], dtype=tl.float32)
+        a31 = tl.zeros([512], dtype=tl.float32)
+        a32 = tl.zeros([256], dtype=tl.float32)
+
+    for row in tl.range(pid, rows, n_progs, num_stages=NUM_STAGES):
+        base = row * 2816
+        inv_rms = tl.load(rstd_ptr + row)
+        x0 = tl.load(x_ptr + base + c0, eviction_policy="evict_first").to(tl.float32) * inv_rms
+        x1 = tl.load(x_ptr + base + c1, eviction_policy="evict_first").to(tl.float32) * inv_rms
+        x2 = tl.load(x_ptr + base + c2, eviction_policy="evict_first").to(tl.float32) * inv_rms
+
+        d0 = tl.load(dy1_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        d1 = tl.load(dy1_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        d2 = tl.load(dy1_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+        if WEIGHT_GRAD:
+            a10 += d0 * x0
+            a11 += d1 * x1
+            a12 += d2 * x2
+        g0 = d0 * tl.load(w1_ptr + c0).to(tl.float32)
+        g1 = d1 * tl.load(w1_ptr + c1).to(tl.float32)
+        g2 = d2 * tl.load(w1_ptr + c2).to(tl.float32)
+
+        d0 = tl.load(dy2_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        d1 = tl.load(dy2_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        d2 = tl.load(dy2_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+        if WEIGHT_GRAD:
+            a20 += d0 * x0
+            a21 += d1 * x1
+            a22 += d2 * x2
+        g0 += d0 * tl.load(w2_ptr + c0).to(tl.float32)
+        g1 += d1 * tl.load(w2_ptr + c1).to(tl.float32)
+        g2 += d2 * tl.load(w2_ptr + c2).to(tl.float32)
+
+        d0 = tl.load(dy3_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        d1 = tl.load(dy3_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        d2 = tl.load(dy3_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+        if WEIGHT_GRAD:
+            a30 += d0 * x0
+            a31 += d1 * x1
+            a32 += d2 * x2
+        g0 += d0 * tl.load(w3_ptr + c0).to(tl.float32)
+        g1 += d1 * tl.load(w3_ptr + c1).to(tl.float32)
+        g2 += d2 * tl.load(w3_ptr + c2).to(tl.float32)
+
+        # Linearity of RMSNorm backward: sum_k (g_k - x_n * mean(g_k * x_n)) = g_sum - x_n * mean(g_sum * x_n).
+        mean = (tl.sum(g0 * x0, axis=0) + tl.sum(g1 * x1, axis=0) + tl.sum(g2 * x2, axis=0)) * (1.0 / 2816.0)
+        dx0 = (g0 - x0 * mean) * inv_rms
+        dx1 = (g1 - x1 * mean) * inv_rms
+        dx2 = (g2 - x2 * mean) * inv_rms
+        if HAS_SKIP:
+            dx0 += tl.load(dskip_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+            dx1 += tl.load(dskip_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+            dx2 += tl.load(dskip_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+        out_ty = dx_ptr.dtype.element_ty
+        tl.store(dx_ptr + base + c0, dx0.to(out_ty), eviction_policy="evict_first")
+        tl.store(dx_ptr + base + c1, dx1.to(out_ty), eviction_policy="evict_first")
+        tl.store(dx_ptr + base + c2, dx2.to(out_ty), eviction_policy="evict_first")
+
+    if WEIGHT_GRAD:
+        stride_w = n_progs * 2816
+        pbase = pid * 2816
+        tl.store(part_ptr + pbase + c0, a10)
+        tl.store(part_ptr + pbase + c1, a11)
+        tl.store(part_ptr + pbase + c2, a12)
+        tl.store(part_ptr + stride_w + pbase + c0, a20)
+        tl.store(part_ptr + stride_w + pbase + c1, a21)
+        tl.store(part_ptr + stride_w + pbase + c2, a22)
+        tl.store(part_ptr + 2 * stride_w + pbase + c0, a30)
+        tl.store(part_ptr + 2 * stride_w + pbase + c1, a31)
+        tl.store(part_ptr + 2 * stride_w + pbase + c2, a32)
+
+
 @triton.jit(do_not_specialize=["programs"])
 def _dw_sum_2816_kernel(
     partials,
@@ -227,6 +376,38 @@ def _dw_sum_2816_kernel(
         mask = (part < programs)[:, None] & cmask[None, :]
         acc += tl.load(partials + part.to(tl.int64)[:, None] * N + col[None, :], mask=mask, other=0.0)
     tl.store(grad_weight + col, tl.sum(acc, axis=0).to(grad_weight.dtype.element_ty), mask=cmask)
+
+
+@triton.jit(do_not_specialize=["programs"])
+def _dw_sum_triple_2816_kernel(
+    partials,
+    grad_w1,
+    grad_w2,
+    grad_w3,
+    programs,
+    N: tl.constexpr,
+    BLOCK_P: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+):
+    blocks_per_w = N // BLOCK_C
+    pid = tl.program_id(0)
+    w_idx = pid // blocks_per_w
+    c_block = pid % blocks_per_w
+    col = c_block * BLOCK_C + tl.arange(0, BLOCK_C)
+    cmask = col < N
+    base_w = w_idx.to(tl.int64) * programs.to(tl.int64) * N
+    acc = tl.zeros([BLOCK_P, BLOCK_C], dtype=tl.float32)
+    for first in range(0, programs, BLOCK_P):
+        part = first + tl.arange(0, BLOCK_P)
+        mask = (part < programs)[:, None] & cmask[None, :]
+        acc += tl.load(partials + base_w + part.to(tl.int64)[:, None] * N + col[None, :], mask=mask, other=0.0)
+    out = tl.sum(acc, axis=0)
+    if w_idx == 0:
+        tl.store(grad_w1 + col, out.to(grad_w1.dtype.element_ty), mask=cmask)
+    elif w_idx == 1:
+        tl.store(grad_w2 + col, out.to(grad_w2.dtype.element_ty), mask=cmask)
+    else:
+        tl.store(grad_w3 + col, out.to(grad_w3.dtype.element_ty), mask=cmask)
 
 
 # Cached compiled-kernel tuples ``(run, function, packed_metadata)`` keyed by ``(device_index, act_dtype, weight_dtype)``
@@ -261,7 +442,7 @@ def _get_or_compile_2816(
     if entry is not None:
         return entry
 
-    # Compile all 6 binaries once on small 16-row dummy buffers (all row counts share one binary via do_not_specialize).
+    # Compile all binaries once on small 16-row dummy buffers (all row counts share one binary via do_not_specialize).
     rows = 16
     x = torch.zeros(rows, _FAST_2816_WIDTH, device=device, dtype=act_dtype)
     w = torch.ones(_FAST_2816_WIDTH, device=device, dtype=weight_dtype)
@@ -270,6 +451,7 @@ def _get_or_compile_2816(
     rstd = torch.ones(rows, device=device, dtype=torch.float32)
     dx = torch.empty_like(x)
     part = torch.empty(rows, _FAST_2816_WIDTH, device=device, dtype=torch.float32)
+    part3 = torch.empty(3 * rows, _FAST_2816_WIDTH, device=device, dtype=torch.float32)
     dw = torch.empty_like(w)
 
     ck_fwd = _rmsnorm_fwd_2816_kernel[(rows,)](
@@ -294,6 +476,90 @@ def _get_or_compile_2816(
         N=_FAST_2816_WIDTH,
         BLOCK_P=_FAST_2816_SUM_BLOCK_P,
         BLOCK_C=_FAST_2816_SUM_BLOCK_C,
+        num_warps=8,
+    )
+    ck_t_fwd = _triple_rmsnorm_fwd_2816_kernel[(rows,)](x, w, w, w, y, y, y, rstd, rows, 1e-6, num_warps=4)
+    ck_t_bwd_swg = _triple_rmsnorm_bwd_2816_kernel[(rows,)](
+        x,
+        w,
+        w,
+        w,
+        x,
+        x,
+        x,
+        x,
+        rstd,
+        dx,
+        part3,
+        rows,
+        HAS_SKIP=True,
+        WEIGHT_GRAD=True,
+        NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+        num_warps=4,
+    )
+    ck_t_bwd_nswg = _triple_rmsnorm_bwd_2816_kernel[(rows,)](
+        x,
+        w,
+        w,
+        w,
+        x,
+        x,
+        x,
+        x,
+        rstd,
+        dx,
+        part3,
+        rows,
+        HAS_SKIP=False,
+        WEIGHT_GRAD=True,
+        NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+        num_warps=4,
+    )
+    ck_t_bwd_snowg = _triple_rmsnorm_bwd_2816_kernel[(rows,)](
+        x,
+        w,
+        w,
+        w,
+        x,
+        x,
+        x,
+        x,
+        rstd,
+        dx,
+        part3,
+        rows,
+        HAS_SKIP=True,
+        WEIGHT_GRAD=False,
+        NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+        num_warps=4,
+    )
+    ck_t_bwd_nsnowg = _triple_rmsnorm_bwd_2816_kernel[(rows,)](
+        x,
+        w,
+        w,
+        w,
+        x,
+        x,
+        x,
+        x,
+        rstd,
+        dx,
+        part3,
+        rows,
+        HAS_SKIP=False,
+        WEIGHT_GRAD=False,
+        NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+        num_warps=4,
+    )
+    ck_t_sum = _dw_sum_triple_2816_kernel[(_FAST_2816_TRIPLE_SUM_BLOCKS,)](
+        part3,
+        dw,
+        dw,
+        dw,
+        rows,
+        N=_FAST_2816_WIDTH,
+        BLOCK_P=_FAST_2816_SUM_BLOCK_P,
+        BLOCK_C=_FAST_2816_TRIPLE_SUM_BLOCK_C,
         num_warps=4,
     )
 
@@ -304,6 +570,12 @@ def _get_or_compile_2816(
         "bwd_wg": _pack_compiled(ck_bwd_wg),
         "bwd_nowg": _pack_compiled(ck_bwd_nowg),
         "sum": _pack_compiled(ck_sum),
+        "triple_fwd": _pack_compiled(ck_t_fwd),
+        "triple_bwd_swg": _pack_compiled(ck_t_bwd_swg),
+        "triple_bwd_nswg": _pack_compiled(ck_t_bwd_nswg),
+        "triple_bwd_snowg": _pack_compiled(ck_t_bwd_snowg),
+        "triple_bwd_nsnowg": _pack_compiled(ck_t_bwd_nsnowg),
+        "triple_sum": _pack_compiled(ck_t_sum),
     }
     if all(v is not None for v in packed.values()):
         _compiled_2816_cache[key] = packed  # type: ignore[assignment]
@@ -336,6 +608,12 @@ def _aligned_2d(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     return out if out.data_ptr() % 16 == 0 else out.clone()
 
 
+def _bwd_progs_2816(rows: int, device_index: int, *, max_waves: int = _FAST_2816_BWD_WAVES) -> int:
+    sm = _sm_count(device_index)
+    waves = 1 if rows <= 2048 else (2 if rows <= 4096 else max_waves)
+    return max(1, min(rows, sm * waves))
+
+
 def _run_bwd_2816(
     x2: torch.Tensor,
     w: torch.Tensor,
@@ -349,7 +627,7 @@ def _run_bwd_2816(
     dx = torch.empty(grad_out.shape, dtype=x2.dtype, device=x2.device)
     dev = x2.device
     idx = dev.index if dev.index is not None else torch.cuda.current_device()
-    progs = max(1, min(rows, _sm_count(idx) * _FAST_2816_BWD_WAVES))
+    progs = _bwd_progs_2816(rows, idx, max_waves=_FAST_2816_BWD_WAVES)
     kernels = _get_or_compile_2816(dev, x2.dtype, w.dtype)
 
     if needs_w:
@@ -372,7 +650,7 @@ def _run_bwd_2816(
                 N=_FAST_2816_WIDTH,
                 BLOCK_P=_FAST_2816_SUM_BLOCK_P,
                 BLOCK_C=_FAST_2816_SUM_BLOCK_C,
-                num_warps=4,
+                num_warps=8,
             )
         return dx, dw
 
@@ -485,6 +763,223 @@ class _FusedAddRMSNorm2816(torch.autograd.Function):
         return dx if needs_a else None, dx if needs_b else None, dw, None
 
 
+class _FusedTripleRMSNormWithSkip2816(torch.autograd.Function):
+    """Fused 3-consumer ``(rms_norm(x, w1), rms_norm(x, w2), rms_norm(x, w3), x)`` for ``N = 2816``.
+
+    Reads ``x`` and computes ``rstd`` once in forward (saving one ``rstd`` instead of three) and fuses all three
+    norm backwards plus the residual skip gradient add into one backward pass and one 1-wave ``dW`` reduction.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        w3: torch.Tensor,
+        eps: float,
+        side_wait_box: dict | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        rows = hidden_states.numel() // _FAST_2816_WIDTH
+        x2 = _aligned_2d(hidden_states, rows, _FAST_2816_WIDTH)
+        y1 = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
+        y2 = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
+        y3 = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
+        rstd = torch.empty(rows, device=x2.device, dtype=torch.float32)
+        kernels = _get_or_compile_2816(x2.device, x2.dtype, w1.dtype)
+        if kernels:
+            st = torch.cuda.current_stream(x2.device).cuda_stream
+            f_run, f_fn, f_meta = kernels["triple_fwd"]
+            f_run(rows, 1, 1, st, f_fn, f_meta, None, None, None, x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps)
+        else:
+            _triple_rmsnorm_fwd_2816_kernel[(rows,)](x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps, num_warps=4)
+        ctx.save_for_backward(x2, w1, w2, w3, rstd)
+        ctx.orig_shape = hidden_states.shape
+        ctx.side_wait_box = side_wait_box
+        return y1, y2, y3, hidden_states.view_as(hidden_states)
+
+    @staticmethod
+    def backward(
+        ctx,
+        dy1: torch.Tensor | None,
+        dy2: torch.Tensor | None,
+        dy3: torch.Tensor | None,
+        d_skip: torch.Tensor | None,
+    ):
+        x2, w1, w2, w3, rstd = ctx.saved_tensors
+        dev = x2.device
+        wait_box = ctx.side_wait_box
+        if wait_box is not None:
+            wait_stream = wait_box.pop("wait_stream", None)
+            if wait_stream is not None:
+                torch.cuda.current_stream(dev).wait_stream(wait_stream)
+
+        needs_x, needs_w1, needs_w2, needs_w3 = ctx.needs_input_grad[:4]
+        needs_any_w = needs_w1 or needs_w2 or needs_w3
+        if not (needs_x or needs_any_w):
+            return None, None, None, None, None, None
+
+        # Rare partial-gradient fallback (e.g. a downstream consumer received no loss): accumulate per active branch.
+        if dy1 is None or dy2 is None or dy3 is None:
+            dx_total = d_skip.clone() if (d_skip is not None and needs_x) else None
+            dws: list[torch.Tensor | None] = [None, None, None]
+            for i, (wi, dyi, nwi) in enumerate(((w1, dy1, needs_w1), (w2, dy2, needs_w2), (w3, dy3, needs_w3))):
+                if dyi is None or not (needs_x or nwi):
+                    continue
+                dxi, dwi = _run_bwd_2816(x2, wi, rstd, dyi, needs_w=nwi)
+                if needs_x:
+                    dx_total = dxi if dx_total is None else (dx_total + dxi)
+                dws[i] = dwi
+            return dx_total if needs_x else None, dws[0], dws[1], dws[2], None, None
+
+        rows = x2.shape[0]
+        dy1_2 = _aligned_2d(dy1, rows, _FAST_2816_WIDTH)
+        dy2_2 = _aligned_2d(dy2, rows, _FAST_2816_WIDTH)
+        dy3_2 = _aligned_2d(dy3, rows, _FAST_2816_WIDTH)
+        has_skip = d_skip is not None
+        dskip_2 = _aligned_2d(d_skip, rows, _FAST_2816_WIDTH) if has_skip else x2
+        dx = torch.empty(ctx.orig_shape, dtype=x2.dtype, device=dev)
+
+        idx = dev.index if dev.index is not None else torch.cuda.current_device()
+        progs = _bwd_progs_2816(rows, idx, max_waves=_FAST_2816_TRIPLE_BWD_WAVES)
+        kernels = _get_or_compile_2816(dev, x2.dtype, w1.dtype)
+        st = torch.cuda.current_stream(dev).cuda_stream
+
+        dw1 = dw2 = dw3 = None
+        if needs_any_w:
+            partials = _stream_partials_2816(dev, idx, st, 3 * progs)
+            dw1 = torch.empty_like(w1)
+            dw2 = torch.empty_like(w2)
+            dw3 = torch.empty_like(w3)
+            if kernels:
+                b_key = "triple_bwd_swg" if has_skip else "triple_bwd_nswg"
+                b_run, b_fn, b_meta = kernels[b_key]
+                s_run, s_fn, s_meta = kernels["triple_sum"]
+                b_run(
+                    progs,
+                    1,
+                    1,
+                    st,
+                    b_fn,
+                    b_meta,
+                    None,
+                    None,
+                    None,
+                    x2,
+                    w1,
+                    w2,
+                    w3,
+                    dy1_2,
+                    dy2_2,
+                    dy3_2,
+                    dskip_2,
+                    rstd,
+                    dx,
+                    partials,
+                    rows,
+                )
+                s_run(
+                    _FAST_2816_TRIPLE_SUM_BLOCKS,
+                    1,
+                    1,
+                    st,
+                    s_fn,
+                    s_meta,
+                    None,
+                    None,
+                    None,
+                    partials,
+                    dw1,
+                    dw2,
+                    dw3,
+                    progs,
+                )
+            else:
+                _triple_rmsnorm_bwd_2816_kernel[(progs,)](
+                    x2,
+                    w1,
+                    w2,
+                    w3,
+                    dy1_2,
+                    dy2_2,
+                    dy3_2,
+                    dskip_2,
+                    rstd,
+                    dx,
+                    partials,
+                    rows,
+                    HAS_SKIP=has_skip,
+                    WEIGHT_GRAD=True,
+                    NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+                    num_warps=4,
+                )
+                _dw_sum_triple_2816_kernel[(_FAST_2816_TRIPLE_SUM_BLOCKS,)](
+                    partials,
+                    dw1,
+                    dw2,
+                    dw3,
+                    progs,
+                    N=_FAST_2816_WIDTH,
+                    BLOCK_P=_FAST_2816_SUM_BLOCK_P,
+                    BLOCK_C=_FAST_2816_TRIPLE_SUM_BLOCK_C,
+                    num_warps=4,
+                )
+        elif kernels:
+            b_key = "triple_bwd_snowg" if has_skip else "triple_bwd_nsnowg"
+            b_run, b_fn, b_meta = kernels[b_key]
+            b_run(
+                progs,
+                1,
+                1,
+                st,
+                b_fn,
+                b_meta,
+                None,
+                None,
+                None,
+                x2,
+                w1,
+                w2,
+                w3,
+                dy1_2,
+                dy2_2,
+                dy3_2,
+                dskip_2,
+                rstd,
+                dx,
+                rstd,
+                rows,
+            )
+        else:
+            _triple_rmsnorm_bwd_2816_kernel[(progs,)](
+                x2,
+                w1,
+                w2,
+                w3,
+                dy1_2,
+                dy2_2,
+                dy3_2,
+                dskip_2,
+                rstd,
+                dx,
+                rstd,
+                rows,
+                HAS_SKIP=has_skip,
+                WEIGHT_GRAD=False,
+                NUM_STAGES=_FAST_2816_TRIPLE_BWD_STAGES,
+                num_warps=4,
+            )
+
+        return (
+            dx if needs_x else None,
+            dw1 if needs_w1 else None,
+            dw2 if needs_w2 else None,
+            dw3 if needs_w3 else None,
+            None,
+            None,
+        )
+
+
 def _should_use_fast_2816(hidden_states: torch.Tensor, weight: torch.Tensor | None) -> bool:
     if (
         weight is None
@@ -587,7 +1082,7 @@ def fused_add_rms_norm(
     weight: torch.Tensor | None,
     eps: float,
 ) -> torch.Tensor:
-    """Compute ``rms_norm_gemma(a + b, weight, eps)`` in one Blackwell Triton pass for large ``N=2816`` weighted
+    """Compute ``rms_norm_gemma(a + b, weight, eps)`` in one Blackwell Triton pass for ``N=2816`` weighted
     norms, falling back to ``rms_norm_gemma(a + b, ...)`` otherwise."""
     if (
         _should_use_fast_2816(a, weight)
@@ -599,3 +1094,36 @@ def fused_add_rms_norm(
         assert weight is not None
         return _FusedAddRMSNorm2816.apply(a, b, weight, eps)
     return rms_norm_gemma(a + b, weight, eps)
+
+
+def fused_triple_rms_norm_with_skip(
+    hidden_states: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    w3: torch.Tensor,
+    eps: float,
+    *,
+    side_wait_box: dict | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute ``(rms_norm_gemma(x, w1), rms_norm_gemma(x, w2), rms_norm_gemma(x, w3), x)`` in one Blackwell Triton
+    pass for ``N=2816``, fusing all three norm backwards and the skip-connection gradient add into a single pass."""
+    if (
+        _should_use_fast_2816(hidden_states, w1)
+        and type(w2) in (torch.Tensor, torch.nn.Parameter)
+        and type(w3) in (torch.Tensor, torch.nn.Parameter)
+        and w2.is_cuda
+        and w3.is_cuda
+        and w2.dtype == w1.dtype
+        and w3.dtype == w1.dtype
+        and w2.ndim == 1
+        and w3.ndim == 1
+        and w2.shape[0] == _FAST_2816_WIDTH
+        and w3.shape[0] == _FAST_2816_WIDTH
+    ):
+        return _FusedTripleRMSNormWithSkip2816.apply(hidden_states, w1, w2, w3, eps, side_wait_box)
+    return (
+        rms_norm_gemma(hidden_states, w1, eps),
+        rms_norm_gemma(hidden_states, w2, eps),
+        rms_norm_gemma(hidden_states, w3, eps),
+        hidden_states,
+    )
