@@ -3,6 +3,8 @@ reduce through ``inv_map`` in fp32 instead of the bf16 CAS-loop ``index_add_`` t
 
 from __future__ import annotations
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
@@ -204,15 +206,32 @@ class MoEWeightedUnpermute(torch.autograd.Function):
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 
-def expert_bias_grad(grad_out: torch.Tensor, eids: torch.Tensor, num_experts: int) -> torch.Tensor:
+@functools.cache
+def _onehot_columns(width: int, device: torch.device) -> torch.Tensor:
+    """``arange(width)`` on ``device``, built once instead of per gradient; a normal tensor even when first asked for
+    under inference mode."""
+    with torch.inference_mode(False):
+        return torch.arange(width, device=device)
+
+
+def expert_onehot(eids: torch.Tensor, num_experts: int, dtype: torch.dtype) -> torch.Tensor:
+    """``onehot[t, e]`` = 1 where token t routed to expert e, ``[N, num_experts rounded up to 8]`` in ``dtype``: stored
+    token-major over the experts rounded up to 8, no leading dimension of :func:`expert_bias_grad`'s GEMM is the
+    receive's length, which off a multiple of 8 sends cuBLAS to an unaligned kernel three times slower."""
+    return (eids.unsqueeze(1) == _onehot_columns(-(-num_experts // 8) * 8, eids.device)).to(dtype)
+
+
+def expert_bias_grad(
+    grad_out: torch.Tensor, eids: torch.Tensor, num_experts: int, onehot: torch.Tensor | None = None
+) -> torch.Tensor:
     """The gradient of an expert bias gathered to expert-sorted tokens, ``[num_experts, N]``: the one GEMM
     ``onehot(eids)ᵀ @ grad_out``, accumulated in fp32 (on the tensor cores for a bf16 ``grad_out``). The default
-    index_add_ is a bf16 atomic scatter that serializes, as all of an expert's tokens hit one bias row."""
-    # onehot[t, e] = 1 where token t routed to expert e; (onehotᵀ [E, N] @ [N, I]) sums grad per expert. Stored
-    # token-major over the experts rounded up to 8, no leading dimension is the receive's length, which off a
-    # multiple of 8 sends cuBLAS to an unaligned kernel three times slower.
-    experts = torch.arange(-(-num_experts // 8) * 8, device=eids.device)
-    onehot = (eids.unsqueeze(1) == experts).to(grad_out.dtype)
+    index_add_ is a bf16 atomic scatter that serializes, as all of an expert's tokens hit one bias row. ``onehot`` is
+    :func:`expert_onehot` of these ``eids``, for a caller taking two biases' gradients over one receive; one of
+    another dtype than ``grad_out`` is rebuilt."""
+    # (onehotᵀ [E, N] @ [N, I]) sums grad per expert.
+    if onehot is None or onehot.dtype != grad_out.dtype:
+        onehot = expert_onehot(eids, num_experts, grad_out.dtype)
     return (onehot.T @ grad_out)[:num_experts]
 
 
