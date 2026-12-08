@@ -8,12 +8,13 @@ from liger_kernel.transformers.functional import liger_fused_linear_cross_entrop
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import env_flag, env_int
+from halo.env import env_flag, env_float, env_int
 from halo.kernels.centered_rmsnorm import centered_rmsnorm_add_frozen_weight, centered_rmsnorm_frozen_weight
 from halo.kernels.fused_mul_sigmoid import fused_mul_sigmoid
 from halo.kernels.fused_qk_norm_rope import fused_qk_norm_rope
 from halo.kernels.strided_rmsnorm import strided_rmsnorm_unscaled
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.head_transform import resolve_head_transform
 from halo.models.peft_lora_fast import try_joint_lora_3
 
@@ -31,7 +32,11 @@ UPSTREAM_COND_GEN_CLS = getattr(modeling_muse_glimmer, "MuseGlimmerForConditiona
 UPSTREAM_COND_GEN_FORWARD = UPSTREAM_COND_GEN_CLS.forward if UPSTREAM_COND_GEN_CLS is not None else None
 _SUPERVISED_HEAD_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_SUPERVISED_HEAD_MIN_TOKENS", 2048)
 _FUSED_HEAD_CE_MIN_TOKENS = env_int("HALO_MUSE_GLIMMER_FUSED_HEAD_CE_MIN_TOKENS", 2048)
+_ADAPTIVE_GC = env_flag("HALO_MUSE_GLIMMER_ADAPTIVE_GC", True)
+_GC_BUDGET_FRACTION = env_float("HALO_MUSE_GLIMMER_GC_BUDGET_FRACTION", 0.85)
 _HEAD_TRANSFORM_ATTR = "_halo_glimmer_head_transform"
+_ADAPTIVE_GC_ATTR = "_halo_glimmer_adaptive_gc_state"
+_MIN_BYTES_PER_TOKEN_LAYER = 200 * 1024
 _MAX_PERSISTENT_COLS = 16384
 _MAX_STRIDED_RMS_COLS = 1024
 _MAX_ROPE_DIM = 512
@@ -235,6 +240,10 @@ def _fused_cond_gen_forward(self, *args, **kwargs):
     model_kwargs.pop("logits_to_keep", None)
     model_kwargs["return_dict"] = True
 
+    ref_targets = shift_labels if shift_labels is not None else labels
+    if _ADAPTIVE_GC and ref_targets is not None:
+        _maybe_update_adaptive_gc(self, int(ref_targets.numel()), head.weight.device)
+
     outputs = self.model(*args, **model_kwargs)
     hidden = outputs.last_hidden_state
     if not hidden.is_cuda:
@@ -321,6 +330,80 @@ def _fused_cond_gen_forward(self, *args, **kwargs):
         valid_mask = flat_targets != -100
         out.token_accuracy = ((pred_tokens == flat_targets) & valid_mask).sum().float() / valid_mask.sum().clamp(min=1)
     return out
+
+
+def _select_uncheckpointed_indices(layers: list, n_uncheck: int) -> set[int]:
+    """Prioritize full-attention O(S^2) layers first, then evenly spaced sliding-window layers."""
+    if n_uncheck <= 0:
+        return set()
+    if n_uncheck >= len(layers):
+        return set(range(len(layers)))
+    full_idx = [
+        i for i, layer in enumerate(layers) if getattr(getattr(layer, "self_attn", None), "sliding_window", None) is None
+    ]
+    chosen = set(full_idx[:n_uncheck])
+    remaining = n_uncheck - len(chosen)
+    if remaining > 0:
+        slide_idx = [i for i in range(len(layers)) if i not in chosen]
+        if remaining >= len(slide_idx):
+            chosen.update(slide_idx)
+        else:
+            step = len(slide_idx) / remaining
+            chosen.update(slide_idx[int(k * step)] for k in range(remaining))
+    return chosen
+
+
+def _maybe_update_adaptive_gc(model: torch.nn.Module, n_tokens: int, device: torch.device) -> None:
+    """Measure one uncheckpointed layer on step 1, then relax checkpointing within the VRAM budget on step 2."""
+    if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+        return
+    state = getattr(model, _ADAPTIVE_GC_ATTR, None)
+    if state is None:
+        layers = plan_layers(model)
+        if len(layers) < 4 or not all(getattr(layer, "gradient_checkpointing", False) for layer in layers):
+            setattr(model, _ADAPTIVE_GC_ATTR, {"stage": "disabled"})
+            return
+        state = {"stage": "probing", "n_tokens": n_tokens, "layers": layers, "m0": 0, "per_layer": 0}
+        setattr(model, _ADAPTIVE_GC_ATTR, state)
+        layer0 = layers[0]
+        layer0.gradient_checkpointing = False
+        handles: list = []
+
+        def _pre(_mod, _inp):
+            state["m0"] = torch.cuda.memory_allocated(device)
+
+        def _post(_mod, _inp, _out):
+            state["per_layer"] = max(0, torch.cuda.memory_allocated(device) - state["m0"])
+            for h in handles:
+                h.remove()
+            handles.clear()
+
+        handles.append(layer0.register_forward_pre_hook(_pre))
+        handles.append(layer0.register_forward_hook(_post))
+        return
+
+    stage = state["stage"]
+    if stage in ("disabled", "fallback"):
+        return
+    layers = state["layers"]
+    if n_tokens > state["n_tokens"]:
+        for layer in layers:
+            layer.gradient_checkpointing = True
+        state["stage"] = "fallback"
+        return
+    if stage == "probing":
+        step1_peak = torch.cuda.max_memory_allocated(device)
+        step1_res = torch.cuda.max_memory_reserved(device)
+        total_vram = torch.cuda.get_device_properties(device).total_memory
+        budget = int(total_vram * _GC_BUDGET_FRACTION)
+        used = max(step1_peak, int(step1_res * 0.95))
+        headroom = max(0, budget - used)
+        per_layer = max(state["per_layer"], state["n_tokens"] * _MIN_BYTES_PER_TOKEN_LAYER)
+        n_uncheck = min(len(layers), 1 + int(headroom // int(per_layer * 1.15)))
+        uncheck_set = _select_uncheckpointed_indices(layers, n_uncheck)
+        for i, layer in enumerate(layers):
+            layer.gradient_checkpointing = i not in uncheck_set
+        state["stage"] = "active"
 
 
 def apply_muse_glimmer_patches() -> None:
