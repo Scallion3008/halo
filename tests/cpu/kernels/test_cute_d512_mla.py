@@ -7,11 +7,26 @@ import pytest
 import torch
 
 from halo.kernels.cute_d512_mla import (
+    _DW_CTAS_PER_SM,
+    _POST_KV_BLOCK_S,
+    _POST_Q_BLOCK_S,
+    _PREP_BLOCK_S,
+    _REDUCE_DW_BLOCK_D,
+    _REDUCE_DW_BLOCK_R,
     cute_d512_gemma4_mla_attention,
     cute_d512_mla_attention,
     cute_d512_mla_unsupported,
     warm_cute_d512_mla_kernels,
 )
+
+
+def test_triton_helper_tiling_invariants():
+    for val in (_DW_CTAS_PER_SM, _PREP_BLOCK_S, _POST_Q_BLOCK_S, _POST_KV_BLOCK_S, _REDUCE_DW_BLOCK_D, _REDUCE_DW_BLOCK_R):
+        assert val > 0 and (val & (val - 1)) == 0
+    # RoPE skip boundaries ([0:64] and [256:320]) must align cleanly on _REDUCE_DW_BLOCK_D.
+    assert 64 % _REDUCE_DW_BLOCK_D == 0
+    assert 256 % _REDUCE_DW_BLOCK_D == 0
+    assert 512 % _REDUCE_DW_BLOCK_D == 0
 
 
 def test_unsupported_guards_reject_invalid_configs():
