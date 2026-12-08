@@ -39,6 +39,9 @@ logger = logging.getLogger(__name__)
 
 # Per-device side stream for overlapping shared/dense MLPs with DeepEP dispatch/combine.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+# Below this token count per rank, DeepEP combine completes before Python launches the side stream, so the event
+# syncs and autograd fork/join nodes cost more than the overlap saves.
+_SHARED_OVERLAP_MIN_TOKENS = 2048
 _STRIDED_ADD_BLOCK_C = 1024
 _STRIDED_ADD_ROWS = 4
 _STRIDED_ADD_ALIGN_ELEMS = 8
@@ -316,6 +319,11 @@ class EPMoELayerBase(
     # (Gemma4's sibling module), so nothing is adopted, no routing knob read, and only expert grad-sync hooks register.
     _ROUTER_ATTR: str | None = "gate"
 
+    # Safe defaults for test stubs that bypass ``_init_ep_state``.
+    _expert_kernels_warmed: bool = False
+    _strided_add_warmed: bool = False
+    _pending_combine_side_stream: torch.cuda.Stream | None = None
+
     def __init__(self, original_layer: nn.Module, ep_config: EPConfig, weights_already_sharded: bool = False):
         """Wrap ``original_layer``'s MoE compute. Every family runs this order and overrides a step's hook, never the
         sequence. ``weights_already_sharded``: the lazy loader already sliced the experts to this rank's range."""
@@ -360,12 +368,15 @@ class EPMoELayerBase(
 
     def can_overlap_shared(self, tensor: torch.Tensor) -> bool:
         """Whether this layer may run its shared/dense MLP branch on the side stream for ``tensor``."""
+        if not (self._allow_shared_overlap and self.ep_size > 1 and tensor.is_cuda):
+            return False
+        n_tokens = (
+            tensor.shape[0]
+            if tensor.ndim == 2
+            else (tensor.numel() // tensor.shape[-1] if tensor.ndim > 2 and tensor.shape[-1] else 0)
+        )
         return (
-            self._allow_shared_overlap
-            and self.ep_size > 1
-            and tensor.is_cuda
-            and shared_overlap_enabled()
-            and not torch.compiler.is_compiling()
+            n_tokens >= _SHARED_OVERLAP_MIN_TOKENS and shared_overlap_enabled() and not torch.compiler.is_compiling()
         )
 
     @abstractmethod
@@ -420,6 +431,7 @@ class EPMoELayerBase(
 
         # Latched on the first forward: at init the eager loader may still hold this layer on CPU.
         self._expert_kernels_warmed = False
+        self._strided_add_warmed = False
 
         # Not cacheable once experts are FSDP2-managed: the unsharded param's version counter is pinned,
         # so the per-step quant cache would serve step-0 weights forever.
@@ -648,11 +660,14 @@ class EPMoELayerBase(
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
-        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        if not self._expert_kernels_warmed:
+            self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
         backend = getattr(self.dispatcher, "backend", None)
-        padded_hidden = getattr(backend, "padded_hidden", None)
-        if padded_hidden is not None:
-            _warm_strided_add(self.hidden_dim, padded_hidden, flat.device, input_dtype)
+        if not self._strided_add_warmed:
+            padded_hidden = getattr(backend, "padded_hidden", None)
+            if padded_hidden is not None:
+                _warm_strided_add(self.hidden_dim, padded_hidden, flat.device, input_dtype)
+            self._strided_add_warmed = True
 
         self._record_expert_load(experts)
 
@@ -668,27 +683,26 @@ class EPMoELayerBase(
 
         flat = self._rank_uniform_dispatch_input(flat, weights)
 
-        with self._perf("ep.dispatch"):
+        perf = self._perf
+        if perf is not torch.profiler.record_function or torch.autograd._profiler_enabled():
+            with perf("ep.dispatch"):
+                recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+                    flat, experts, weights, owner=self
+                )
+            with perf("ep.expert_compute"):
+                output = self._compute_experts(
+                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                )
+            with perf("ep.combine"):
+                combined = self._combine_routed(output, recv_topk_weights, handle, backend)
+        else:
             recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
-
-        with self._perf("ep.expert_compute"):
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
-
-        with self._perf("ep.combine"):
-            try:
-                side = getattr(self, "_pending_combine_side_stream", None)
-                if side is not None:
-                    # Gate ``side`` after expert compute and before ``combine`` waits on DeepEP so ``side_fn`` starts right
-                    # alongside ``combine_impl`` even when ``CUDA_DEVICE_MAX_CONNECTIONS > 1``.
-                    side.wait_stream(torch.cuda.current_stream(output.device))
-                combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
-            finally:
-                if backend is not None:
-                    backend.clear_pending_zero_padded()
+            combined = self._combine_routed(output, recv_topk_weights, handle, backend)
 
         if self.expert_tp_size > 1:
             # The partners' partial outputs summed in token space: exact because the combine is linear, and the
@@ -696,6 +710,20 @@ class EPMoELayerBase(
             combined = SumAcrossGroup.apply(combined.clone(), self.expert_tp_group)
 
         return combined
+
+    def _combine_routed(
+        self, output: torch.Tensor, recv_topk_weights: torch.Tensor, handle: object, backend: object
+    ) -> torch.Tensor:
+        try:
+            side = self._pending_combine_side_stream
+            if side is not None:
+                # Gate ``side`` after expert compute and before ``combine`` waits on DeepEP so ``side_fn`` starts right
+                # alongside ``combine_impl`` even when ``CUDA_DEVICE_MAX_CONNECTIONS > 1``.
+                side.wait_stream(torch.cuda.current_stream(output.device))
+            return self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        finally:
+            if backend is not None and getattr(backend, "_pending_zero_padded", None) is not None:
+                backend.clear_pending_zero_padded()
 
     def _rank_uniform_dispatch_input(self, flat: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         """``flat`` as a grad-requiring leaf when the experts train but no dispatch operand needs grad, so every rank

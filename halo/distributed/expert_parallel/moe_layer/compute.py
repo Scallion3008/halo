@@ -79,9 +79,12 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
             gate_or_gate_up = gate_or_gate_up.contiguous()
         if up_or_none is not None and up_or_none.stride(-1) != 1:
             up_or_none = up_or_none.contiguous()
-        weights = weights.contiguous()
-        sorted_token_idx = sorted_token_idx.contiguous()
-        offs = offs.to(torch.int32)
+        if not weights.is_contiguous():
+            weights = weights.contiguous()
+        if not sorted_token_idx.is_contiguous():
+            sorted_token_idx = sorted_token_idx.contiguous()
+        if offs.dtype is not torch.int32:
+            offs = offs.to(torch.int32)
 
         if packed:
             width = gate_or_gate_up.shape[-1] // 2
@@ -138,9 +141,7 @@ class _FusedGluDownUnpermute(torch.autograd.Function):
             grad_down_w = (
                 torch.zeros(ctx.down_w_shape, device=grad_out.device, dtype=ctx.down_w_dtype) if needs_down_w else None
             )
-            grad_weights = (
-                torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
-            )
+            grad_weights = torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
             return (grad_gate, grad_up, grad_down_w, grad_weights, *extra_nones)
 
         if grad_out.stride(-1) != 1:
@@ -212,9 +213,12 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
     ) -> torch.Tensor:
         if up_out.stride(-1) != 1:
             up_out = up_out.contiguous()
-        weights = weights.contiguous()
-        sorted_token_idx = sorted_token_idx.contiguous()
-        offs = offs.to(torch.int32)
+        if not weights.is_contiguous():
+            weights = weights.contiguous()
+        if not sorted_token_idx.is_contiguous():
+            sorted_token_idx = sorted_token_idx.contiguous()
+        if offs.dtype is not torch.int32:
+            offs = offs.to(torch.int32)
 
         relu2_out = relu2_forward(up_out)
         expert_out = F.grouped_mm(relu2_out, down_w, offs=offs)
@@ -253,9 +257,7 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
             grad_down_w = (
                 torch.zeros(ctx.down_w_shape, device=grad_out.device, dtype=ctx.down_w_dtype) if needs_down_w else None
             )
-            grad_weights = (
-                torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
-            )
+            grad_weights = torch.empty(0, device=grad_out.device, dtype=ctx.weights_dtype) if needs_weights else None
             return (grad_up, grad_down_w, grad_weights, *extra_nones)
 
         if grad_out.stride(-1) != 1:
@@ -273,7 +275,11 @@ class _FusedRelu2DownUnpermute(torch.autograd.Function):
         u = F.grouped_mm(g_raw, down_w.transpose(-2, -1), offs=offs)
         # ``u`` is a fresh backward-only buffer; overwriting it in place for ``dup`` drops one [n_sorted, mid] allocation.
         dup = (
-            (u if (u.dtype == up_out.dtype and u.shape == up_out.shape and u.is_contiguous()) else torch.empty_like(up_out))
+            (
+                u
+                if (u.dtype == up_out.dtype and u.shape == up_out.shape and u.is_contiguous())
+                else torch.empty_like(up_out)
+            )
             if needs_up
             else None
         )
@@ -621,65 +627,69 @@ class EPExpertComputeMixin:
             experts, weights, self.experts_per_rank, counts
         )
         n_sorted = sorted_token_idx.shape[0]
-        x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
-        bwd_pad, bwd_record = self._wire_pad_target() if x_tokens is tokens else (None, None)
-        fwd_pad, fwd_record = self._combine_pad_target()
+        x_tokens = tokens if tokens.dtype is output_dtype else tokens.to(output_dtype)
+        pad_target = self._wire_pad_target()
+        bwd_pad, bwd_record = pad_target if x_tokens is tokens else (None, None)
+        scope = active_recompute_scope()
+        fwd_pad, fwd_record = (None, None) if (scope is not None and scope.is_recompute) else pad_target
 
-        with torch.amp.autocast("cuda", dtype=output_dtype):
-            if self._stores_fused_glu:
-                can_recompute = not (
-                    self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs
-                ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.gate_up_proj.requires_grad)
-                if can_recompute:
-                    gate_up = gather_grouped_mm(
-                        x_tokens,
-                        self.gate_up_proj.to(output_dtype),
-                        sorted_token_idx,
-                        inv_map,
-                        offs=offs,
-                        out_padded_hidden=bwd_pad,
-                        on_padded_buf=bwd_record,
-                    )
-                else:
-                    sorted_tokens = (
-                        MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
-                        if bwd_pad is not None
-                        else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
-                    )
-                    gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
-                gate_arg, up_arg = gate_up, None
-            else:
-                can_recompute = not (
-                    self._expert_adapters_enabled
-                    and ("gate_proj" in self._expert_lora_attrs or "up_proj" in self._expert_lora_attrs)
-                ) and self._should_recompute_sorted_tokens(
-                    x_tokens, n_sorted, self.gate_proj.requires_grad or self.up_proj.requires_grad
+        if self._stores_fused_glu:
+            can_recompute = not (
+                self._expert_adapters_enabled and "gate_up_proj" in self._expert_lora_attrs
+            ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.gate_up_proj.requires_grad)
+            if can_recompute:
+                gate_up_w = self.gate_up_proj
+                gate_up = gather_grouped_mm(
+                    x_tokens,
+                    gate_up_w if gate_up_w.dtype is output_dtype else gate_up_w.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                    offs=offs,
+                    out_padded_hidden=bwd_pad,
+                    on_padded_buf=bwd_record,
                 )
-                if can_recompute:
-                    gate_arg, up_arg = gather_dual_grouped_mm(
-                        x_tokens,
-                        self.gate_proj.to(output_dtype),
-                        self.up_proj.to(output_dtype),
-                        sorted_token_idx,
-                        inv_map,
-                        offs=offs,
-                        out_padded_hidden=bwd_pad,
-                        on_padded_buf=bwd_record,
-                    )
-                else:
-                    sorted_tokens = (
-                        MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
-                        if bwd_pad is not None
-                        else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
-                    )
-                    gate_arg = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype)
-                    up_arg = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+            else:
+                sorted_tokens = (
+                    MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                    if bwd_pad is not None
+                    else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                )
+                gate_up = self._expert_proj(sorted_tokens, "gate_up_proj", offs, output_dtype)
+            gate_arg, up_arg = gate_up, None
+        else:
+            can_recompute = not (
+                self._expert_adapters_enabled
+                and ("gate_proj" in self._expert_lora_attrs or "up_proj" in self._expert_lora_attrs)
+            ) and self._should_recompute_sorted_tokens(
+                x_tokens, n_sorted, self.gate_proj.requires_grad or self.up_proj.requires_grad
+            )
+            if can_recompute:
+                gate_w, up_w = self.gate_proj, self.up_proj
+                gate_arg, up_arg = gather_dual_grouped_mm(
+                    x_tokens,
+                    gate_w if gate_w.dtype is output_dtype else gate_w.to(output_dtype),
+                    up_w if up_w.dtype is output_dtype else up_w.to(output_dtype),
+                    sorted_token_idx,
+                    inv_map,
+                    offs=offs,
+                    out_padded_hidden=bwd_pad,
+                    on_padded_buf=bwd_record,
+                )
+            else:
+                sorted_tokens = (
+                    MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                    if bwd_pad is not None
+                    else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+                )
+                gate_arg = self._expert_proj(sorted_tokens, "gate_proj", offs, output_dtype)
+                up_arg = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
 
+        down_w = self.down_proj
         return _FusedGluDownUnpermute.apply(
             gate_arg,
             up_arg,
-            self.down_proj.to(output_dtype),
-            sorted_weights.to(output_dtype),
+            down_w if down_w.dtype is output_dtype else down_w.to(output_dtype),
+            sorted_weights if sorted_weights.dtype is output_dtype else sorted_weights.to(output_dtype),
             sorted_token_idx,
             inv_map,
             offs,
@@ -704,36 +714,39 @@ class EPExpertComputeMixin:
             experts, weights, self.experts_per_rank, counts
         )
         n_sorted = sorted_token_idx.shape[0]
-        x_tokens = tokens if tokens.dtype == output_dtype else tokens.to(output_dtype)
-        bwd_pad, bwd_record = self._wire_pad_target() if x_tokens is tokens else (None, None)
-        fwd_pad, fwd_record = self._combine_pad_target()
+        x_tokens = tokens if tokens.dtype is output_dtype else tokens.to(output_dtype)
+        pad_target = self._wire_pad_target()
+        bwd_pad, bwd_record = pad_target if x_tokens is tokens else (None, None)
+        scope = active_recompute_scope()
+        fwd_pad, fwd_record = (None, None) if (scope is not None and scope.is_recompute) else pad_target
 
-        with torch.amp.autocast("cuda", dtype=output_dtype):
-            can_recompute = not (
-                self._expert_adapters_enabled and "up_proj" in self._expert_lora_attrs
-            ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.up_proj.requires_grad)
-            if can_recompute:
-                up_out = gather_grouped_mm(
-                    x_tokens,
-                    self.up_proj.to(output_dtype),
-                    sorted_token_idx,
-                    inv_map,
-                    offs=offs,
-                    out_padded_hidden=bwd_pad,
-                    on_padded_buf=bwd_record,
-                )
-            else:
-                sorted_tokens = (
-                    MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
-                    if bwd_pad is not None
-                    else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
-                )
-                up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
+        can_recompute = not (
+            self._expert_adapters_enabled and "up_proj" in self._expert_lora_attrs
+        ) and self._should_recompute_sorted_tokens(x_tokens, n_sorted, self.up_proj.requires_grad)
+        if can_recompute:
+            up_w = self.up_proj
+            up_out = gather_grouped_mm(
+                x_tokens,
+                up_w if up_w.dtype is output_dtype else up_w.to(output_dtype),
+                sorted_token_idx,
+                inv_map,
+                offs=offs,
+                out_padded_hidden=bwd_pad,
+                on_padded_buf=bwd_record,
+            )
+        else:
+            sorted_tokens = (
+                MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
+                if bwd_pad is not None
+                else MoEGatherPermute.apply(x_tokens, sorted_token_idx, inv_map)
+            )
+            up_out = self._expert_proj(sorted_tokens, "up_proj", offs, output_dtype)
 
+        down_w = self.down_proj
         return _FusedRelu2DownUnpermute.apply(
             up_out,
-            self.down_proj.to(output_dtype),
-            sorted_weights.to(output_dtype),
+            down_w if down_w.dtype is output_dtype else down_w.to(output_dtype),
+            sorted_weights if sorted_weights.dtype is output_dtype else sorted_weights.to(output_dtype),
             sorted_token_idx,
             inv_map,
             offs,
@@ -777,7 +790,8 @@ class EPExpertComputeMixin:
         )
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        bwd_pad, bwd_record = self._wire_pad_target()
+        # Unbound call so test stubs passed to ``EPMoELayerBase._sort_tokens_for_grouped_mm`` work.
+        bwd_pad, bwd_record = EPExpertComputeMixin._wire_pad_target(self)
         sorted_tokens = (
             MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, bwd_pad, bwd_record)
             if bwd_pad is not None
@@ -802,7 +816,8 @@ class EPExpertComputeMixin:
         self, x: torch.Tensor, weight_attr: str, offs: torch.Tensor, out_dtype: torch.dtype
     ) -> torch.Tensor:
         """``x @ W[weight_attr]`` over the base weight alone; a layer whose base is no parameter overrides it."""
-        return self._grouped_mm(x, getattr(self, weight_attr).to(out_dtype), offs=offs)
+        weight = getattr(self, weight_attr)
+        return self._grouped_mm(x, weight if weight.dtype is out_dtype else weight.to(out_dtype), offs=offs)
 
     def _grouped_mm(
         self,
