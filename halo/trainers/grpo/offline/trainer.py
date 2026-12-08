@@ -174,6 +174,9 @@ class OfflineGRPOTrainer(
         model, self._peft_has_been_casted_to_bf16 = prepare_policy_model(
             model, peft_config, args, disable_dropout=args.disable_dropout
         )
+        self._maybe_upgrade_hopper_sdpa_to_fa3(model)
+        self._maybe_replace_liger_rmsnorm_with_native(model)
+        self._maybe_enable_adaptive_gc(model, parallelism_config)
         dist_kwargs = self._init_distributed_config(
             kwargs,
             training_args=args,
@@ -415,6 +418,85 @@ class OfflineGRPOTrainer(
         return loss
 
     @staticmethod
+    def _maybe_upgrade_hopper_sdpa_to_fa3(model: nn.Module) -> None:
+        if not torch.cuda.is_available():
+            return
+        from halo.models.attention.selection import _flash_build_imports, is_hopper_gpu  # noqa: PLC0415
+
+        if not is_hopper_gpu() or not _flash_build_imports("flash_attention_3"):
+            return
+        cfg = getattr(model, "config", None)
+        if cfg is None:
+            return
+        if getattr(cfg, "_attn_implementation", None) == "sdpa":
+            cfg._attn_implementation = "flash_attention_3"
+        text_cfg = getattr(cfg, "text_config", None)
+        if text_cfg is not None and getattr(text_cfg, "_attn_implementation", None) == "sdpa":
+            text_cfg._attn_implementation = "flash_attention_3"
+
+    @staticmethod
+    def _maybe_replace_liger_rmsnorm_with_native(model: nn.Module) -> None:
+        if not torch.cuda.is_available():
+            return
+
+        class _NativeRMSNorm(nn.Module):
+            def __init__(self, weight: nn.Parameter, eps: float) -> None:
+                super().__init__()
+                self.weight = weight
+                self.variance_epsilon = float(eps)
+
+            def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+                return torch.nn.functional.rms_norm(
+                    hidden_states, (self.weight.shape[0],), self.weight, self.variance_epsilon
+                )
+
+        for parent in model.modules():
+            for child_name, child in list(parent.named_children()):
+                if type(child).__name__ != "LigerRMSNorm":
+                    continue
+                if getattr(child, "offset", 0.0) != 0.0:
+                    continue
+                if getattr(child, "casting_mode", "llama") != "llama":
+                    continue
+                eps = getattr(child, "variance_epsilon", getattr(child, "eps", 1e-6))
+                setattr(parent, child_name, _NativeRMSNorm(child.weight, eps))
+
+    @staticmethod
+    def _maybe_enable_adaptive_gc(model: nn.Module, parallelism_config) -> None:
+        if not torch.cuda.is_available():
+            return
+        if parallelism_config is not None and getattr(parallelism_config, "world_size", 1) > 1:
+            return
+        inner = getattr(model, "model", None)
+        layers = getattr(inner, "layers", None) if inner is not None else None
+        if not isinstance(layers, nn.ModuleList) or len(layers) == 0:
+            return
+        cfg = getattr(model, "config", None)
+        hidden_size = int(getattr(cfg, "hidden_size", 0) or 0)
+        inter_size = int(getattr(cfg, "intermediate_size", 0) or 0)
+        if hidden_size <= 0 or inter_size <= 0:
+            return
+        total_vram = torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory
+        budget_bytes = int(total_vram * 0.85)
+        n_layers = len(layers)
+
+        def _pre_hook(_mod, args, kwargs):
+            x = args[0] if args else (kwargs.get("input_ids") if kwargs.get("input_ids") is not None else kwargs.get("hidden_states"))
+            if x is None or not torch.is_tensor(x) or not getattr(inner, "gradient_checkpointing", False):
+                return
+            bsz, seqlen = (x.shape[0], x.shape[1]) if x.dim() >= 2 else (1, x.shape[0])
+            tokens = bsz * seqlen
+            per_layer_bytes = tokens * (12 * hidden_size + 4 * inter_size) * 2
+            cur_mem = torch.cuda.memory_allocated()
+            avail = max(0, budget_bytes - cur_mem - (8 << 30))
+            unckpt = min(n_layers, avail // max(1, per_layer_bytes))
+            n_ckpt = max(0, n_layers - unckpt)
+            for idx, layer in enumerate(layers):
+                layer.gradient_checkpointing = idx < n_ckpt
+
+        inner.register_forward_pre_hook(_pre_hook, with_kwargs=True)
+
+    @staticmethod
     def _joined_rows(batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor, int]:
         """Each left-padded prompt joined to its right-padded completion in one causal row, and the width the scorer
         keeps."""
@@ -423,8 +505,41 @@ class OfflineGRPOTrainer(
         attention_mask = torch.cat([batch["prompt_attention_mask"], batch["completion_attention_mask"]], dim=1)
         return input_ids, attention_mask, completion_ids.size(1)
 
+    def _can_pack_full_logits(self, unwrapped: nn.Module, batch_size: int) -> bool:
+        if batch_size <= 1:
+            return False
+        cfg = getattr(unwrapped, "config", None)
+        if cfg is None:
+            return False
+        attn = getattr(cfg, "_attn_implementation", None)
+        if attn not in ("flash_attention_2", "flash_attention_3", "flash_attention_4"):
+            return False
+        if not hasattr(unwrapped, "lm_head"):
+            return False
+        from halo.models.segment_markers import has_dense_packing_leak, packing_isolation_is_measured  # noqa: PLC0415
+
+        return packing_isolation_is_measured(cfg) and not has_dense_packing_leak(cfg)
+
+    def _packed_full_logits_logps(self, unwrapped, input_ids, attention_mask, logits_to_keep):
+        from halo.models.segment_markers import segment_markers_for  # noqa: PLC0415
+        from halo.trainers.grpo.logprob_scoring import _completion_window  # noqa: PLC0415
+        from halo.trainers.grpo.packed_forward import build_packed_rows  # noqa: PLC0415
+
+        spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
+        widths = [max(n_comp, 1) for n_comp in n_comps]
+        rows = build_packed_rows(input_ids, spans, widths, segment_markers_for(unwrapped.config))
+        hidden = self._packed_hidden_state(unwrapped, rows)
+        completion_ids = input_ids[:, -logits_to_keep:]
+        targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
+        logits = unwrapped.lm_head(hidden).unsqueeze(0)
+        logps = selective_log_softmax(logits, targets.unsqueeze(0)).squeeze(0)
+        return _completion_window(logps.split(widths), logits_to_keep)
+
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
+            unwrapped = self.accelerator.unwrap_model(model)
+            if self._can_pack_full_logits(unwrapped, input_ids.size(0)):
+                return self._packed_full_logits_logps(unwrapped, input_ids, attention_mask, logits_to_keep)
             # +1 because the last logit (next-token pred) is excluded below.
             logits = model(
                 input_ids=input_ids, attention_mask=attention_mask, logits_to_keep=logits_to_keep + 1
