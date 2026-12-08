@@ -133,46 +133,6 @@ def test_weights_needing_no_grad_keep_no_expert_outputs():
     assert torch.equal(expert_grad, expert_grad_full)
 
 
-def _nan_padded(rows: torch.Tensor, padding: int) -> torch.Tensor:
-    return torch.cat((rows, rows.new_full((padding, rows.shape[1]), float("nan"))))
-
-
-def test_padding_rows_are_zero_and_read_nowhere():
-    """The rows an expert FFN takes past the sorted ones: zero out of the permute, unread by the unpermute and by the
-    permute's backward, and zero in the unpermute's gradient. NaN there would reach a real token if anything read it."""
-    recv_n, width, hidden, padding = 40, 4, 6, 7
-    sorted_token_idx, inv_map = _make_routing(recv_n, width, seed=21)
-    n_sorted = sorted_token_idx.numel()
-
-    tokens = torch.randn(recv_n, hidden, dtype=torch.float64, requires_grad=True)
-    sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, n_sorted + padding)
-    assert torch.equal(sorted_tokens[:n_sorted], tokens.detach().index_select(0, sorted_token_idx))
-    assert sorted_tokens.shape[0] == n_sorted + padding and not sorted_tokens[n_sorted:].any()
-    grad_sorted = torch.randn(n_sorted, hidden, dtype=torch.float64)
-    sorted_tokens.backward(_nan_padded(grad_sorted, padding))
-    want = torch.zeros(recv_n, hidden, dtype=torch.float64).index_add_(0, sorted_token_idx, grad_sorted)
-    _eq(tokens.grad, want, "padded gather bwd")
-
-    expert_out = torch.randn(n_sorted, hidden, dtype=torch.float64)
-    weights = torch.rand(n_sorted, dtype=torch.float64)
-    grad_out = torch.randn(recv_n, hidden, dtype=torch.float64)
-    routing = (sorted_token_idx, inv_map, grad_out)
-    out, expert_grad, weight_grad = _weighted_unpermute_and_grads(
-        _nan_padded(expert_out, padding), weights, *routing, reference=False
-    )
-    want_out, want_expert_grad, want_weight_grad = _weighted_unpermute_and_grads(
-        expert_out, weights, *routing, reference=False
-    )
-    assert torch.equal(out, want_out) and torch.equal(weight_grad, want_weight_grad)
-    assert torch.equal(expert_grad[:n_sorted], want_expert_grad) and not expert_grad[n_sorted:].any()
-
-
-def test_rows_short_of_the_sorted_ones_raise():
-    sorted_token_idx, inv_map = _make_routing(8, 2, seed=5)
-    with pytest.raises(ValueError, match="cannot hold"):
-        MoEGatherPermute.apply(torch.randn(8, 3), sorted_token_idx, inv_map, sorted_token_idx.numel() - 1)
-
-
 def test_full_width_token_all_experts():
     width, H = 4, 6
     # Token 0 lands on 4 sorted positions, token 1 on none.

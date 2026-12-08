@@ -128,41 +128,28 @@ def gather_reduce_rows(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.T
 
 
 class MoEGatherPermute(torch.autograd.Function):
-    """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``. Given ``rows``
-    past the sorted ones, zero padding rows follow them, whose gradient is read nowhere."""
+    """``sorted = tokens[sorted_token_idx]`` with an atomic-free gather-reduce backward over ``inv_map``."""
 
     @staticmethod
-    def forward(
-        ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor, rows: int | None = None
-    ):
+    def forward(ctx, tokens: torch.Tensor, sorted_token_idx: torch.Tensor, inv_map: torch.Tensor):
         ctx.save_for_backward(inv_map)
-        n_sorted = ctx.n_sorted = sorted_token_idx.shape[0]
-        if rows is None or rows == n_sorted:
-            return tokens.index_select(0, sorted_token_idx)
-        if rows < n_sorted:
-            raise ValueError(f"{rows} rows cannot hold the {n_sorted} sorted ones")
-        sorted_tokens = tokens.new_empty((rows, tokens.shape[-1]))
-        torch.index_select(tokens, 0, sorted_token_idx, out=sorted_tokens[:n_sorted])
-        sorted_tokens[n_sorted:].zero_()
-        return sorted_tokens
+        return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return gather_reduce_rows(grad_sorted[: ctx.n_sorted], inv_map), None, None, None
+        return gather_reduce_rows(grad_sorted, inv_map), None, None
 
 
 class MoEWeightedUnpermute(torch.autograd.Function):
     """``out[r] = sum_k w[j] * expert_out[j]`` for ``j = inv_map[r, k]``. Numerically the eager ``expert_out * w`` then
     padded gather-sum, without the intermediate bf16 rounding of each weighted row. ``expert_out`` is saved only when
-    ``weights`` needs a gradient, the one gradient that reads it. Rows of ``expert_out`` past the sorted ones are padding
-    the expert FFN took: read nowhere, and their gradient is zero."""
+    ``weights`` needs a gradient, the one gradient that reads it."""
 
     @staticmethod
     def forward(ctx, expert_out, weights, sorted_token_idx, inv_map):
-        ctx.rows = expert_out.shape[0]
         # The backward kernel indexes both by row with unit strides.
-        expert_out, weights = expert_out.contiguous()[: sorted_token_idx.shape[0]], weights.contiguous()
+        expert_out, weights = expert_out.contiguous(), weights.contiguous()
         ctx.weight_grad = ctx.needs_input_grad[1]
         ctx.save_for_backward(expert_out if ctx.weight_grad else None, weights, sorted_token_idx.contiguous())
         return gather_reduce_rows(expert_out, inv_map, weights)
@@ -170,22 +157,20 @@ class MoEWeightedUnpermute(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_out):
         expert_out, weights, sorted_token_idx = ctx.saved_tensors
-        # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
-        n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
-        grad_expert = grad_out.new_empty((ctx.rows, hidden))
-        if ctx.rows > n_sorted:
-            grad_expert[n_sorted:].zero_()
         if not grad_out.is_cuda:
             gathered = grad_out.index_select(0, sorted_token_idx)
-            grad_expert[:n_sorted] = gathered * weights.unsqueeze(-1).to(gathered.dtype)
+            grad_expert = gathered * weights.unsqueeze(-1).to(gathered.dtype)
             if not ctx.weight_grad:
                 return grad_expert, None, None, None
             accumulate = torch.promote_types(expert_out.dtype, torch.float32)  # fp32 at least, fp64 kept
             grad_weights = (gathered.to(accumulate) * expert_out.to(accumulate)).sum(-1)
             return grad_expert, grad_weights.to(weights.dtype), None, None
+        # Autograd casts the incoming gradient to the forward output's dtype, which is expert_out's.
+        n_sorted, hidden = sorted_token_idx.shape[0], grad_out.shape[-1]
         # Under EP the gradient arrives as a row-strided view of the padded transport buffer, read in place.
         if grad_out.stride(-1) != 1:
             grad_out = grad_out.contiguous()
+        grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
             _weighted_unpermute_bwd_kernel[(n_sorted,)](

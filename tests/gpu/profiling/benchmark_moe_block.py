@@ -67,19 +67,17 @@ def _combines():
 
 
 class _PaddedGatherPermute(torch.autograd.Function):
-    """``tokens[sorted_token_idx]``, with the padded gather-sum as its backward; the benchmarked layer pads no rows."""
+    """``tokens[sorted_token_idx]``, with the padded gather-sum as its backward."""
 
     @staticmethod
-    def forward(ctx, tokens, sorted_token_idx, inv_map, rows=None):
-        if rows not in (None, sorted_token_idx.shape[0]):
-            raise ValueError(f"the baseline permute pads no rows, asked for {rows} past {sorted_token_idx.shape[0]}")
+    def forward(ctx, tokens, sorted_token_idx, inv_map):
         ctx.save_for_backward(inv_map)
         return tokens.index_select(0, sorted_token_idx)
 
     @staticmethod
     def backward(ctx, grad_sorted):
         (inv_map,) = ctx.saved_tensors
-        return padded_gather_reduce(grad_sorted, inv_map), None, None, None
+        return padded_gather_reduce(grad_sorted, inv_map), None, None
 
 
 class _PaddedGatherUnpermute(torch.autograd.Function):

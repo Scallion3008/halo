@@ -245,13 +245,7 @@ class EPExpertComputeMixin:
         """Sort -> :meth:`_grouped_expert_ffn` under autocast -> weighted unpermute. ``F.grouped_mm`` does not autocast,
         so the FFN casts its weights to ``output_dtype``."""
         sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map = (
-            self._sort_tokens_for_grouped_mm(
-                tokens,
-                experts,
-                weights,
-                recv_counts=recv_counts,
-                rows=lambda receive: self._receive_rows(receive, output_dtype),
-            )
+            self._sort_tokens_for_grouped_mm(tokens, experts, weights, recv_counts=recv_counts)
         )
 
         with torch.amp.autocast("cuda", dtype=output_dtype):
@@ -268,14 +262,8 @@ class EPExpertComputeMixin:
         sorted_expert_ids: torch.Tensor,
         output_dtype: torch.dtype,
     ) -> torch.Tensor:
-        """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends, and the rows past the last
-        are the padding :meth:`_receive_rows` asks for."""
+        """The expert FFN over tokens sorted by expert; ``offs`` are their int32 group ends."""
         return self._glu_ffn(sorted_tokens, lambda x, attr: self._expert_proj(x, attr, offs, output_dtype))
-
-    def _receive_rows(self, receive: int, output_dtype: torch.dtype) -> int:
-        """The rows :meth:`_grouped_expert_ffn` takes a receive of ``receive`` sorted rows in. A row past them is zero
-        and its output is read nowhere."""
-        return receive
 
     def _require_recv_counts(self, recv_counts: tuple[int, ...] | None) -> tuple[int, ...]:
         """``recv_counts`` when it holds one count per local expert; at ``ep_size > 1`` it sizes the index reads."""
@@ -293,20 +281,17 @@ class EPExpertComputeMixin:
         weights: torch.Tensor,
         *,
         recv_counts: tuple[int, ...] | None,
-        rows: Callable[[int], int] | None = None,
     ):
         """``(sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map)`` over the valid local
-        assignments; DeepEP's -1 padding is dropped (it would misalign the groups). ``rows`` maps the number of sorted
-        rows to ``sorted_tokens``' length, zero rows past them. At ``ep_size > 1`` the host-side counts size the sort,
-        so it reads nothing back from the device."""
+        assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
+        counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
-        length = rows(sorted_token_idx.shape[0]) if rows is not None else None
         # Atomic-free in both directions: the bf16 ``index_add_`` of the default gather backward and the
         # scatter-back is a CAS-loop atomic, ~1.5 ms per call on the gpt-oss-20b ep8 shape.
-        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map, length)
+        sorted_tokens = MoEGatherPermute.apply(tokens, sorted_token_idx, inv_map)
         return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
 
     def _expert_proj(

@@ -415,11 +415,11 @@ def bf16_twin_reference(ctx, rows: torch.Tensor, labels: torch.Tensor) -> Unspli
 
 class _UnfusedWeightedUnpermute:
     """``MoEWeightedUnpermute``'s contract with each weighted row rounded to the run dtype before ``index_add`` sums
-    them; rows of ``expert_out`` past the sorted ones are padding, read nowhere."""
+    them."""
 
     @staticmethod
     def apply(expert_out, weights, sorted_token_idx, inv_map):
-        weighted = expert_out[: sorted_token_idx.shape[0]] * weights.unsqueeze(-1)
+        weighted = expert_out * weights.unsqueeze(-1)
         return weighted.new_zeros((inv_map.shape[0], weighted.shape[-1])).index_add(0, sorted_token_idx, weighted)
 
 

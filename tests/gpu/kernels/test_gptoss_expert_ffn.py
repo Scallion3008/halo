@@ -2,15 +2,15 @@
 """The fused gpt-oss expert FFN against the unfused grouped GEMMs it replaces and an fp32 per-expert reference, forward
 and every gradient, at gpt-oss-20b's ep2 expert shapes: receives with empty experts, one row per expert (the EP
 warm-up's), and rows equal to either GEMM's width, where QuACK's shape inference would misread the bias. Each
-``alpha``/``limit`` gets its own kernel, a frozen input skips its gradient, and padding rows past the receive change
-nothing. Hopper only: elsewhere the layer never takes this path."""
+``alpha``/``limit`` gets its own kernel, a frozen input skips its gradient, and the warm-up leaves the weights without
+a gradient. Hopper only: elsewhere the layer never takes this path."""
 
 import sys
 
 import torch
 
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.gptoss_expert_ffn import fused_expert_ffn, supports_fused_expert_ffn
+from halo.kernels.gptoss_expert_ffn import fused_expert_ffn, supports_fused_expert_ffn, warm_fused_expert_ffn
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -29,8 +29,6 @@ COUNTS = (
     [HIDDEN // EXPERTS] * EXPERTS,
     [0] * 15 + [20000],
 )
-# Rows past a receive: more than a tile of every GEMM, and off a multiple of 8.
-PADDING_ROWS = 300
 # The fused path's error against fp32 may exceed the unfused path's by this factor, plus a floor for exact zeros.
 ERROR_RATIO_MAX, ERROR_FLOOR = 1.5, 1e-3
 FUSED_WEIGHTS = ("gate_up", "gate_up_bias", "down", "down_bias")
@@ -92,23 +90,11 @@ def _unfused(case: dict, alpha: float, limit: float) -> dict:
     return {"out": out.detach(), **{name: t.grad for name, t in p.items()}}
 
 
-def _fused(
-    case: dict,
-    alpha: float,
-    limit: float,
-    trainable: tuple[str, ...] = ("tokens", *FUSED_WEIGHTS),
-    *,
-    padding: int = 0,
-) -> dict:
-    """The fused FFN on the interleaved layout, a gradient for each ``trainable`` input, split back into gate and up.
-    ``padding`` NaN rows follow the receive in the tokens and in the incoming gradient."""
+def _fused(case: dict, alpha: float, limit: float, trainable: tuple[str, ...] = ("tokens", *FUSED_WEIGHTS)) -> dict:
+    """The fused FFN on the interleaved layout, a gradient for each ``trainable`` input, split back into gate and up."""
     bf16 = torch.bfloat16
-
-    def padded(rows: torch.Tensor) -> torch.Tensor:
-        return torch.cat((rows, rows.new_full((padding, rows.shape[1]), float("nan")))).to(bf16)
-
     inputs = {
-        "tokens": padded(case["tokens"]),
+        "tokens": case["tokens"].to(bf16),
         "gate_up": _interleave(case["gate"], case["up"]).to(bf16).contiguous(),
         "gate_up_bias": _interleave(case["gate_bias"], case["up_bias"]).to(bf16).contiguous(),
         "down": case["down"].to(bf16),
@@ -117,7 +103,7 @@ def _fused(
     for name in trainable:
         inputs[name].requires_grad_()
     out = fused_expert_ffn(*inputs.values(), case["offs"], case["expert_ids"], alpha=alpha, limit=limit)
-    out.backward(padded(case["grad_out"]))
+    out.backward(case["grad_out"].to(bf16))
     grads = {"out": out.detach(), "tokens": inputs["tokens"].grad}
     for pair, halves in (("gate_up", ("gate", "up")), ("gate_up_bias", ("gate_bias", "up_bias"))):
         grad = inputs[pair].grad
@@ -177,20 +163,16 @@ def test_a_frozen_input_leaves_the_other_gradients_unchanged():
                 assert partial[name] is None, f"{trainable} trainable: frozen {name} got a gradient"
 
 
-def test_padding_rows_change_no_real_row():
-    """A receive padded with NaN rows, in the tokens and in the incoming gradient, gives the unpadded receive's output
-    and gradients bit for bit, and zero padding rows: a varlen GEMM taking a row past the last expert's into a stored
-    row or a weight gradient would spread the NaN. Trailing empty experts end the receive before its last group."""
-    for seed, counts in enumerate((COUNTS[1], [37] + [0] * (EXPERTS - 1), COUNTS[-1])):
-        case = _case(counts, 23 + seed)
-        receive = sum(counts)
-        want = _fused(case, ALPHA, LIMIT)
-        got = _fused(case, ALPHA, LIMIT, padding=PADDING_ROWS)
-        for name in ("out", "tokens"):
-            assert torch.equal(got[name][:receive], want[name]), f"{counts}: padding changed the {name} rows"
-            assert not got[name][receive:].any(), f"{counts}: a padding row of the {name} is not zero"
-        for name in EXPERT_GRADS:
-            assert torch.equal(got[name], want[name]), f"{counts}: padding changed the {name} gradient"
+def test_the_warmup_leaves_the_weights_without_a_gradient():
+    case = _case([1] * EXPERTS, 13)
+    weights = [
+        _interleave(case["gate"], case["up"]).to(torch.bfloat16).contiguous().requires_grad_(),
+        _interleave(case["gate_bias"], case["up_bias"]).to(torch.bfloat16).contiguous().requires_grad_(),
+        case["down"].to(torch.bfloat16).requires_grad_(),
+        case["down_bias"].to(torch.bfloat16).requires_grad_(),
+    ]
+    warm_fused_expert_ffn(*weights, alpha=ALPHA, limit=LIMIT)
+    assert all(w.grad is None for w in weights), "the warm-up accumulated into a weight's gradient"
 
 
 @gpu_test_main(exact_world_size=1, prefix="gptoss_expert_ffn", process_group=False)
@@ -204,7 +186,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "a_frozen_input_skips_only_its_gradient", test_a_frozen_input_leaves_the_other_gradients_unchanged
     )
-    record_check(checks, "padding_rows_change_no_real_row", test_padding_rows_change_no_real_row)
+    record_check(checks, "warmup_leaves_no_weight_gradient", test_the_warmup_leaves_the_weights_without_a_gradient)
     return {"checks": checks}
 
 

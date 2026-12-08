@@ -8,7 +8,7 @@ slots, token-less rows and empty dispatch.
 import torch
 
 from halo.kernels import moe_permute
-from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
+from halo.kernels.moe_permute import MoEWeightedUnpermute, build_inv_map, gather_reduce_rows
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err, max_abs_rel_err
 
@@ -67,40 +67,6 @@ def test_weighted_unpermute_takes_strided_inputs():
     grad = torch.randn(n_tokens, hidden + 64, generator=generator, device="cuda")[:, :hidden]
     assert grad.stride() == (hidden + 64, 1)
     _check_against_index_add(expert_out, weights, token_idx, inv_map, n_tokens, grad, 1e-5)
-
-
-def test_padding_rows_are_zero_and_read_nowhere():
-    """Rows an expert FFN takes past the sorted ones: zero out of the permute, and NaN there reaches no output or
-    gradient of either kernel, whose real rows match the unpadded call bit for bit."""
-    generator = torch.Generator(device="cuda").manual_seed(3)
-    n_tokens, top_k, hidden, padding = 517, 4, 2880, 211
-    n_sorted = n_tokens * top_k // 2
-    token_idx, inv_map = _routing(n_tokens, top_k, n_sorted, generator)
-    tokens = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
-    expert_out = torch.randn(n_sorted, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
-    weights = torch.rand(n_sorted, generator=generator, device="cuda", dtype=torch.bfloat16)
-    grad = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
-    nan_rows = expert_out.new_full((padding, hidden), float("nan"))
-
-    def permute(rows):
-        leaf = tokens.clone().requires_grad_(True)
-        out = MoEGatherPermute.apply(leaf, token_idx, inv_map, rows)
-        out.backward(torch.cat((expert_out, nan_rows[: out.shape[0] - n_sorted])))
-        return out.detach(), leaf.grad
-
-    def unpermute(rows):
-        padded = torch.cat((expert_out, nan_rows[: rows - n_sorted])).requires_grad_(True)
-        leaf_weights = weights.clone().requires_grad_(True)
-        out = MoEWeightedUnpermute.apply(padded, leaf_weights, token_idx, inv_map)
-        out.backward(grad)
-        return out.detach(), padded.grad, leaf_weights.grad
-
-    (sorted_tokens, tokens_grad), want = permute(n_sorted + padding), permute(None)
-    assert torch.equal(sorted_tokens[:n_sorted], want[0]) and not sorted_tokens[n_sorted:].any()
-    assert torch.equal(tokens_grad, want[1])
-    (out, expert_grad, weight_grad), want = unpermute(n_sorted + padding), unpermute(n_sorted)
-    assert torch.equal(out, want[0]) and torch.equal(weight_grad, want[2])
-    assert torch.equal(expert_grad[:n_sorted], want[1]) and not expert_grad[n_sorted:].any()
 
 
 def test_one_backward_compile_serves_every_gradient_row_stride():
@@ -225,7 +191,6 @@ def run(ctx) -> dict:
     record_check(checks, "gather_reduce_sums_only_real_rows", test_gather_reduce_sums_only_real_rows)
     record_check(checks, "gather_reduce_takes_a_strided_weight", test_gather_reduce_takes_a_strided_weight)
     record_check(checks, "empty_dispatch", test_empty_dispatch)
-    record_check(checks, "padding_rows_are_zero_and_read_nowhere", test_padding_rows_are_zero_and_read_nowhere)
     record_check(checks, "one_compile_serves_every_row_count", test_one_compile_serves_every_row_count)
     record_check(
         checks,

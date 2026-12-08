@@ -3,7 +3,8 @@
 gradient.
 
 ``--expert-tp-size 2`` also splits each expert FFN two ways. ``--no-latent`` runs Nemotron-H's experts on the hidden state,
-as its Lightning release does. ``--empty-rank`` lifts the bias of EP rank 0's experts so every pick lands there and rank
+as its Lightning release does. ``--fused-expert-ffn`` sends every gpt-oss expert call through the fused expert FFN,
+whatever its row count. ``--empty-rank`` lifts the bias of EP rank 0's experts so every pick lands there and rank
 1's experts receive no token. A ``PINNED_ROUTING_FAMILIES`` member runs its stock model on the EP model's top-k picks,
 which must be the stock router's own up to bf16 near-ties.
 """
@@ -12,6 +13,7 @@ import argparse
 import contextlib
 import copy
 import math
+import sys
 from operator import attrgetter
 from unittest.mock import patch
 
@@ -289,8 +291,8 @@ def _lowp_restores_the_split_layout(layer) -> bool:
 
 
 def _gpt_oss_checks(model, layers, input_ids) -> dict[str, bool]:
-    """The expert layout this GPU's fused expert FFN calls for; where it is fused, every expert call through it; and low
-    precision restoring the de-interleaved layout. Runs last, as the low-precision check rebuilds the banks."""
+    """The expert layout this GPU's fused expert FFN calls for; under ``--fused-expert-ffn`` every expert call through
+    it; and low precision restoring the de-interleaved layout. Runs last, as the low-precision check rebuilds the banks."""
     glu = layers[0]._gptoss_glu
     device = torch.device("cuda", torch.cuda.current_device())
     fused = ARGS.expert_tp_size == 1 and supports_fused_expert_ffn(device, glu.alpha, glu.limit)
@@ -299,11 +301,12 @@ def _gpt_oss_checks(model, layers, input_ids) -> dict[str, bool]:
             layer._fused_expert_ffn == fused and hasattr(layer, "gate_up_proj") == fused for layer in layers
         )
     }
-    if fused:
+    if ARGS.fused_expert_ffn:
         # The bf16 banks reach the kernel as themselves, so each layer's own bank shows its forward ran fused.
         checks["fused_expert_ffn_ran_in_every_layer"] = all(
             id(layer.gate_up_proj) in fused_expert_ffn_banks.banks for layer in layers
         )
+    if fused:
         checks["lowp_restores_the_split_layout"] = all(_lowp_restores_the_split_layout(layer) for layer in layers)
     return checks
 
@@ -432,7 +435,13 @@ parser.add_argument("--family", choices=sorted(TINY_MOE_FAMILIES), required=True
 parser.add_argument("--expert-tp-size", type=int, choices=(1, 2), default=1)
 parser.add_argument("--no-latent", action="store_true", help=f"{NO_LATENT_FAMILY} with moe_latent_size unset")
 parser.add_argument("--empty-rank", action="store_true", help=f"{EMPTY_RANK_FAMILY} with every pick on EP rank 0")
+parser.add_argument("--fused-expert-ffn", action="store_true", help="gpt_oss with every expert call fused")
 ARGS = parser.parse_args()
+if ARGS.fused_expert_ffn and (ARGS.family != "gpt_oss" or ARGS.expert_tp_size != 1):
+    parser.error("--fused-expert-ffn takes --family gpt_oss at expert TP 1")
+if ARGS.fused_expert_ffn and torch.cuda.get_device_capability() != (9, 0):
+    log("SKIP: the fused gpt-oss expert FFN runs QuACK's sm_90 GEMMs")
+    sys.exit(0)
 if ARGS.no_latent and ARGS.family != NO_LATENT_FAMILY:
     parser.error(f"--no-latent takes --family {NO_LATENT_FAMILY}")
 if ARGS.empty_rank and (ARGS.family != EMPTY_RANK_FAMILY or ARGS.expert_tp_size != 1):
@@ -446,7 +455,11 @@ def run(ctx):
     default = TOL.ep_grad_cosine_min
     cos_min = GRAD_COS_MIN.get(ARGS.family, default) if ARGS.expert_tp_size == 1 else default
     overrides = {"moe_latent_size": None} if ARGS.no_latent else None
-    with patch.object(gpt_oss_family, "fused_expert_ffn", fused_expert_ffn_banks):
+    min_rows = 0 if ARGS.fused_expert_ffn else gpt_oss_family.FUSED_EXPERT_FFN_MIN_ROWS
+    with (
+        patch.object(gpt_oss_family, "FUSED_EXPERT_FFN_MIN_ROWS", min_rows),
+        patch.object(gpt_oss_family, "fused_expert_ffn", fused_expert_ffn_banks),
+    ):
         return run_family(ctx, ARGS.family, cos_min, expert_tp_size=ARGS.expert_tp_size, overrides=overrides)
 
 
