@@ -2,14 +2,15 @@
 """The trained-rows head's loss over bf16 logits, bit for bit transformers' causal-LM loss through Liger's Triton
 cross-entropy on their fp32 copy: the loss, the token accuracy torch's argmax gives and the bf16 logit gradient, at
 gpt-oss's vocabulary, one block's and an odd one, under the sum and the mean, with ignored rows, tied maxima and an
-upstream gradient other than 1. The kernel never reads the fp32 copy, so it allocates no plane past the logits'."""
+upstream gradient other than 1. The kernel never reads the fp32 copy, so it allocates no plane past the logits', and a
+step's target count compiles no new variant."""
 
 import types
 
 import torch
 from transformers.loss import loss_utils
 
-from halo.kernels.bf16_logits_cross_entropy import bf16_logits_cross_entropy
+from halo.kernels.bf16_logits_cross_entropy import _backward_kernel, _forward_kernel, bf16_logits_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger import cross_entropy as liger_cross_entropy_module
 from halo.model_loading.liger.cross_entropy import patch_loss_utils_cross_entropy
@@ -110,6 +111,29 @@ def test_hits_are_torch_argmax_hits():
     assert torch.equal(hits, want), f"{(hits != want).sum().item()} rows disagree with torch's argmax"
 
 
+def test_a_new_target_count_compiles_nothing():
+    """The count differs every step; a multiple of 16, any other and 1 must all run the variants the first compiled."""
+    logits, _ = _case(201088, 48, seed=5)
+    device = logits.device.index
+
+    def variants() -> tuple[int, int]:
+        return tuple(len(kernel.device_caches[device][0]) for kernel in (_forward_kernel, _backward_kernel))
+
+    first = None
+    for trained in (32, 33, 1):
+        targets = torch.full((48,), LABEL_IGNORE_INDEX, device=DEV)
+        targets[:trained] = torch.arange(trained, device=DEV)
+        leaf = logits.detach().clone().requires_grad_()
+        for mean in (False, True):
+            loss, _ = bf16_logits_cross_entropy(
+                leaf * 1, targets, ignore_index=LABEL_IGNORE_INDEX, n_non_ignore=trained, mean=mean
+            )
+            loss.backward()
+        torch.cuda.synchronize()
+        first = first or variants()
+        assert variants() == first, f"{trained} targets compiled new variants: {variants()} after {first}"
+
+
 def test_no_fp32_plane_is_allocated():
     patch_loss_utils_cross_entropy()
     logits, targets = _case(201088, 2048, seed=3)
@@ -137,6 +161,7 @@ def run(ctx) -> dict:
     )
     record_check(checks, "a_batch_with_no_target_scores_zero", test_a_batch_with_no_target_scores_zero)
     record_check(checks, "hits_are_torch_argmax_hits", test_hits_are_torch_argmax_hits)
+    record_check(checks, "a_new_target_count_compiles_nothing", test_a_new_target_count_compiles_nothing)
     record_check(checks, "no_fp32_plane_is_allocated", test_no_fp32_plane_is_allocated)
     return {"checks": checks}
 

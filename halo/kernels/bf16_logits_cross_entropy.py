@@ -19,7 +19,8 @@ _MAX_BLOCK = 32768
 _NUM_WARPS = 32
 
 
-@triton.jit(do_not_specialize=["row_stride"])
+# The target count changes every step: specialized, a step could compile a new variant mid-run.
+@triton.jit(do_not_specialize=["row_stride", "n_non_ignore"])
 def _forward_kernel(
     x_ptr,
     row_stride,
@@ -50,8 +51,9 @@ def _forward_kernel(
         offsets = i + tl.arange(0, BLOCK_SIZE)
         x = tl.load(x_ptr + offsets, mask=offsets < n_cols, other=float("-inf")).cast(tl.float32)
         block_max = tl.max(x)
-        block_argmax = tl.min(tl.where(x == block_max, offsets, n_cols))
-        argmax_idx = tl.where(block_max > m, block_argmax, argmax_idx)
+        # Only a block that raises the running max moves the argmax: the first column holding it.
+        if block_max > m:
+            argmax_idx = tl.min(tl.where(x == block_max, offsets, n_cols))
         m_new = tl.maximum(m, block_max)
         d = d * tl.exp2((m - m_new) * _LOG2_E) + tl.sum(tl.exp2((x - m_new) * _LOG2_E))
         m = m_new
@@ -68,7 +70,7 @@ def _forward_kernel(
     tl.store(hit_ptr + row, argmax_idx == y)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["n_non_ignore"])
 def _backward_kernel(
     x_ptr,
     row_stride,
