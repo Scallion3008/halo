@@ -113,6 +113,14 @@ during the unit before it, and the peak stays where it was. ZeRO-3 would hold on
 it keeps FSDP2's order. A recompute in the backward prefetches nothing, because the next group's backward has already
 resharded it.
 
+The chain's first two groups, the root's and the embedding group's, start gathering earlier still: the trainer issues
+both, async on the current stream, at the top of `training_step` (`gather_forward_head`, `halo/distributed/fsdp.py`).
+The current stream orders them after the optimizer step that wrote their shards, and each group's pre-forward only
+copies out. On gpt-oss-20b ep2 each is an embedding-sized gather of about 2 ms. From the root's pre-forward they ran
+back to back while the forward's first host read waited on both. Issued at the step's start, they overlap the host's
+work up to the forward. Nothing is gathered before the root's first forward has made FSDP2's streams, nor under ZeRO-3
+or PP.
+
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
 `halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's
 forward, and each later layer casts its inputs as its own group would. transformers' `GradientCheckpointingLayer`

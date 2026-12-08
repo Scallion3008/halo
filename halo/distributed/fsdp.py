@@ -4,6 +4,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 import functools
 import itertools
 import logging
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -46,6 +47,9 @@ logger = logging.getLogger(__name__)
 # ZeRO-2 keeps every layer gathered from forward to backward anyway; under ZeRO-3 FSDP2 holds the running group and its
 # prefetch, so units would multiply the gathered window ZeRO-3 exists to bound.
 LAYERS_PER_UNIT = 2
+
+# The first two shard groups each ZeRO-2 root's forward gathers (its own, then the embedding backbone's), by root.
+_forward_heads: "weakref.WeakKeyDictionary[nn.Module, tuple[FSDPParamGroup, ...]]" = weakref.WeakKeyDictionary()
 
 
 class IdentityParamSet:
@@ -297,6 +301,28 @@ def _install_forward_prefetch(chain: Sequence[nn.Module]) -> None:
             module.register_forward_pre_hook(disable_if_config_true(functools.partial(_prefetch_in_forward, group)))
 
 
+def _record_forward_head(model: nn.Module, chain: Sequence[nn.Module]) -> None:
+    groups = (module._get_fsdp_state()._fsdp_param_group for module in chain[:2])
+    _forward_heads[model] = tuple(group for group in groups if group is not None)
+
+
+def forward_head_groups(model: nn.Module) -> tuple[FSDPParamGroup, ...]:
+    """The shard groups :func:`gather_forward_head` gathers for ``model``, a root :func:`apply_fsdp2_per_layer`
+    sharded under ZeRO-2; empty for any other module."""
+    return _forward_heads.get(model, ())
+
+
+def gather_forward_head(groups: Sequence[FSDPParamGroup]) -> None:
+    """COLLECTIVE over each group's shard group. Start the all-gathers of ``groups`` (:func:`forward_head_groups`) on
+    the current stream, behind the optimizer step that wrote their shards; each group's pre-forward then only copies
+    out, so the forward's first kernels no longer wait on two embedding-sized all-gathers issued just before them. A
+    group already gathered or gathering is left alone, as is every group before the root's lazy init has made the
+    streams FSDP2 waits on."""
+    for group in groups:
+        if hasattr(group.comm_ctx, "all_gather_copy_in_stream"):
+            group.unshard(async_op=True)
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -431,6 +457,7 @@ def apply_fsdp2_per_layer(
     # where it was; under ZeRO-3 the forward would hold one more group.
     if not reshard_after_forward:
         _install_forward_prefetch(forward_order)
+        _record_forward_head(model, forward_order)
 
     if config_declares_multimodality(getattr(model, "config", None)):
         for module in {embed_backbone, model}:

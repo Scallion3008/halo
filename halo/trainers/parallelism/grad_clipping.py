@@ -96,6 +96,19 @@ def pp_clip_grad_norm(parameters, max_norm, norm_type=2) -> torch.Tensor:
 
 
 class GradientClippingMixin:
+    def _clip_grad_norm(self, model):
+        """HF's clip over ``model``'s parameters listed once per model object rather than through a fresh
+        ``parameters()`` generator, whose walk over every module costs host time on every optimizer step while the
+        device waits. The FSDP2 wrap, which replaces the Parameter objects, clears the list; the optimizer, built once
+        over the same objects, assumes the same lifetime. HF's own path is ``clip_grad_norm_(model.parameters())``
+        here, as :meth:`_has_mixed_mesh_grads` is always ``False``; fp16 keeps it whole."""
+        if getattr(self.args, "fp16", False):
+            return super()._clip_grad_norm(model)
+        listed = getattr(self, "_clip_parameters_of", None)
+        if listed is None or listed[0] is not model:
+            listed = self._clip_parameters_of = (model, list(model.parameters()))
+        return self.accelerator.clip_grad_norm_(listed[1], self.args.max_grad_norm)
+
     def _install_ep_clip(self) -> None:
         """A model without EP layers here skipped EP patching and its experts would drift apart silently, so it raises
         at install, as does a missing EP config."""

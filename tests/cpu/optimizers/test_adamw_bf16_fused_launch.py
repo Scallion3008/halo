@@ -434,6 +434,29 @@ def test_step_launches_full_chunks_from_each_steps_tensors(monkeypatch, capabili
             ]
 
 
+def test_a_key_launches_once_its_pending_tensors_reach_the_element_budget(monkeypatch, capability):
+    """Before its table fills, so the GPU starts on the step's first large tensors while the host builds the rest; a
+    key under the budget waits for the step's end."""
+    capability((9, 0))
+    launches = []
+    monkeypatch.setattr(
+        adamw_bf16, "_launch_fused", lambda updates, *_: launches.append([id(update.param) for update in updates])
+    )
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    monkeypatch.setattr(adamw_bf16, "_LAUNCH_NUMEL", 96)
+    # Numels divisible by 16 share a key, 33s share another.
+    sizes = [64, 16, 32, 128, 16, 33, 33, 33]
+    params = [_CudaParameter(torch.zeros(n, dtype=torch.bfloat16)) for n in sizes]
+    optimizer = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    for step in (1, 2):
+        for p, n in zip(params, sizes, strict=True):
+            p.grad = torch.randn(n).bfloat16()
+        launches.clear()
+        optimizer.step()
+        ids = [id(p) for p in params]
+        assert launches == [ids[0:3], ids[3:4], ids[5:8], ids[4:5]], step
+
+
 @pytest.mark.parametrize("with_scale", [True, False], ids=["clip_scale", "factor_only"])
 def test_a_deferred_factor_launches_its_tensors_apart_at_the_factored_scale(monkeypatch, capability, with_scale):
     """A launch reads one scale, so tensors owing a factor go out on their own at scale x factor, the full launch sent

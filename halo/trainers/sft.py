@@ -224,7 +224,11 @@ class DistributedSFTTrainer(DistributedTrainerMixin, SFTTrainer):
         aux = outputs.get("aux_loss") if isinstance(outputs, dict) else None
         if aux is None or num_items_in_batch is None:
             return loss
-        weighted = require_router_aux_loss_coef(base_transformers_model(model).config) * aux.to(loss.dtype)
+        # The unwrap walks every module, on the device's critical path between the forward and the backward.
+        base_of = getattr(self, "_router_aux_base_of", None)
+        if base_of is None or base_of[0] is not model:
+            base_of = self._router_aux_base_of = (model, base_transformers_model(model))
+        weighted = require_router_aux_loss_coef(base_of[1].config) * aux.to(loss.dtype)
         forward_added = weighted if self.label_smoother is None and self.compute_loss_func is None else 0.0
         target = weighted / self.current_gradient_accumulation_steps if model.training else weighted
         # The factor Trainer.compute_loss multiplies a loss by on the num_items_in_batch path.

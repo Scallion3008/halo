@@ -16,7 +16,7 @@ from halo.distributed.expert_parallel.moe_layer.expert_lora import (
     install_ep_aware_disable_adapter,
     model_has_expert_lora,
 )
-from halo.distributed.fsdp import reshard_fsdp2_modules
+from halo.distributed.fsdp import forward_head_groups, gather_forward_head, reshard_fsdp2_modules
 from halo.distributed.parallelism_rules import (
     reject_cross_domain_determinism,
     reject_custom_parallelism_under_accelerate,
@@ -303,6 +303,8 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._deferred_param_classes = None
+        self._clip_parameters_of = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -538,6 +540,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._deferred_param_classes = None
+        self._clip_parameters_of = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -619,6 +623,8 @@ class DistributedTrainerMixin(
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        if self._pp_runner is None:
+            self._gather_forward_head(model)
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:
@@ -644,6 +650,17 @@ class DistributedTrainerMixin(
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
         return loss
+
+    def _gather_forward_head(self, model: nn.Module) -> None:
+        """COLLECTIVE under ZeRO-2 FSDP2: start the root's and the embedding backbone's all-gathers now, ahead of the
+        host work before forward (:func:`gather_forward_head`). Groups come off the model the step runs, or the one it
+        wraps."""
+        cached_model, groups = getattr(self, "_forward_head_of", (None, ()))
+        if cached_model is not model:
+            groups = forward_head_groups(model) or forward_head_groups(unwrap_framework_wrappers(model))
+            self._forward_head_of = (model, groups)
+        if groups:
+            gather_forward_head(groups)
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first
