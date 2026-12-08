@@ -1,0 +1,72 @@
+gpt-oss-20b-sft-ep2: base 70cd62be9e92, head 7e527d9a4dd2
+point                    base tokens/s/GPU   head tokens/s/GPU  speedup  base GiB  head GiB  checks
+seq 1k, batch 1                    4,521.2             7,144.5    1.580      82.0      80.4  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 1k, batch 12                         -            19,261.1        -         -     110.3  does not fit on base
+seq 2k, batch 1                    8,096.2            11,242.8    1.389      82.0      80.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 2k, batch 6                   14,958.0            18,852.2    1.260     119.7     110.6  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 1                   11,418.5            14,770.0    1.294      82.0      81.2  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 4k, batch 2                   13,816.1            17,509.1    1.267     100.6      94.9  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 8k, batch 1                   13,259.0            16,542.4    1.248     100.6      95.0  finite_loss ok, batch_digests ok, order ok, data ok, step1_loss ok, loss_band ok, loss_mean ok
+seq 16k, batch 1                         -            16,016.9        -         -     126.5  does not fit on base
+seq 32k, batch 1                         -                   -        -         -         -  does not fit on base and head
+gain (geometric mean over 6 of 9 points): 1.335 (+33.5%, 6 points outside noise)
+
+result:
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 10228.7
+  value: 13653.4
+  conditions: 'reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.3348 (+33.48%):
+    the geometric mean of the speedups of the 6 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 1k, largest batch that fits (12) does not fit on the base; seq 16k, batch 1 does not fit on the base; seq 16k, largest
+    batch that fits (1) does not fit on the base; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch
+    that fits (1) does not fit on the base and head. Checks passed on every repeat: finite_loss, batch_digests, order, data,
+    step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch 1 82.0/80.4; seq 1k, largest batch that
+    fits (12) -/110.3; seq 2k, batch 1 82.0/80.6; seq 2k, largest batch that fits (6) 119.7/110.6; seq 4k, batch 1 82.0/81.2;
+    seq 4k, largest batch that fits (2) 100.6/94.9; seq 8k, batch 1 100.6/95.0; seq 8k, largest batch that fits (1) 100.6/95.0;
+    seq 16k, batch 1 -/126.5; seq 16k, largest batch that fits (1) -/126.5; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    fits (1) -/-. Median seconds from launch to the end of step 1, base/head: seq 1k, batch 1 29.5/29.6; seq 1k, largest batch
+    that fits (12) -/30.5; seq 2k, batch 1 30.2/30.3; seq 2k, largest batch that fits (6) 30.4/30.7; seq 4k, batch 1 30.4/30.2;
+    seq 4k, largest batch that fits (2) 30.5/30.1; seq 8k, batch 1 30.5/30.5; seq 8k, largest batch that fits (1) 30.5/30.5;
+    seq 16k, batch 1 -/30.6; seq 16k, largest batch that fits (1) -/30.6; seq 32k, batch 1 -/-; seq 32k, largest batch that
+    fits (1) -/-. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 30.5/30.3; seq
+    1k, largest batch that fits (12) -/33.1; seq 2k, batch 1 31.2/31.0; seq 2k, largest batch that fits (6) 33.7/33.3; seq
+    4k, batch 1 31.8/31.3; seq 4k, largest batch that fits (2) 32.8/32.0; seq 8k, batch 1 33.0/32.5; seq 8k, largest batch
+    that fits (1) 33.0/32.5; seq 16k, batch 1 -/34.7; seq 16k, largest batch that fits (1) -/34.7; seq 32k, batch 1 -/-; seq
+    32k, largest batch that fits (1) -/-. Step-1 gradient norm, the base''s median and range and the head''s median, printed
+    and not judged: seq 1k, batch 1 144.0 (144.0 to 144.0)/144.0; seq 1k, largest batch that fits (12) - (- to -)/79.2; seq
+    2k, batch 1 114.9 (114.9 to 115.0)/115.0; seq 2k, largest batch that fits (6) 72.6 (72.6 to 72.6)/72.6; seq 4k, batch
+    1 94.0 (94.0 to 94.1)/94.0; seq 4k, largest batch that fits (2) 78.2 (78.2 to 78.2)/78.2; seq 8k, batch 1 80.2 (80.2 to
+    80.2)/80.2; seq 8k, largest batch that fits (1) 80.2 (80.2 to 80.2)/80.2; seq 16k, batch 1 - (- to -)/79.7; seq 16k, largest
+    batch that fits (1) - (- to -)/79.7; seq 32k, batch 1 - (- to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-.
+    The update record, printed and not judged: the fewest parameters an optimizer step ran over while they held a gradient,
+    base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 1k, batch 1 435/387, as the
+    first base repeat; seq 2k, batch 1 435/387, as the first base repeat; seq 2k, largest batch that fits (6) 435/387, as
+    the first base repeat; seq 4k, batch 1 435/387, as the first base repeat; seq 4k, largest batch that fits (2) 435/387,
+    as the first base repeat; seq 8k, batch 1 435/387, as the first base repeat; seq 8k, largest batch that fits (1) 435/387,
+    as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 4521.2
+    value: 7144.5
+  - label: seq 2k, batch 1
+    baseline: 8096.2
+    value: 11242.8
+  - label: seq 2k, largest batch that fits (6)
+    baseline: 14958.0
+    value: 18852.2
+  - label: seq 4k, batch 1
+    baseline: 11418.5
+    value: 14770.0
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 13816.1
+    value: 17509.1
+  - label: seq 8k, batch 1
+    baseline: 13259.0
+    value: 16542.4
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 13259.0
+    value: 16542.4

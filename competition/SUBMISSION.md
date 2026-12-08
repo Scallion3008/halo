@@ -58,7 +58,7 @@ Eighteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Ho
   mask's read is queued ahead of the forward.
 - The trained-rows head takes its cross-entropy straight off the bf16 logits
   (`halo/kernels/bf16_logits_cross_entropy.py`), in Liger's block layout and reduction order, so loss, accuracy and
-  gradient match Liger's bit for bit; the fp32 logits copy and the separate argmax leave the step: 19.5 to 5.1 ms
+  gradient match Liger's bit for bit; the fp32 logits copy and the separate argmax leave the step: 19.5 to 5.0 ms
   forward and backward and 6.5 GiB less peak at 8,711 trained rows.
 - More host work leaves the step: the trained-row count is read ahead of the backbone, Liger's rotary kernels launch
   directly, the MoE forward skips no-op autocast contexts, and the MoE metric and efficiency callbacks move their
@@ -66,22 +66,25 @@ Eighteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Ho
 
 ## Result
 
-10,858.9 to 14,391.6 tokens/s per GPU, +32.53%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
-seed 42, 3 interleaved repeats per side against base 70cd62be. Every point is outside noise and passed every check.
+10,228.7 to 13,653.4 tokens/s per GPU, +33.48%: the geometric mean over the 6 points both sides fit, on 2x H200, gpt-
+oss-20b, seed 42, 3 interleaved repeats per side against base 70cd62be. Every point is outside noise and passed every
+check.
 
 | Point | Base | This branch |
 |---|---|---|
-| seq 1k, batch 1 | 4,573.7 | 7,143.6 |
-| seq 1k, largest batch (8) | 14,397.2 | 18,496.3 |
-| seq 2k, batch 1 | 8,279.5 | 11,351.1 |
-| seq 2k, largest batch (6) | 15,108.7 | 19,164.2 |
-| seq 4k, batch 1 | 11,574.0 | 14,931.6 |
-| seq 4k, largest batch (2) | 13,936.4 | 17,740.7 |
-| seq 8k, batch 1 and largest batch (1) | 13,399.0 | 16,793.9 |
+| seq 1k, batch 1 | 4,521.2 | 7,144.5 |
+| seq 1k, largest batch (12) | does not fit | 19,261.1 |
+| seq 2k, batch 1 | 8,096.2 | 11,242.8 |
+| seq 2k, largest batch (6) | 14,958.0 | 18,852.2 |
+| seq 4k, batch 1 | 11,418.5 | 14,770.0 |
+| seq 4k, largest batch (2) | 13,816.1 | 17,509.1 |
+| seq 8k, batch 1 and largest batch (1) | 13,259.0 | 16,542.4 |
 
-16k tokens, batch 1 fits on this branch (16,180.1 tokens/s per GPU, 126.5 GiB peak allocated) but not on the base, and
-32k fits on neither, so the geometric mean covers 1k to 8k. The run's log, result and per-launch records are in
-`competition/artifacts/ab-8e1a7201-vs-70cd62be/`.
+16k tokens, batch 1 fits on this branch (16,016.9 tokens/s per GPU, 126.5 GiB peak allocated) but not on the base, and
+32k fits on neither. In this run the base's search picked 1k batch 12, which the base fit in none of its repeats, so
+the gain covers the 6 points both sides fit; the run of 8e1a7201, this code without the kernels' one-variant change,
+scored all 7 at +32.53%. The run's log, result and per-launch records are in
+`competition/artifacts/ab-7e527d9a-vs-70cd62be/`.
 
 ## How to reproduce
 
@@ -99,16 +102,16 @@ Nothing beyond the libraries the Halo image already ships (QuACK, DeepEP).
 
 Measured only on 2x H200.
 
-The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at 5 of the 7 points and sits
-one fp32 ulp above it at 2k tokens, batch 1 and 4k tokens, batch 2.
+The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at every point both sides fit
+but two, where it sits one fp32 ulp above it: 2k tokens, batch 1 and 4k tokens, batch 2.
 
 The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs;
 every other shape keeps V2, which was not re-measured.
-The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picks 1k batch 12
-(this run's picked 8), and at 1k batch 12 or 2k batch 6 the base then runs out of memory in some repeats (its fp32
-logits copy, with fragmentation that varies with expert routing), which fails the point for any branch. Three runs of
-an earlier version of this branch failed that way, each at one of those two points, with every check on this branch
-passing.
+The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picks 1k batch
+12, and at 1k batch 12 or 2k batch 6 the base then runs out of memory in some repeats, which fails the point for any
+branch, or in all of them, which drops it (its fp32 logits copy, with fragmentation that varies with expert routing).
+Three runs of an earlier version of this branch failed that way, each at one of those two points, with every check on
+this branch passing.
 
 ## Acknowledgment
 
