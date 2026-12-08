@@ -86,7 +86,7 @@ of twelve, while two layers of a dense 8B model already pass the budget and stay
 its parameters in one collective and reduce-scatters its gradients in one, so it issues fewer collectives, copy
 launches and FSDP2 hook calls than one-layer groups. Each group costs the host about 2 ms a step whatever its size,
 which decides a host-bound step of small layers. On gpt-oss-20b ep2 on 2× H200, units of twelve against units of
-two gave +7.6% at 1k × 1 and +3.5% at 2k × 1, and stayed flat at 8k × 1 and 2k × 6 (2026-12-08). Units of 8 and 24
+two gave +7.6% at 1k × 1 and +3.5% at 2k × 1, and stayed flat at 8k × 1 and 2k × 6. Units of 8 and 24
 measured the same within noise. The single unit of 24 held 6 GiB more reserved memory at 2k × 1.
 
 A unit ends early where the layers run out (a pipeline stage's odd count included) or where the next layer's
@@ -127,12 +127,18 @@ post-backward hook, so it reduces from the backward's final callback. Where the 
 head alone (`_install_head_last`, `halo/distributed/fsdp.py`), the wrap moves both ends under ZeRO-2. The root's
 pre-forward keeps FSDP2's root work (the wait for the optimizer, the input cast) but gathers nothing; the base
 model's post-forward gathers the head, which the last unit prefetched. A hook on the gradient of the base model's
-output reduces the head once its backward has run, beside the layers' backward. Two outputs alive at once (two
+output reduces the head once its backward has run, beside the layers' backward. The group then reads as still in its
+backward, so a root output whose gradient comes later (gpt-oss's router logits, requested hidden states) does not
+gather the head again through FSDP2's root pre-backward hook. Two outputs alive at once (two
 forwards before a backward, or the base model called twice in one forward) could take the head's backward after the
 first output's hook, so both leave the reduce to the final callback, as without the hook. A PEFT-wrapped root, a
 tied head, a composite, an MTP head or a root holding more than the head keeps FSDP2's hooks. On gpt-oss-20b ep2 on
 2× H200 the head is 1.16 GB gathered: FSDP2's order made the embedding wait 3.5 ms (1k × 1) to 4.5 ms (8k × 1) behind
 two all-gathers each step, and left its 2.5 ms reduce-scatter with nothing to overlap at the end of the backward.
+Over units of twelve alone, gathering the head last and reducing it early gave +0.5% at 8k × 1 (three rounds) and
+moved 1k × 1 to 4k × 2 within noise. Freed before the backward's peak, the head left 7.3 GiB less reserved at 2k × 6
+and 1.1 to 1.6 GiB less allocated at 1k × 1 to 4k × 1; at 8k × 1 and 2k × 6 the early reduce-scatter's buffers
+meet the activation peak, 0.5 GiB more allocated.
 
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
 `halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's

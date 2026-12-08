@@ -357,6 +357,10 @@ class _HeadReduce:
         self.outstanding = [entry for entry in self.outstanding if entry[0] is not armed]
         if armed[0]:
             self.group.post_backward()
+            # FSDP2 hooks the root's pre-backward on every output, and one whose gradient comes later (gpt-oss's router
+            # logits, requested hidden states) would gather the head again for nothing. A group in its backward skips
+            # them; the final callback's post-backward then finds nothing left to reduce and finishes the group.
+            self.group._training_state = TrainingState.PRE_BACKWARD
 
 
 def _install_head_last(model: nn.Module, backbone: nn.Module) -> bool:
@@ -549,7 +553,12 @@ def apply_fsdp2_per_layer(
     # where it was; under ZeRO-3 the forward would hold one more group.
     if not reshard_after_forward:
         below_root = model is not embed_backbone and layers is not None
-        if below_root and find_mtp_head(model) is None and not multimodal and _install_head_last(model, embed_backbone):
+        if (
+            below_root
+            and find_mtp_head(model) is None
+            and not multimodal
+            and _install_head_last(model, embed_backbone)
+        ):
             forward_order.append(model)
         _install_forward_prefetch(forward_order)
 

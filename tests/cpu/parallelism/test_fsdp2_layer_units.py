@@ -26,6 +26,7 @@ from torch.distributed.fsdp._fully_shard import _fsdp_param_group, _fsdp_state
 from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState, is_bw
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor.parallel import ColwiseParallel, RowwiseParallel, parallelize_module
+from transformers.utils.output_capturing import _CAN_RECORD_REGISTRY
 
 from halo.checkpoint.format import optimizer_shard_filename
 from halo.checkpoint.parallel.optimizer import OptimizerShardStore
@@ -475,6 +476,44 @@ def _head_reduce_after_dropped_forwards_case(mesh) -> dict:
     return out
 
 
+def _late_output_gradient_case(mesh, head_last: bool, retain: bool = False) -> dict:
+    """Gathers per step, [forward, backward], head reduces and gradients, with the hidden states among the root's
+    outputs: their gradients reach the root's pre-backward hooks after the head's backward. ``retain`` runs each
+    backward twice over a retained graph, whose second pass needs the head the first one resharded."""
+    case = Case(gc="off", layers=3)
+    install = fsdp._install_head_last if head_last else (lambda model, backbone: False)
+    with patch.object(fsdp, "_install_head_last", install):
+        model, _ = _wrap(case, 2, mesh)
+    # What the trainer registers after wrapping: transformers keys output capture on the class FSDP2 replaced.
+    for sub in model.modules():
+        if getattr(sub, "_can_record_outputs", None) and str(sub.__class__) not in _CAN_RECORD_REGISTRY:
+            _CAN_RECORD_REGISTRY[sub] = sub._can_record_outputs
+    groups = fsdp.fsdp2_param_groups(model)
+    log = _CollectiveLog()
+    rank = dist.get_rank()
+    out = {"gathers": [], "head_reduces": [], "grads": []}
+    with log.watch():
+        for step in range(STEPS):
+            (ids,) = _rows(case, step, 0, rank)
+            output = model(input_ids=ids, output_hidden_states=True)
+            loss = F.cross_entropy(output.logits.float()[:, :-1].reshape(-1, VOCAB), ids[:, 1:].reshape(-1))
+            assert all(hidden.requires_grad for hidden in output.hidden_states)
+            if retain:
+                loss.backward(retain_graph=True)
+                with log.after_backward():
+                    fsdp.complete_fsdp2_post_backward(groups)
+            loss.backward()
+            with log.after_backward():
+                fsdp.complete_fsdp2_post_backward(groups)
+            fsdp.reject_unfinished_fsdp2_backward(groups)
+            taken = log.take()
+            out["gathers"].append(taken[3])
+            out["head_reduces"].append(taken[5])
+            out["grads"].append([_digest(param.grad) for param in model.parameters() if param.grad is not None])
+            model.zero_grad()
+    return out
+
+
 def _torch_forward_prefetch_case(mesh) -> dict:
     """Negative control: FSDP2's own forward prefetch, which a recompute running the hooks takes too."""
 
@@ -549,6 +588,11 @@ def _worker(rank: int, out: str) -> None:
     results["no_head_last"] = {case.name: _no_head_last_case(case, mesh) for case in HEAD_LAST_CASES}
     results["torch_forward_prefetch"] = _torch_forward_prefetch_case(mesh)
     results["head_reduce_after_dropped_forwards"] = _attempt(_head_reduce_after_dropped_forwards_case, mesh)
+    results["late_output_gradient"] = {
+        f"{name}|retain={retain}": _attempt(_late_output_gradient_case, mesh, head_last, retain)
+        for name, head_last in (("head_last", True), ("torch", False))
+        for retain in (False, True)
+    }
     results["resume"] = _attempt(_resume_case, mesh, Path(f"{out}.checkpoints"))
     with open(f"{out}.{rank}", "w") as fh:
         json.dump(results, fh)
@@ -736,6 +780,25 @@ def test_the_head_is_gathered_last_and_reduced_inside_a_lone_forwards_backward(r
                 assert run["head_reduces"] == [[True]] * STEPS, (unit, run["head_reduces"])
 
 
+def test_an_output_gradient_after_the_head_reduce_gathers_nothing_again(runs):
+    """FSDP2's root pre-backward hook, on an output whose gradient comes after the head's early reduce, would gather the
+    head again in the backward; the backward gathers nothing, as under FSDP2's own hooks. A second backward over a
+    retained graph gathers what the first resharded, the head included, as FSDP2's own hooks do."""
+    for rank_runs in runs:
+        late = rank_runs["late_output_gradient"]
+        for retain in (False, True):
+            head_last = _ok(late[f"head_last|retain={retain}"], f"late_output_gradient head_last|retain={retain}")
+            torch_hooks = _ok(late[f"torch|retain={retain}"], f"late_output_gradient torch|retain={retain}")
+            assert head_last["gathers"] == torch_hooks["gathers"], (
+                retain,
+                head_last["gathers"],
+                torch_hooks["gathers"],
+            )
+            assert head_last["grads"] == torch_hooks["grads"], retain
+            assert head_last["head_reduces"] == [[False] * (1 + retain)] * STEPS, head_last["head_reduces"]
+        assert all(backward == 0 for _, backward in late["head_last|retain=False"]["gathers"])
+
+
 def test_a_dropped_forward_leaves_the_next_backward_its_early_head_reduce(runs):
     """A graph freed without a backward stops counting as outstanding; two live ones leave the reduce to the final
     callback."""
@@ -772,7 +835,9 @@ def test_the_head_last_takes_only_an_untied_head_alone_in_the_root(single_rank_m
     assert fsdp._head_only_root_group(wrapped(untied), untied.model) is not None
     torch.manual_seed(0)
     family, _ = FAMILIES["dense"]
-    tied = tiny_family_model(family, overrides={"num_hidden_layers": 2, "vocab_size": VOCAB, "tie_word_embeddings": True})
+    tied = tiny_family_model(
+        family, overrides={"num_hidden_layers": 2, "vocab_size": VOCAB, "tie_word_embeddings": True}
+    )
     assert fsdp._head_only_root_group(wrapped(tied), tied.model) is None
     extra, _ = _build(Case(gc="off", layers=2), None)
     extra.register_parameter("logit_bias", nn.Parameter(torch.zeros(VOCAB)))
