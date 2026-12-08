@@ -78,6 +78,7 @@ def _shard_calls(model):
         patch.object(fsdp, "fully_shard", side_effect=lambda mod, **kw: calls.append(mod)),
         patch.object(fsdp, "_install_unit_hooks"),
         patch.object(fsdp, "_install_forward_prefetch"),
+        patch.object(fsdp, "_record_forward_head"),
     ):
         count = fsdp.apply_fsdp2_per_layer(
             model,
