@@ -52,6 +52,7 @@ class _StepHost(DistributedTrainerMixin, _OOMingTrainer):
 
 def _oom_step():
     host = object.__new__(_StepHost)
+    host.model = None
     host._memory_margin_checked = True
     host._window_modules = []
     host.accelerator = types.SimpleNamespace(sync_gradients=True)

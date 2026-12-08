@@ -85,6 +85,7 @@ class _Trainer(DistributedTrainerMixin, _Backward):
 
     def __init__(self, *, pipeline: bool):
         self.accelerator = SimpleNamespace(sync_gradients=True)
+        self.model = None
         self._pp_runner = object() if pipeline else None
         self._pp_training_step = lambda inputs: torch.zeros(())
         self._accumulate_unmasked_output_tokens = lambda count: None
