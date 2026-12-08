@@ -21,6 +21,38 @@ _ROW_GATHER_NUM_WARPS = 2
 _TRITON_GATHER_MIN_ELEMENTS = 32_000_000
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
 _SMALL_INDEX_ROWS = 16
+_INT32_MAX = 0x7FFFFFFF
+
+_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_gather_rows_cache: dict[tuple, tuple] = {}
+_gather_reduce_cache: dict[tuple, tuple] = {}
+_weighted_unpermute_bwd_cache: dict[tuple, tuple] = {}
+
+
+def _cuda_stream_ptr(device: torch.device, dev_idx: int) -> int:
+    if _get_raw_stream is not None:
+        return _get_raw_stream(dev_idx)
+    return torch.cuda.current_stream(device).cuda_stream
+
+
+def _lookup_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple) -> tuple | None:
+    entry = cache.get(key)
+    if entry is not None:
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None and dev_entry[0] is entry[0] and dev_entry[0]:
+                return entry
+    return None
+
+
+def _store_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple, ck) -> None:
+    if hasattr(ck, "run") and hasattr(ck, "function") and hasattr(ck, "packed_metadata"):
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None:
+                cache[key] = (dev_entry[0], ck.run, ck.function, ck.packed_metadata)
 
 
 # ``n_out`` and ``src_row_stride`` vary per dispatch / wire padding; one binary per alignment class serves all.
@@ -196,15 +228,44 @@ def _gather_rows_triton(src: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
     n_out = idx.shape[0]
     hidden = src.shape[-1]
     out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
-    if n_out == 0:
+    if n_out == 0 or hidden == 0:
         return out
     if src.stride(-1) != 1:
         src = src.contiguous()
     if not idx.is_contiguous():
         idx = idx.contiguous()
     src_row_stride = src.stride(0)
-    grid = (triton.cdiv(n_out, _ROW_GATHER_ROWS), triton.cdiv(hidden, _ROW_GATHER_BLOCK_H))
-    _gather_rows_kernel[grid](
+    gx = (n_out + _ROW_GATHER_ROWS - 1) // _ROW_GATHER_ROWS
+    gy = (hidden + _ROW_GATHER_BLOCK_H - 1) // _ROW_GATHER_BLOCK_H
+    aligned_8 = (hidden & 7) == 0 and (src_row_stride & 7) == 0
+    can_direct = (
+        ((src.data_ptr() | idx.data_ptr() | out.data_ptr()) & 15) == 0
+        and hidden != 1
+        and n_out <= _INT32_MAX
+        and 0 <= src_row_stride <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        dev_idx = src.get_device()
+        key = (
+            dev_idx,
+            src.dtype,
+            idx.dtype,
+            (hidden & 15) == 0,
+            _ROW_GATHER_ROWS,
+            _ROW_GATHER_BLOCK_H,
+            aligned_8,
+            _ROW_GATHER_NUM_WARPS,
+        )
+        entry = _lookup_compiled(_gather_rows_kernel, dev_idx, _gather_rows_cache, key)
+        if entry is not None:
+            st = _cuda_stream_ptr(src.device, dev_idx)
+            entry[1](
+                gx, gy, 1, st, entry[2], entry[3], None, None, None,
+                src, idx, out, n_out, hidden, src_row_stride,
+            )  # fmt: skip
+            return out
+    ck = _gather_rows_kernel[(gx, gy)](
         src,
         idx,
         out,
@@ -213,9 +274,11 @@ def _gather_rows_triton(src: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
         src_row_stride,
         ROWS=_ROW_GATHER_ROWS,
         BLOCK_H=_ROW_GATHER_BLOCK_H,
-        ALIGNED_8=(hidden % 8 == 0 and src_row_stride % 8 == 0),
+        ALIGNED_8=aligned_8,
         num_warps=_ROW_GATHER_NUM_WARPS,
     )
+    if can_direct:
+        _store_compiled(_gather_rows_kernel, dev_idx, _gather_rows_cache, key, ck)
     return out
 
 
@@ -238,28 +301,61 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
     n_out, top_k = inv_map.shape
     hidden = src.shape[-1]
     out = torch.empty((n_out, hidden), device=src.device, dtype=src.dtype)
-    if n_out == 0:
+    if n_out == 0 or hidden == 0:
         return out
     if not src.is_contiguous():
         src = src.contiguous()
     if not inv_map.is_contiguous():
         inv_map = inv_map.contiguous()
-    weight_arg = src if weight is None else (weight if weight.is_contiguous() else weight.contiguous())
+    has_weight = weight is not None
+    weight_arg = src if not has_weight else (weight if weight.is_contiguous() else weight.contiguous())
     block_h = min(_GATHER_MAX_BLOCK_H, max(_GATHER_MIN_BLOCK_H, triton.next_power_of_2(hidden)))
     num_warps = 4 if block_h >= 1024 else 2
-    _gather_reduce_kernel[(n_out,)](
+    aligned_8 = (hidden & 7) == 0
+    n_src = src.shape[0]
+    can_direct = (
+        ((src.data_ptr() | weight_arg.data_ptr() | inv_map.data_ptr() | out.data_ptr()) & 15) == 0
+        and hidden != 1
+        and n_src <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        dev_idx = src.get_device()
+        key = (
+            dev_idx,
+            src.dtype,
+            weight_arg.dtype,
+            inv_map.dtype,
+            (hidden & 15) == 0,
+            top_k,
+            has_weight,
+            block_h,
+            aligned_8,
+            num_warps,
+        )
+        entry = _lookup_compiled(_gather_reduce_kernel, dev_idx, _gather_reduce_cache, key)
+        if entry is not None:
+            st = _cuda_stream_ptr(src.device, dev_idx)
+            entry[1](
+                n_out, 1, 1, st, entry[2], entry[3], None, None, None,
+                src, weight_arg, inv_map, out, n_src, hidden,
+            )  # fmt: skip
+            return out
+    ck = _gather_reduce_kernel[(n_out,)](
         src,
         weight_arg,
         inv_map,
         out,
-        src.shape[0],
+        n_src,
         hidden,
         TOP_K=top_k,
-        HAS_WEIGHT=weight is not None,
+        HAS_WEIGHT=has_weight,
         BLOCK_H=block_h,
-        ALIGNED_8=(hidden % 8 == 0),
+        ALIGNED_8=aligned_8,
         num_warps=num_warps,
     )
+    if can_direct:
+        _store_compiled(_gather_reduce_kernel, dev_idx, _gather_reduce_cache, key, ck)
     return out
 
 
@@ -323,23 +419,69 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             grad_out = grad_out.contiguous()
         grad_expert = torch.empty((n_sorted, hidden), device=grad_out.device, dtype=grad_out.dtype)
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
-        if n_sorted:
+        if n_sorted and hidden:
             block_h = min(_BWD_MAX_BLOCK_H, max(_BWD_MIN_BLOCK_H, triton.next_power_of_2(hidden)))
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
-                grad_out,
-                # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
-                expert_out if ctx.weight_grad else grad_expert,
-                weights,
-                sorted_token_idx,
-                grad_expert,
-                grad_weights,
-                hidden,
-                grad_out.stride(0),
-                int(ctx.weight_grad),
-                BLOCK_H=block_h,
-                SINGLE_TILE=hidden <= block_h,
-                num_warps=8,
+            single_tile = hidden <= block_h
+            # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
+            expert_arg = expert_out if ctx.weight_grad else grad_expert
+            grad_out_stride = grad_out.stride(0)
+            wg_int = 1 if ctx.weight_grad else 0
+            ptr_or = (
+                grad_out.data_ptr()
+                | expert_arg.data_ptr()
+                | weights.data_ptr()
+                | sorted_token_idx.data_ptr()
+                | grad_expert.data_ptr()
+                | grad_weights.data_ptr()
             )
+            can_direct = (
+                (ptr_or & 15) == 0
+                and hidden != 1
+                and 0 <= grad_out_stride <= _INT32_MAX
+                and not torch.compiler.is_compiling()
+            )
+            launched = False
+            if can_direct:
+                dev_idx = grad_out.get_device()
+                key = (
+                    dev_idx,
+                    grad_out.dtype,
+                    weights.dtype,
+                    sorted_token_idx.dtype,
+                    (hidden & 15) == 0,
+                    block_h,
+                    single_tile,
+                )
+                entry = _lookup_compiled(
+                    _weighted_unpermute_bwd_kernel, dev_idx, _weighted_unpermute_bwd_cache, key
+                )
+                if entry is not None:
+                    st = _cuda_stream_ptr(grad_out.device, dev_idx)
+                    entry[1](
+                        n_sorted, 1, 1, st, entry[2], entry[3], None, None, None,
+                        grad_out, expert_arg, weights, sorted_token_idx, grad_expert, grad_weights,
+                        hidden, grad_out_stride, wg_int,
+                    )  # fmt: skip
+                    launched = True
+            if not launched:
+                ck = _weighted_unpermute_bwd_kernel[(n_sorted,)](
+                    grad_out,
+                    expert_arg,
+                    weights,
+                    sorted_token_idx,
+                    grad_expert,
+                    grad_weights,
+                    hidden,
+                    grad_out_stride,
+                    wg_int,
+                    BLOCK_H=block_h,
+                    SINGLE_TILE=single_tile,
+                    num_warps=8,
+                )
+                if can_direct:
+                    _store_compiled(
+                        _weighted_unpermute_bwd_kernel, dev_idx, _weighted_unpermute_bwd_cache, key, ck
+                    )
         return grad_expert, grad_weights.to(weights.dtype) if ctx.weight_grad else None, None, None
 
 

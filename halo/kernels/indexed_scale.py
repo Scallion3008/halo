@@ -8,6 +8,36 @@ import triton
 import triton.language as tl
 
 _BLOCK_N = 2048
+_INT32_MAX = 0x7FFFFFFF
+
+_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_bwd_cache: dict[tuple, tuple] = {}
+
+
+def _cuda_stream_ptr(device: torch.device, dev_idx: int) -> int:
+    if _get_raw_stream is not None:
+        return _get_raw_stream(dev_idx)
+    return torch.cuda.current_stream(device).cuda_stream
+
+
+def _lookup_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple) -> tuple | None:
+    entry = cache.get(key)
+    if entry is not None:
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None and dev_entry[0] is entry[0] and dev_entry[0]:
+                return entry
+    return None
+
+
+def _store_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple, ck) -> None:
+    if hasattr(ck, "run") and hasattr(ck, "function") and hasattr(ck, "packed_metadata"):
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None:
+                cache[key] = (dev_entry[0], ck.run, ck.function, ck.packed_metadata)
 
 
 # ``n_elements`` varies with batch size and sequence length; leaving it unspecialized compiles one binary for all E/N.
@@ -37,10 +67,26 @@ def _indexed_scale_bwd_cuda(
     n_elements = idx.numel()
     if n_elements == 0 or num_experts == 0:
         return torch.zeros(num_experts, device=grad_out.device, dtype=scale_dtype)
-    idx_flat = idx.reshape(-1).contiguous()
-    grad_flat = grad_out.reshape(-1).contiguous()
+    idx_flat = idx.view(-1) if idx.is_contiguous() else idx.reshape(-1).contiguous()
+    grad_flat = grad_out.view(-1) if grad_out.is_contiguous() else grad_out.reshape(-1).contiguous()
     out = torch.empty(num_experts, device=grad_out.device, dtype=scale_dtype)
-    _indexed_scale_bwd_kernel[(num_experts,)](
+    can_direct = (
+        ((idx_flat.data_ptr() | grad_flat.data_ptr() | out.data_ptr()) & 15) == 0
+        and n_elements <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        dev_idx = grad_flat.get_device()
+        key = (dev_idx, idx_flat.dtype, grad_flat.dtype, out.dtype, _BLOCK_N)
+        entry = _lookup_compiled(_indexed_scale_bwd_kernel, dev_idx, _bwd_cache, key)
+        if entry is not None:
+            st = _cuda_stream_ptr(grad_flat.device, dev_idx)
+            entry[1](
+                num_experts, 1, 1, st, entry[2], entry[3], None, None, None,
+                idx_flat, grad_flat, out, n_elements,
+            )  # fmt: skip
+            return out
+    ck = _indexed_scale_bwd_kernel[(num_experts,)](
         idx_flat,
         grad_flat,
         out,
@@ -48,6 +94,8 @@ def _indexed_scale_bwd_cuda(
         BLOCK_N=_BLOCK_N,
         num_warps=8,
     )
+    if can_direct:
+        _store_compiled(_indexed_scale_bwd_kernel, dev_idx, _bwd_cache, key, ck)
     return out
 
 
