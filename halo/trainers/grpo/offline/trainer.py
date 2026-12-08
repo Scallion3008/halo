@@ -227,6 +227,14 @@ class OfflineGRPOTrainer(
             **dist_kwargs,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
+        if (
+            self.accelerator.num_processes == 1
+            and not self.parallelism_config.is_ep_mode
+            and not self.parallelism_config.is_tp_mode
+        ):
+            self.accelerator.clip_grad_norm_ = self._global_norm_clip(
+                "Single-GPU dense", lambda _params: None, defer_to_optimizer=True
+            )
 
     def _configure_objective(self, args: OfflineGRPOConfig, tokenizer) -> None:
         """The loss-type and PG dispatches branch on these strings, so they are refused here rather than at the first
