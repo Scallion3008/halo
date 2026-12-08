@@ -268,18 +268,52 @@ def test_the_elastic_backend_hands_on_the_handles_counts():
     assert counts == (3, 0, 2, 5) and isinstance(counts, tuple)
 
 
+class _V1Buffer:
+    """V1's ``Buffer`` surface the legacy backend reads: its configs come off the class at the class's SM count."""
+
+    num_sms = 20
+    group_size = 2
+
+    def __init__(self, recv):
+        self.recv = recv
+        self.configs = []
+
+    @staticmethod
+    def get_dispatch_config(num_ranks):
+        return ("dispatch", _V1Buffer.num_sms, num_ranks)
+
+    @staticmethod
+    def get_combine_config(num_ranks):
+        return ("combine", _V1Buffer.num_sms, num_ranks)
+
+    def get_dispatch_layout(self, topk_idx, num_experts):
+        return None, None, None, None, None
+
+    def dispatch(self, x, **kwargs):
+        self.configs.append(kwargs["config"])
+        return *self.recv, [1, 4, 0, 2], "v1-handle", None
+
+
 def test_the_legacy_backend_hands_on_its_fourth_dispatch_output():
     """V1 returns ``(recv_x, recv_topk_idx, recv_topk_weights, num_recv_tokens_per_expert_list, handle, event)``."""
     backend = _LegacyBackend(SimpleNamespace(hidden_dim=64, num_experts=8))
     recv = (torch.zeros(4, 64), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
-    buffer = SimpleNamespace(
-        get_dispatch_layout=lambda topk_idx, num_experts: (None, None, None, None, None),
-        dispatch=lambda x, **kwargs: (*recv, [1, 4, 0, 2], "v1-handle", None),
-    )
-    backend._arena = SimpleNamespace(buffer=buffer)
+    backend._arena = SimpleNamespace(buffer=_V1Buffer(recv))
     *_, handle, counts = backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
     assert handle == "v1-handle"
     assert counts == (1, 4, 0, 2) and isinstance(counts, tuple)
+
+
+def test_the_legacy_backend_passes_the_config_v1_would_pick(monkeypatch: pytest.MonkeyPatch):
+    """Cached per SM count, so a ``set_num_sms`` between calls still reaches the next one."""
+    backend = _LegacyBackend(SimpleNamespace(hidden_dim=64, num_experts=8))
+    recv = (torch.zeros(4, 64), torch.zeros(4, 2, dtype=torch.long), torch.zeros(4, 2))
+    buffer = _V1Buffer(recv)
+    backend._arena = SimpleNamespace(buffer=buffer)
+    backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
+    monkeypatch.setattr(_V1Buffer, "num_sms", 96)
+    backend.dispatch_forward(torch.zeros(4, 64), recv[1], recv[2])
+    assert buffer.configs == [("dispatch", 20, 2), ("dispatch", 96, 2)]
 
 
 if __name__ == "__main__":
