@@ -336,6 +336,14 @@ fewer rows. About a quarter of an UltraChat row is prompt. On one H200, gpt-oss-
 the step's metrics takes 91.6 ms at 2,048 × 6 and 62.9 ms at 8,192 × 1 over every position, and 68.0 ms and 49.8 ms
 over the trained ones, with a 5 GiB lower peak at 2,048 × 6.
 
+Where the family's loss is transformers' causal-LM loss through Liger's Triton cross-entropy and the logits are bf16,
+the head skips the fp32 copy that loss takes and torch's argmax for `token_accuracy`. `bf16_logits_cross_entropy`
+(`halo/kernels/bf16_logits_cross_entropy.py`) reads the bf16 logits once in the forward, for each row's loss, max,
+exp-sum and argmax hit, and once in the backward, writing the bf16 gradient over them. It follows Liger's kernel block
+for block, and each thread loads the elements Liger's fp32 load gives it, so its sums add in Liger's order: the loss,
+`token_accuracy` and the logit gradient keep their bits, which `tests/gpu/kernels/test_bf16_logits_cross_entropy.py`
+checks against the copy's path.
+
 ### Known issue: metrics on fp32 logits
 
 Liger's cross-entropy kernel writes into its input: the gradient on a training step
