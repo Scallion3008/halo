@@ -19,6 +19,7 @@ from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import attention_calls, non_causal_attention_calls
+from halo.models.attention.padding_mask_read import hand_on_padding_read
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     effective_attn_implementation,
@@ -184,7 +185,8 @@ def ensure_cudnn_sdpa_off_on_affected_hopper() -> bool:
 
 def patch_transformers_packed_sequence_probe() -> None:
     """Skip the packed-sequence probe for a ``flash_attention_mask`` model, as it reads a device flag back at the start
-    of each forward and the flash path finds the documents in ``position_ids`` itself. Other backends keep it."""
+    of each forward and the flash path finds the documents in ``position_ids`` itself. Other backends keep it. A padding
+    read queued for the mask (``queue_padding_read``) goes on to the bool copy the flash mask is handed."""
     fn = masking_utils._preprocess_mask_arguments
     if getattr(fn, "_halo_packed_probe_skip", False):
         return
@@ -196,7 +198,9 @@ def patch_transformers_packed_sequence_probe() -> None:
         # An implementation outside the global table exits before the probe, and indexing it would raise.
         if impl in interfaces._global_mapping and interfaces[impl] is masking_utils.flash_attention_mask:
             position_ids = None
-        return fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
+        out = fn(config, inputs_embeds, attention_mask, cache, position_ids, layer_idx, encoder_hidden_states)
+        hand_on_padding_read(attention_mask, out[1])
+        return out
 
     expected, found = inspect.signature(preprocess).parameters, inspect.signature(fn).parameters
     if list(found) != list(expected) or found["encoder_hidden_states"].default is not None:
