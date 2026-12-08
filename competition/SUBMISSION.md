@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Sixteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopper.
+Eighteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Hopper.
 
 - The expert FFN of every bf16 receive runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the
   clamped SwiGLU and, in the backward, its gradient (`halo/kernels/gptoss_expert_ffn.py`). The bias gathers, the
@@ -56,24 +56,32 @@ Sixteen changes speed up the gpt-oss-20b SFT step with expert parallelism on Hop
 - Attention's host work shrinks: FA3's C++ ops are called directly with the arguments transformers would pass, Liger's
   rotary implementation is resolved once, the router aux loss runs once over every layer's logits, and the padding
   mask's read is queued ahead of the forward.
+- The trained-rows head takes its cross-entropy straight off the bf16 logits
+  (`halo/kernels/bf16_logits_cross_entropy.py`), in Liger's block layout and reduction order, so loss, accuracy and
+  gradient match Liger's bit for bit; the fp32 logits copy and the separate argmax leave the step: 19.5 to 5.1 ms
+  forward and backward and 6.5 GiB less peak at 8,711 trained rows.
+- More host work leaves the step: the trained-row count is read ahead of the backbone, Liger's rotary kernels launch
+  directly, the MoE forward skips no-op autocast contexts, and the MoE metric and efficiency callbacks move their
+  step-end work behind the optimizer.
 
 ## Result
 
-10,730.2 to 13,841.6 tokens/s per GPU, +29.00%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
+10,858.9 to 14,391.6 tokens/s per GPU, +32.53%: the geometric mean over the row's points, on 2x H200, gpt-oss-20b,
 seed 42, 3 interleaved repeats per side against base 70cd62be. Every point is outside noise and passed every check.
 
 | Point | Base | This branch |
 |---|---|---|
-| seq 1k, batch 1 | 4,368.0 | 6,721.0 |
-| seq 1k, largest batch (8) | 14,323.0 | 17,839.7 |
-| seq 2k, batch 1 | 8,150.8 | 10,965.1 |
-| seq 2k, largest batch (6) | 15,034.1 | 18,429.8 |
-| seq 4k, batch 1 | 11,497.8 | 14,483.3 |
-| seq 4k, largest batch (2) | 13,919.1 | 17,115.0 |
-| seq 8k, batch 1 and largest batch (1) | 13,349.0 | 16,206.8 |
+| seq 1k, batch 1 | 4,573.7 | 7,143.6 |
+| seq 1k, largest batch (8) | 14,397.2 | 18,496.3 |
+| seq 2k, batch 1 | 8,279.5 | 11,351.1 |
+| seq 2k, largest batch (6) | 15,108.7 | 19,164.2 |
+| seq 4k, batch 1 | 11,574.0 | 14,931.6 |
+| seq 4k, largest batch (2) | 13,936.4 | 17,740.7 |
+| seq 8k, batch 1 and largest batch (1) | 13,399.0 | 16,793.9 |
 
-16k and 32k do not fit on two H200 for the base or this branch. The run's log, result and per-launch records are in
-`competition/artifacts/ab-f275ca70-vs-70cd62be/`.
+16k tokens, batch 1 fits on this branch (16,180.1 tokens/s per GPU, 126.5 GiB peak allocated) but not on the base, and
+32k fits on neither, so the geometric mean covers 1k to 8k. The run's log, result and per-launch records are in
+`competition/artifacts/ab-8e1a7201-vs-70cd62be/`.
 
 ## How to reproduce
 
@@ -98,8 +106,9 @@ The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on 
 every other shape keeps V2, which was not re-measured.
 The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picks 1k batch 12
 (this run's picked 8), and at 1k batch 12 or 2k batch 6 the base then runs out of memory in some repeats (its fp32
-logits copy, with fragmentation that varies with expert routing), which fails the point for any branch. Three earlier
-runs of this code failed that way, each at one of those two points, with every check on this branch passing.
+logits copy, with fragmentation that varies with expert routing), which fails the point for any branch. Three runs of
+an earlier version of this branch failed that way, each at one of those two points, with every check on this branch
+passing.
 
 ## Acknowledgment
 
