@@ -48,6 +48,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.families.qwen3 import install_qwen3_qk_norm_rope
 from halo.models.introspection.context_window import is_bounded_length
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
@@ -228,6 +229,7 @@ class OfflineGRPOTrainer(
             **dist_kwargs,
         )
         self._finish_offline_init(train_dataset, eval_dataset)
+        install_qwen3_qk_norm_rope(self.accelerator.unwrap_model(self.model), self.parallelism_config)
         if (
             self.accelerator.num_processes == 1
             and self.parallelism_config.ep_size == 1
