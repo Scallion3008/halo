@@ -4,6 +4,7 @@ full-device sync on every step, a regression with no error message."""
 
 from __future__ import annotations
 
+import contextlib
 from types import SimpleNamespace
 
 import pytest
@@ -65,6 +66,56 @@ def test_warmup_spans_do_not_reach_the_reported_average():
     timer.stats["ep.dispatch"].update(0.04)
     drop.on_step_end(None, SimpleNamespace(global_step=3), None)
     assert timer.stats["ep.dispatch"].avg_time == 0.04
+
+
+def test_default_perf_skips_record_function_when_profiler_is_off(monkeypatch: pytest.MonkeyPatch):
+    """Default ``record_function`` spans incur zero overhead when PyTorch profiler is inactive, still fire inside a
+    profiler context, and never bypass a custom ``_perf`` timer."""
+    layer = _ep_layer(monkeypatch)
+    layer._expert_kernels_warmed = True
+    layer._strided_add_warmed = True
+    layer._record_expert_load = lambda _experts: None
+    layer._compute_experts = lambda x, *_a, **_kw: x
+    layer.dispatcher = SimpleNamespace(
+        backend=None,
+        dispatch=lambda flat, experts, weights, *, owner: (flat, experts, weights, None, None),
+        combine=lambda output, _w, _h, *, owner: output,
+    )
+    flat = torch.randn(4, 8)
+    experts = torch.zeros(4, 1, dtype=torch.long)
+    weights = torch.ones(4, 1)
+
+    entered: list[str] = []
+    orig_rf = torch.profiler.record_function
+
+    class _SpyRecordFunction(orig_rf):
+        def __init__(self, name: str):
+            entered.append(name)
+            super().__init__(name)
+
+    monkeypatch.setattr(torch.profiler, "record_function", _SpyRecordFunction)
+    layer._perf = _SpyRecordFunction
+
+    # Profiler off: skipped completely.
+    layer._dispatch_compute_combine(flat, experts, weights, torch.float32)
+    assert entered == []
+
+    # Profiler on: all three EP phase spans fire.
+    with torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU]):
+        layer._dispatch_compute_combine(flat, experts, weights, torch.float32)
+    assert entered == ["ep.dispatch", "ep.expert_compute", "ep.combine"]
+
+    # Custom timer override: fires even with profiler off.
+    custom: list[str] = []
+
+    @contextlib.contextmanager
+    def _custom_perf(label: str):
+        custom.append(label)
+        yield
+
+    layer._perf = _custom_perf
+    layer._dispatch_compute_combine(flat, experts, weights, torch.float32)
+    assert custom == ["ep.dispatch", "ep.expert_compute", "ep.combine"]
 
 
 if __name__ == "__main__":

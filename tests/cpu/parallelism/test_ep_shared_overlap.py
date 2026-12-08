@@ -150,14 +150,28 @@ def test_shared_overlap_enabled_defaults_on_and_respects_zero():
         assert moe_layer.shared_overlap_enabled() is True
 
 
-def test_can_overlap_shared_gates_on_ep_size_device_compile_env_and_offload():
+def _fake_cuda_tensor(shape: tuple[int, ...]) -> SimpleNamespace:
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    return SimpleNamespace(is_cuda=True, ndim=len(shape), shape=shape, numel=lambda n=numel: n)
+
+
+def test_can_overlap_shared_gates_on_ep_size_device_tokens_compile_env_and_offload():
     layer = _StubExperts(hidden=4, ep_size=2)
-    cpu_tensor = torch.zeros(2, 4)
-    fake_cuda = SimpleNamespace(is_cuda=True)
+    min_tokens = moe_layer._SHARED_OVERLAP_MIN_TOKENS
+    cpu_tensor = torch.zeros(min_tokens, 4)
+    fake_cuda = _fake_cuda_tensor((min_tokens, 4))
+    fake_cuda_3d = _fake_cuda_tensor((2, min_tokens // 2, 4))
+    small_cuda_2d = _fake_cuda_tensor((min_tokens - 1, 4))
+    small_cuda_3d = _fake_cuda_tensor((1, min_tokens - 1, 4))
 
     assert layer.can_overlap_shared(cpu_tensor) is False
     with env_pinned("HALO_EP_SHARED_OVERLAP", "1"):
         assert layer.can_overlap_shared(fake_cuda) is True
+        assert layer.can_overlap_shared(fake_cuda_3d) is True
+        assert layer.can_overlap_shared(small_cuda_2d) is False
+        assert layer.can_overlap_shared(small_cuda_3d) is False
     with env_pinned("HALO_EP_SHARED_OVERLAP", "0"):
         assert layer.can_overlap_shared(fake_cuda) is False
     with (

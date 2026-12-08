@@ -64,6 +64,9 @@ class _CpuLoopbackBackend:
         self.events.append(f"combine_bwd:{handle}")
         return grad_combined_x.clone()
 
+    def clear_pending_zero_padded(self) -> None:
+        return None
+
 
 class _FakeMoELayer(moe_layer.EPMoELayerBase):
     """Minimal ``EPMoELayerBase`` subclass exercising ``_dispatch_compute_combine_shared`` on CPU."""

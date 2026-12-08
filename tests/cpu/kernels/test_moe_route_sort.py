@@ -25,8 +25,8 @@ from halo.kernels import moe_route_sort
 print({marker!r} + "|".join({check}({args})))
 """
 _TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103))
-# Every reference case's (top_k, local experts), the shapes the GPU leg runs on Blackwell; sm_90 has only this check.
-_SHAPES = sorted({(case.top_k, case.local_experts) for case in CASES})
+# Every reference case's (top_k, local experts), plus E_PAD=2 (packed-2 branch); sm_90 has only this check.
+_SHAPES = sorted({(case.top_k, case.local_experts) for case in CASES} | {(4, 2)})
 
 
 @pytest.mark.parametrize("tiling", _TILINGS)
@@ -123,6 +123,23 @@ def test_the_kernels_compile_for_every_target(target, top_k, local_experts):
         assert f'ttg.target = "cuda:{target.arch}"' in asm["ttgir"], (
             f"{kernel.__name__} not compiled for sm_{target.arch}"
         )
+
+
+def test_direct_pack2_branch_matches_torch_construction():
+    """``E_PAD == 2`` takes the 2-expert int32-packed prefix-rank branch, not covered by ``CASES``."""
+    probe = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from halo.kernels.moe_route_sort import _argsort_routing, _counting_sort
+from tests.common.route_sort_reference import Case, receive, result_mismatches, sort_with_grad
+case = Case("two_local_experts", 200, 4, 2, 4, empty_rows=9, idle_expert=None)
+inputs = receive(case, "cpu", seed=7)
+got = sort_with_grad(_counting_sort, case, inputs)
+want = sort_with_grad(_argsort_routing, case, inputs)
+findings = result_mismatches(case, got, want)
+print({_MARKER!r} + "|".join(findings))
+"""
+    assert probe_findings(probe, _MARKER) == []
 
 
 if __name__ == "__main__":

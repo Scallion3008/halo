@@ -29,8 +29,8 @@ class EPSharedExpertsMoELayerBase(EPMoELayerBase):
         shared_fn = self._shared_expert_output if shared else None
         return self._dispatch_compute_combine_shared(
             flat,
-            topk_indices.long(),
-            topk_weights.float(),
+            topk_indices if topk_indices.dtype is torch.int64 else topk_indices.long(),
+            topk_weights if topk_weights.dtype is torch.float32 else topk_weights.float(),
             hidden_states.dtype,
             orig_shape,
             shared_fn,
@@ -136,11 +136,20 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         transient = self._transient_balancing_bias(ref)
         if native is None and transient is None:
             return None
-        if native is None:
-            return transient.detach().float()
+        if native is not None:
+            if native.requires_grad:
+                native = native.detach()
+            if native.dtype is not torch.float32:
+                native = native.float()
         if transient is None:
-            return native.detach().float()
-        return native.detach().float() + transient.detach().float()
+            return native
+        if transient.requires_grad:
+            transient = transient.detach()
+        if transient.dtype is not torch.float32:
+            transient = transient.float()
+        if native is None:
+            return transient
+        return native + transient
 
     def _can_use_fused_sigmoid_routing(self, tensor: torch.Tensor) -> bool:
         """Whether plain top-k sigmoid routing can run on the fused Triton kernel."""

@@ -53,7 +53,7 @@ def _prepare_wire_tensor(x: torch.Tensor, backend: DeepEPBackend) -> torch.Tenso
     """Keep a 2D row-strided tensor uncopied when the backend pads it directly into a contiguous wire buffer."""
     if backend.accepts_strided_input and x.ndim == 2 and x.stride(-1) == 1:
         return x
-    return x.contiguous()
+    return x if x.is_contiguous() else x.contiguous()
 
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
@@ -81,11 +81,21 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = _prepare_wire_tensor(x, dispatcher.backend)
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        backend = dispatcher.backend
+        x = _prepare_wire_tensor(x, backend)
+        topk_idx_t = dispatcher._topk_idx_t
+        if topk_idx_t is None:
+            topk_idx_t = deep_ep().topk_idx_t
+        if not topk_idx.is_contiguous():
+            topk_idx = topk_idx.contiguous()
+        if topk_idx.dtype is not topk_idx_t:
+            topk_idx = topk_idx.to(topk_idx_t)
         # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
+        if topk_weights.dtype is not torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
+        recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
         ctx.dispatcher = dispatcher
@@ -104,9 +114,13 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = _prepare_wire_tensor(x, dispatcher.backend)
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
-        combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
+        backend = dispatcher.backend
+        x = _prepare_wire_tensor(x, backend)
+        if topk_weights.dtype is not torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
+        combined_x = backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
         ctx.input_dtype = x.dtype
@@ -241,6 +255,8 @@ class DeepEPDispatcher:
     """One MoE layer's token dispatcher. At ``ep_size <= 1`` every expert is local (and DeepEP cannot run), so dispatch
     and combine are the identity and no backend is built."""
 
+    _topk_idx_t: torch.dtype | None = None
+
     def __init__(self, ep_config: EPConfig, num_experts: int, hidden_dim: int):
         self.ep_config = ep_config
         self.num_experts = num_experts
@@ -262,6 +278,7 @@ class DeepEPDispatcher:
                 "DeepEP is required for Expert Parallelism but is not installed. "
                 "See agent-docs/infrastructure/deepep.md for installation instructions."
             )
+        self._topk_idx_t = deep_ep().topk_idx_t
         self.backend = build_ep_backend(self, ep_config.ep_buffer_backend)
 
     def dispatch(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, *, owner: nn.Module):
@@ -310,8 +327,10 @@ class DeepEPDispatcher:
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
-        _release_uninitialized_memory_fill()
-        self.backend.ensure(num_tokens, num_topk, deterministic=_deterministic_dispatch())
+        deterministic = _deterministic_dispatch()
+        if deterministic:
+            _release_uninitialized_memory_fill()
+        self.backend.ensure(num_tokens, num_topk, deterministic=deterministic)
         if not self._live:
             _live_dispatchers[id(self)] = self
             self._live = True

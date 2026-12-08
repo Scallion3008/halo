@@ -405,18 +405,26 @@ class _ElasticBackend(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
-        reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
+        if d.spans_domains:
+            reject_oversized_dispatch(needed, spans_domains=True)
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
-        new_kind = num_topk != self._num_topk or mode_changed
-        if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
+        arena = self._arena
+        if (
+            arena is not None
+            and arena.buffer is not None
+            and needed <= arena.capacity
+            and num_topk == self._num_topk
+            and arena.deterministic == deterministic
+        ):
             return
 
         _configure_deepep_env(d.spans_domains)
-        if self._arena is not None and new_kind:
-            self._arena.release(free_buffer=True)
+        mode_changed = arena is not None and arena.deterministic != deterministic
+        new_kind = num_topk != self._num_topk or mode_changed
+        if arena is not None and new_kind:
+            arena.release(free_buffer=True)
             self._arena = None
         if self._arena is None:
             self._arena = _ElasticArena.acquire(
@@ -539,13 +547,13 @@ class _ElasticBackend(DeepEPBackend):
             buf is not None
             and t.ndim == 2
             and t.shape[0] > 0
+            and t.data_ptr() == buf.data_ptr()
+            and t.storage_offset() == 0
             and t.device == buf.device
-            and t.dtype == buf.dtype
+            and t.dtype is buf.dtype
             and t.shape == (buf.shape[0], self._d.hidden_dim)
             and buf.shape[1] == self._padded_hidden
             and t.stride() == (self._padded_hidden, 1)
-            and t.storage_offset() == 0
-            and t.data_ptr() == buf.data_ptr()
             and t.untyped_storage().data_ptr() == buf.untyped_storage().data_ptr()
         ):
             return buf
