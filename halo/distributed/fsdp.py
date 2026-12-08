@@ -317,11 +317,11 @@ def _install_forward_prefetch(chain: Sequence[nn.Module]) -> None:
 def _head_only_root_group(model: nn.Module, backbone: nn.Module) -> FSDPParamGroup | None:
     """The root's shard group where it holds an untied output head alone and ``backbone``, the root's base model, feeds
     it; else ``None``."""
-    group = model._get_fsdp_state()._fsdp_param_group
-    if group is None or not isinstance(model, PreTrainedModel) or model.base_model is not backbone:
+    if not isinstance(model, FSDPModule) or not isinstance(model, PreTrainedModel) or model.base_model is not backbone:
         return None
+    group = model._get_fsdp_state()._fsdp_param_group
     head = model.get_output_embeddings()
-    if head is None:
+    if group is None or head is None:
         return None
     in_head, in_backbone = IdentityParamSet(head.parameters()), IdentityParamSet(backbone.parameters())
     params = [fsdp_param.sharded_param for fsdp_param in group.fsdp_params]
@@ -369,9 +369,11 @@ def _install_head_last(model: nn.Module, backbone: nn.Module) -> bool:
     did. FSDP2 gathers the root's group first, so the embedding waits behind both groups' all-gathers, and the root's
     inputs (token ids) carry no gradient to hook, so its reduce-scatter waits for the end of the backward."""
     group = _head_only_root_group(model, backbone)
+    if group is None:
+        return False
     state = model._get_fsdp_state()
     # A one-module state's pre-forward hook has a handle of its own.
-    if group is None or state._pre_forward_hook_handle is state._post_forward_hook_handle:
+    if state._pre_forward_hook_handle is state._post_forward_hook_handle:
         return False
     state._pre_forward_hook_handle.remove()
     head = model.get_output_embeddings()
