@@ -210,6 +210,7 @@ def test_fused_conv_ssd_matches_unfused_and_lora(device: torch.device) -> None:
         out_fused, dx_fused, grads_fused, names_fused = run_block(True, with_lora)
         assert "SplitWithSizesBackward0" in names_unfused, sorted(names_unfused)
         assert "SplitWithSizesBackward0" not in names_fused, sorted(names_fused)
+        assert "GroupedRMSNormGatedFunctionBackward" not in names_fused, sorted(names_fused)
         assert any("CausalConv1d" in name for name in names_fused), sorted(names_fused)
         assert fro_rel_err(out_fused, out_unfused) <= 1e-3
         assert fro_rel_err(dx_fused, dx_unfused) <= 2e-3
