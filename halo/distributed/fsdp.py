@@ -53,8 +53,10 @@ LAYERS_PER_UNIT = 2
 # non-expert weights, a small dense model). Two layers of an 8B dense model already hold more.
 UNIT_MAX_BYTES = 640 * 2**20
 
-# The first two shard groups each ZeRO-2 root's forward gathers (its own, then the embedding backbone's), by root.
-_forward_heads: "weakref.WeakKeyDictionary[nn.Module, tuple[FSDPParamGroup, ...]]" = weakref.WeakKeyDictionary()
+# The attribute that holds, on a ZeRO-2 root, the first shard groups its forward gathers (its own, then the embedding
+# backbone's). On the root, not in a map keyed by it: the groups reference the root's modules, so a weak-keyed map
+# would keep every root it ever saw alive.
+_FORWARD_HEAD_ATTR = "_halo_forward_head_groups"
 
 
 class IdentityParamSet:
@@ -319,13 +321,13 @@ def _install_forward_prefetch(chain: Sequence[nn.Module]) -> None:
 
 def _record_forward_head(model: nn.Module, chain: Sequence[nn.Module]) -> None:
     groups = (module._get_fsdp_state()._fsdp_param_group for module in chain[:2])
-    _forward_heads[model] = tuple(group for group in groups if group is not None)
+    model.__dict__[_FORWARD_HEAD_ATTR] = tuple(group for group in groups if group is not None)
 
 
 def forward_head_groups(model: nn.Module) -> tuple[FSDPParamGroup, ...]:
     """The shard groups :func:`gather_forward_head` gathers for ``model``, a root :func:`apply_fsdp2_per_layer`
     sharded under ZeRO-2; empty for any other module."""
-    return _forward_heads.get(model, ())
+    return model.__dict__.get(_FORWARD_HEAD_ATTR, ())
 
 
 def gather_forward_head(groups: Sequence[FSDPParamGroup]) -> None:
