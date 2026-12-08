@@ -63,6 +63,9 @@ _MAX_TENSORS_PER_LAUNCH = 256
 # host time per tensor, about as long as the GPU takes to step gpt-oss-20b's EP2 shard. Elsewhere each launch steps
 # one tensor at TABLE_SIZE 1, which compiles to a lone tensor's per-element code.
 _MULTI_TENSOR_LAUNCH_CAPABILITIES = frozenset({(9, 0), (10, 0), (10, 3)})
+# A key's pending tensors launch once they hold this many elements, about 0.4 ms of H200 time, so the GPU starts on
+# the first large tensors while the host builds the rest of the step instead of idling until the step's last tensor.
+_LAUNCH_NUMEL = 1 << 27
 # A program's lookup and table reads run once for all its blocks (the two 1 - beta reads run per block), so a block
 # costs about what a lone launch's program does; more would leave a launch of small tensors too few programs to fill
 # the GPU.
@@ -487,10 +490,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         grad_scale, self._grad_scale = self._grad_scale, None
         grad_factors, self._grad_factors = self._grad_factors, {}
         skip = self._take_step_skip(self.param_groups)
-        # A full launch goes out at once, so the GPU starts on it while the host builds the rest.
+        # A launch goes out once full or at _LAUNCH_NUMEL, so the GPU starts on it while the host builds the rest.
         pending: dict[tuple, list[_FusedUpdate]] = defaultdict(list)
         # A launch carries one scale, so a deferred factor splits its tensors into launches of their own.
         launch_scales: dict[tuple, Tensor | None] = {}
+        pending_numel: dict[tuple, int] = defaultdict(int)
         factor_scales: dict[tuple[float, torch.device], Tensor] = {}
         fused_params = []
         for group in self.param_groups:
@@ -543,9 +547,11 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
                     launch = pending[group_key]
                     launch_scales[group_key] = scale
                     launch.append(update)
-                    if len(launch) == _tensors_per_launch(device):
+                    pending_numel[group_key] += local_p.numel()
+                    if len(launch) == _tensors_per_launch(device) or pending_numel[group_key] >= _LAUNCH_NUMEL:
                         _fused_adam_bf16_step(launch, scale, skip)
                         launch.clear()
+                        pending_numel[group_key] = 0
                     continue
                 beta1, beta2, step_size, bc2_sqrt, eps, wd_factor = _step_hparams(group, state["step"])
                 if p.dtype == torch.bfloat16:
