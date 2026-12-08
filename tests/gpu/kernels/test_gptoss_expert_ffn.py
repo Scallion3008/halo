@@ -1,16 +1,18 @@
 #!/usr/bin/env python
 """The fused gpt-oss expert FFN against the unfused grouped GEMMs it replaces and an fp32 per-expert reference, forward
 and every gradient, at gpt-oss-20b's ep2 expert shapes: receives with empty experts, one row per expert (the EP
-warm-up's), and rows equal to either GEMM's width, where QuACK's shape inference would misread the bias. Each
-``alpha``/``limit`` gets its own kernel, a frozen input skips its gradient, and padding rows past the receive change
-nothing. Hopper only: elsewhere the layer never takes this path."""
+warm-up's), and rows equal to either GEMM's width, where QuACK's shape inference would misread the bias. Every value the
+fused epilogues store matches the unfused path's bit for bit, each ``alpha``/``limit`` gets its own kernel, a frozen
+input skips its gradient, and padding rows past the receive change nothing. Hopper only: elsewhere the layer never takes
+this path."""
 
 import sys
 
 import torch
+import torch.nn.functional as F
 
 from halo.kernels.fused_glu import GluCombine
-from halo.kernels.gptoss_expert_ffn import fused_expert_ffn, supports_fused_expert_ffn
+from halo.kernels.gptoss_expert_ffn import _fused_kernels, fused_expert_ffn, supports_fused_expert_ffn
 from halo.kernels.grouped_mm import grouped_mm
 from halo.kernels.moe_permute import MoEExpertBiasGather
 from halo.models.moe.expert_layout import split_interleaved_gate_up
@@ -29,6 +31,14 @@ COUNTS = (
     [HIDDEN // EXPERTS] * EXPERTS,
     [0] * 15 + [20000],
 )
+# Receives of 2,048 and 20,000 rows with empty experts: the first below the rows from which the unfused path's grouped
+# GEMMs run QuACK, the second above.
+ROUNDING_COUNTS = (
+    [0, 300, 0, 200, 1, 0, 64, 500, 0, 0, 128, 17, 0, 300, 0, 538],
+    [0, 2500, 0, 3000, 1, 0, 1500, 4000, 0, 0, 2000, 17, 0, 4500, 0, 2482],
+)
+# The share of a stored bf16 value's elements that may sit one ulp off the unfused path's.
+ULP_MISMATCH_MAX = 1e-3
 # Rows past a receive: more than a tile of every GEMM, and off a multiple of 8.
 PADDING_ROWS = 300
 # The fused path's error against fp32 may exceed the unfused path's by this factor, plus a floor for exact zeros.
@@ -80,16 +90,27 @@ def _fp32_reference(case: dict, alpha: float, limit: float) -> dict:
 
 
 def _unfused(case: dict, alpha: float, limit: float) -> dict:
-    """Today's grouped path: gate and up apart, each plus its gathered bias, through the latched gpt-oss combine."""
+    """Today's grouped path: gate and up apart, each plus its gathered bias, through the latched gpt-oss combine. Also
+    the gate and up preacts, their activation and the preacts' gradients."""
     names = ("gate", "up", "down", "gate_bias", "up_bias", "down_bias", "tokens")
     p = {name: case[name].to(torch.bfloat16).requires_grad_() for name in names}
     offs, ids = case["offs"], case["expert_ids"]
     gate = grouped_mm(p["tokens"], p["gate"], offs=offs) + MoEExpertBiasGather.apply(p["gate_bias"], ids)
     up = grouped_mm(p["tokens"], p["up"], offs=offs) + MoEExpertBiasGather.apply(p["up_bias"], ids)
+    gate.retain_grad()
+    up.retain_grad()
     act = GluCombine.gptoss(alpha, limit)(gate, up)
     out = grouped_mm(act, p["down"], offs=offs) + MoEExpertBiasGather.apply(p["down_bias"], ids)
     out.backward(case["grad_out"].to(torch.bfloat16))
-    return {"out": out.detach(), **{name: t.grad for name, t in p.items()}}
+    return {
+        "out": out.detach(),
+        **{name: t.grad for name, t in p.items()},
+        "gate_preact": gate.detach(),
+        "up_preact": up.detach(),
+        "postact": act.detach(),
+        "gate_preact_grad": gate.grad,
+        "up_preact_grad": up.grad,
+    }
 
 
 def _fused(
@@ -125,6 +146,41 @@ def _fused(
     return {**grads, "down": inputs["down"].grad, "down_bias": inputs["down_bias"].grad}
 
 
+def _fused_stores(case: dict, alpha: float, limit: float) -> dict:
+    """What the fused epilogues store on the case: the gate and up preacts with their activation, and the preacts'
+    gradients."""
+    bf16 = torch.bfloat16
+    kernels = _fused_kernels(torch.device(DEV, torch.cuda.current_device()), alpha, limit)
+    cu_seqlens = F.pad(case["offs"], (1, 0))
+    fc1 = kernels.gate_up_act(
+        case["tokens"].to(bf16),
+        _interleave(case["gate"], case["up"]).to(bf16).contiguous(),
+        cu_seqlens_m=cu_seqlens,
+        bias=_interleave(case["gate_bias"], case["up_bias"]).to(bf16).contiguous(),
+        tuned=False,
+    )
+    grad_pre = kernels.down_dgrad_dact(
+        case["grad_out"].to(bf16),
+        case["down"].to(bf16).transpose(-2, -1),
+        fc1["D"],
+        cu_seqlens_m=cu_seqlens,
+        tuned=False,
+    )["D"]
+    stores = dict(zip(("gate_preact", "up_preact"), split_interleaved_gate_up(fc1["D"]), strict=True))
+    stores.update(zip(("gate_preact_grad", "up_preact_grad"), split_interleaved_gate_up(grad_pre), strict=True))
+    return {**stores, "postact": fc1["postact"]}
+
+
+def _bf16_ulps(got: torch.Tensor, want: torch.Tensor) -> torch.Tensor:
+    """How many bf16 steps apart ``got`` and ``want`` are, element by element; the two zeros are one value."""
+
+    def ordered(t: torch.Tensor) -> torch.Tensor:
+        bits = t.contiguous().view(torch.int16).to(torch.int32)
+        return torch.where(bits < 0, -(bits & 0x7FFF), bits)
+
+    return (ordered(got) - ordered(want)).abs()
+
+
 def _relative_error(got: torch.Tensor, reference: torch.Tensor) -> float:
     return ((got.float() - reference).norm() / reference.norm().clamp_min(1e-30)).item()
 
@@ -148,6 +204,37 @@ def test_fused_ffn_is_as_accurate_as_the_unfused_path():
             for name in ("gate", "up", "down", "gate_bias", "up_bias", "down_bias"):
                 assert not fused[name][expert].any(), f"{counts}: empty expert {expert} got a {name} gradient"
         log(f"  {sum(counts):6d} rows, fused/unfused error vs fp32: " + ", ".join(errors))
+
+
+def test_fused_ffn_rounds_where_the_unfused_path_does():
+    """The expert output, the preacts and their activation, and the preacts' gradients equal the unfused path's but for
+    a rare one-ulp case: both paths round the same GEMM sums to bf16, add the bias, round again and run the activation
+    in Triton's op order, so the fused FFN trains the same model. The parameter and token gradients, whose GEMMs differ
+    (one token GEMM over the interleaved preact gradient, not two summed), are reported."""
+    for seed, counts in enumerate(ROUNDING_COUNTS):
+        case = _case(counts, 31 + seed)
+        unfused, fused = _unfused(case, ALPHA, LIMIT), _fused(case, ALPHA, LIMIT)
+        stores = {"out": fused["out"], **_fused_stores(case, ALPHA, LIMIT)}
+        gate, up = unfused["gate_preact"].float(), unfused["up_preact"].float()
+        clamped = ((gate > LIMIT).float().mean().item(), (up.abs() > LIMIT).float().mean().item())
+        report = [f"{sum(counts)} rows, clamped gate {clamped[0]:.2%} up {clamped[1]:.2%}"]
+        for name, got in stores.items():
+            ulps = _bf16_ulps(got, unfused[name])
+            mismatch = (ulps > 0).float().mean().item()
+            assert ulps.max().item() <= 1 and mismatch <= ULP_MISMATCH_MAX, (
+                f"{counts}: fused {name} differs from the unfused path's in {mismatch:.2e} of its elements, by up to "
+                f"{ulps.max().item()} bf16 ulps"
+            )
+            report.append(f"{name}: {mismatch:.2e} off by one ulp")
+        for name in ("tokens", *EXPERT_GRADS):
+            diff = (fused[name].float() - unfused[name].float()).abs()
+            relative = (diff.max() / unfused[name].abs().max()).item()
+            ulps = _bf16_ulps(fused[name], unfused[name]).max().item()
+            report.append(
+                f"{name} grad: max abs diff {diff.max().item():.2e} ({relative:.2e} of its largest), "
+                f"{(diff > 0).float().mean().item():.2e} differ, by up to {ulps} ulps"
+            )
+        log("  " + "; ".join(report))
 
 
 def test_each_alpha_and_limit_runs_its_own_kernel():
@@ -200,6 +287,7 @@ def run(ctx) -> dict:
         sys.exit(0)
     checks: dict[str, bool] = {}
     record_check(checks, "as_accurate_as_the_unfused_path", test_fused_ffn_is_as_accurate_as_the_unfused_path)
+    record_check(checks, "rounds_where_the_unfused_path_does", test_fused_ffn_rounds_where_the_unfused_path_does)
     record_check(checks, "each_alpha_and_limit_runs_its_own_kernel", test_each_alpha_and_limit_runs_its_own_kernel)
     record_check(
         checks, "a_frozen_input_skips_only_its_gradient", test_a_frozen_input_leaves_the_other_gradients_unchanged

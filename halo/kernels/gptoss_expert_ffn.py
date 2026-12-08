@@ -1,9 +1,11 @@
 """gpt-oss's grouped expert FFN as QuACK varlen GEMMs on sm_90, with gate and up interleaved ``[g0, u0, g1, u1, ...]``
 along the first projection's output: its expert bias and the clamped SwiGLU run in that GEMM's epilogue, the second
-projection's bias in its own, and the activation gradient in the epilogue of the GEMM that produces its input. One
-QuACK compile serves every row count. ``HALO_GPTOSS_FUSED_EXPERT_FFN=0`` turns it off."""
+projection's bias in its own, and the activation gradient in the epilogue of the GEMM that produces its input. Each
+epilogue rounds where the unfused grouped GEMMs and Triton GLU do, so both paths train the same model. One QuACK compile
+serves every row count. ``HALO_GPTOSS_FUSED_EXPERT_FFN=0`` turns it off."""
 
 import functools
+import math
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -27,6 +29,8 @@ FUSED_EXPERT_FFN_PADDED_MAX_ROWS = 12288
 class _FusedKernels(NamedTuple):
     # (tokens, gate_up, bias=, cu_seqlens_m=) -> {"D": preact, "postact": the activation}, both bf16.
     gate_up_act: Callable
+    # (postact, down, bias=, cu_seqlens_m=) -> {"D": the expert output}.
+    down_proj: Callable
     # (grad_out, downᵀ, preact, cu_seqlens_m=) -> {"D": the preact gradient, interleaved as preact}.
     down_dgrad_dact: Callable
     gemm: Callable
@@ -40,30 +44,72 @@ def _fused_kernels(device: torch.device, alpha: float, limit: float) -> _FusedKe
     if gemm is None:
         return None
     try:
-        from quack.activation import (  # noqa: PLC0415 — optional dep, absent off the CUDA images
-            dswiglu_oai,
-            swiglu_oai,
-        )
+        import cutlass  # noqa: PLC0415 — optional dep, absent off the CUDA images
+        from cutlass.cute import math as cute_math  # noqa: PLC0415
         from quack.epilogue.frontend import gemm_epilogue  # noqa: PLC0415
         from quack.epilogue.math import pack, unpack  # noqa: PLC0415
         from quack.epilogue.ops import RowVecLoad  # noqa: PLC0415
     except ImportError:
         return None
 
+    # The unfused path, op for op: each grouped GEMM's output rounds to bf16 before its bias add, which rounds again,
+    # and fused_glu's Triton kernels run on those bf16 values in fp32. Explicitly rounded products and sums keep the
+    # compiler from contracting any pair into an FMA that Triton doesn't emit; its one FMA is spelled out below.
+    rounding = cute_math.RoundingMode.NEAREST_EVEN
+    mul = functools.partial(cute_math.mul, rounding=rounding)
+    add = functools.partial(cute_math.add, rounding=rounding)
+    fma = functools.partial(cute_math.fma, rounding=rounding)
+
+    def bf16(x):
+        return x.to(cutlass.BFloat16).to(cutlass.Float32)
+
+    def sigmoid(x):
+        """``tl.sigmoid`` as Triton lowers it: ``1 / (1 + exp(-x))``, the exp an ``ex2.approx`` of ``-x * log2(e)``,
+        the quotient a ``div.full``."""
+        exp = cute_math.exp2(mul(-x, math.log2(math.e)), approx=True)
+        return cute_math.div(cutlass.Float32(1.0), add(exp, 1.0), full=True)
+
+    def indicator(inside):
+        """1.0 where ``inside`` holds, else 0.0: multiplied into a gradient as Triton does, keeping a masked zero's
+        sign."""
+        return cutlass.Float32(
+            cutlass.select_(inside, cutlass.Float32(1.0).ir_value(), cutlass.Float32(0.0).ir_value())
+        )
+
+    def clamped_glu_terms(gate, up):
+        """fused_glu's ``_clamped_glu_terms`` with ``UP_PLUS_ONE``: the clamped ``up + 1``, the clamped gate times
+        ``alpha``, the sigmoid of that and the GLU."""
+        up_g = add(cute_math.min(cute_math.max(up, -limit), limit), 1.0)
+        gate_a = cute_math.min(gate, limit)
+        gate_alpha = mul(gate_a, alpha)
+        s = sigmoid(gate_alpha)
+        return up_g, gate_alpha, s, mul(gate_a, s)
+
     # Pinned as a per-expert row vector: inferred from its shape, the [E, 2M] bias reads as an [M, 2M] tile when a
     # receive holds one row per expert, and as ambiguous when the rows equal 2M.
     @gemm_epilogue(outputs=("postact",), mode="acc_pair", ops={"bias": RowVecLoad("bias")})
     def gate_up_act(acc, bias):
-        gate, up = unpack(acc + bias)
-        return {"postact": swiglu_oai(gate, up, alpha=alpha, limit=limit), "D": pack(gate, up)}
+        (gate_acc, up_acc), (gate_bias, up_bias) = unpack(acc), unpack(bias)
+        gate, up = bf16(add(bf16(gate_acc), gate_bias)), bf16(add(bf16(up_acc), up_bias))
+        up_g, _, _, glu = clamped_glu_terms(gate, up)
+        return {"postact": mul(glu, up_g), "D": pack(gate, up)}
+
+    @gemm_epilogue(ops={"bias": RowVecLoad("bias")})
+    def down_proj(acc, bias):
+        return {"D": add(bf16(acc), bias)}
 
     @gemm_epilogue(mode="packed_cd_b16x2")
     def down_dgrad_dact(acc, c):
         gate, up = unpack(c)
-        grad_gate, grad_up, _ = dswiglu_oai(gate, up, acc, alpha=alpha, limit=limit)
-        return {"D": pack(grad_gate, grad_up)}
+        dout = bf16(acc)
+        up_g, gate_alpha, s, glu = clamped_glu_terms(gate, up)
+        dglu = fma(mul(gate_alpha, s), 1.0 - s, s)
+        # As in torch, the bound itself is inside the clamp's pass-through interval.
+        up_in = indicator((up >= -limit) & (up <= limit))
+        gate_in = indicator(gate <= limit)
+        return {"D": pack(mul(mul(mul(dout, up_g), dglu), gate_in), mul(mul(dout, glu), up_in))}
 
-    return _FusedKernels(gate_up_act, down_dgrad_dact, gemm)
+    return _FusedKernels(gate_up_act, down_proj, down_dgrad_dact, gemm)
 
 
 def fused_expert_ffn_enabled() -> bool:
@@ -80,7 +126,7 @@ class _FusedExpertFFN(Function):
     def forward(ctx, tokens, gate_up, gate_up_bias, down, down_bias, cu_seqlens, expert_ids, kernels):
         fc1 = kernels.gate_up_act(tokens, gate_up, cu_seqlens_m=cu_seqlens, bias=gate_up_bias, tuned=False)
         preact, postact = fc1["D"], fc1["postact"]
-        out = kernels.gemm(postact, down, bias=down_bias, cu_seqlens_m=cu_seqlens, tuned=False)
+        out = kernels.down_proj(postact, down, cu_seqlens_m=cu_seqlens, bias=down_bias, tuned=False)["D"]
         ctx.save_for_backward(tokens, gate_up, down, preact, postact, cu_seqlens, expert_ids)
         ctx.kernels = kernels
         return _zero_padding(out, expert_ids.shape[0])
