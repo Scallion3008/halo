@@ -7,7 +7,7 @@ import triton
 import triton.language as tl
 from triton import knobs
 
-from halo.kernels.triton_launch import _compiled, launch
+from halo.kernels.triton_launch import _COMPILED_ATTR, launch
 from tests.common.harness import gpu_test_main, record_check
 
 
@@ -32,7 +32,7 @@ def _run(src, n, scale, *, direct):
 
 
 def _variants() -> int:
-    return len(_compiled.get(_scaled_copy_kernel, {}))
+    return len(_scaled_copy_kernel.__dict__.get(_COMPILED_ATTR, {}))
 
 
 def test_a_cached_launch_writes_what_triton_writes():

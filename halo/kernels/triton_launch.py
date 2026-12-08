@@ -8,8 +8,9 @@ from triton import knobs
 from triton.runtime import driver
 from triton.runtime.jit import JITFunction
 
-# Per kernel: (device, specialization, options) -> the CompiledKernel Triton's own launch picked for them.
-_compiled: dict[JITFunction, dict[tuple, object]] = {}
+# On each kernel: (device, specialization, options) -> the CompiledKernel Triton's own launch picked for them. Kept on
+# the kernel, not in a dict keyed by it, as a JITFunction hashes through a locked property.
+_COMPILED_ATTR = "_halo_launch_compiled"
 
 
 def launch(kernel: JITFunction, grid: tuple[int, ...], *args, **kwargs) -> None:
@@ -36,7 +37,9 @@ def launch(kernel: JITFunction, grid: tuple[int, ...], *args, **kwargs) -> None:
     options["instrumentation_mode"] = knobs.compilation.instrumentation_mode
     bound_args, specialization, bound_options = kernel.device_caches[device][4](*args, **options)
     key = (device, tuple(specialization), str(bound_options))
-    compiled_by_key = _compiled.setdefault(kernel, {})
+    compiled_by_key = kernel.__dict__.get(_COMPILED_ATTR)
+    if compiled_by_key is None:
+        compiled_by_key = kernel.__dict__[_COMPILED_ATTR] = {}
     compiled = compiled_by_key.get(key)
     if compiled is None:
         compiled_by_key[key] = kernel[grid](*args, **kwargs)
