@@ -15,7 +15,7 @@ from transformers import TrainerCallback
 
 from halo.checkpoint.format import MOE_EXPERT_TOKEN_COUNTS_FILE
 from halo.hardware import current_device
-from halo.kernels.histogram import accumulate_bincount
+from halo.kernels.histogram import accumulate_bincount, bincount_into, sync_free_bincount
 from halo.log import warn_once
 from halo.models.gradient_checkpointing import counts_toward_expert_load
 from halo.models.introspection.config_access import (
@@ -175,6 +175,8 @@ class MoELoadMetricsBase(TrainerCallback):
         self._pending: dict[str, float] = {}
         # This rank's routed slots per layer since the first counted step, and the record a resume carried.
         self._run_counts: list[torch.Tensor | None] = []
+        # The int64 matrix whose rows ``_run_counts`` are, where every layer counted at once (``_count_step``'s matrix).
+        self._run_matrix: torch.Tensor | None = None
         self._first_counted_step: int | None = None
         self._resumed: dict | None = None
         # Each counted layer's calls per forward where a looped model calls one more than once, else None.
@@ -192,13 +194,18 @@ class MoELoadMetricsBase(TrainerCallback):
             logs.update(self._pending)
             self._pending = {}
 
-    def _count_step(self, global_step: int, per_layer: Sequence[torch.Tensor | None]) -> None:
+    def _count_step(
+        self, global_step: int, per_layer: Sequence[torch.Tensor | None], matrix: torch.Tensor | None = None
+    ) -> None:
         """Add a step's counts into the running totals. Local and int64: a step adds no collective, and a long run's
-        totals stay exact."""
+        totals stay exact. ``matrix``, where given, holds every entry of ``per_layer`` as its rows, none ``None``: the
+        same rounding and adds then run over the whole matrix in three launches instead of three per layer."""
         if self._first_counted_step is None:
             self._first_counted_step = int(global_step)
         if len(self._run_counts) < len(per_layer):
             self._run_counts.extend([None] * (len(per_layer) - len(self._run_counts)))
+        if matrix is not None and self._count_matrix_step(matrix):
+            return
         for position, counts in enumerate(per_layer):
             if counts is None:
                 continue
@@ -206,6 +213,21 @@ class MoELoadMetricsBase(TrainerCallback):
             counts = counts.detach().round().to(torch.int64)
             total = self._run_counts[position]
             self._run_counts[position] = counts if total is None else total.add_(counts)
+
+    def _count_matrix_step(self, matrix: torch.Tensor) -> bool:
+        """:meth:`_count_step` over a whole ``[layers, experts]`` matrix; False, counting nothing, where the totals are
+        not all the rows of one matrix of its shape or all still ``None``."""
+        run = self._run_matrix
+        if len(self._run_counts) != matrix.shape[0]:
+            return False
+        if run is not None and run.shape == matrix.shape:
+            run.add_(matrix.detach().round().to(torch.int64))
+            return True
+        if any(total is not None for total in self._run_counts):
+            return False
+        self._run_matrix = matrix.detach().round().to(torch.int64)
+        self._run_counts = list(self._run_matrix.unbind(0))
+        return True
 
     def _leads_reduce_group(self) -> bool:
         if not has_process_group():
@@ -259,6 +281,7 @@ class MoELoadMetricsBase(TrainerCallback):
         count from the first step after the resume."""
         self._resumed = record
         self._run_counts = []
+        self._run_matrix = None
         self._first_counted_step = None
 
 
@@ -281,6 +304,12 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self.enable_router_logits = bool(enable_router_logits)
 
         self._counters: list[torch.Tensor | None] = []
+        # The routers' counters as rows of one fp32 ``[routers, experts]`` matrix, which the step end reads, reduces and
+        # zeroes whole. ``_rows`` are the positions whose counter is its row; a router of another width keeps its own.
+        self._count_matrix: torch.Tensor | None = None
+        self._rows: set[int] = set()
+        # Rows counted since the counters were last zeroed: a row's first count of a step scatters straight into it.
+        self._counted: set[int] = set()
         self._hook_handles: list = []
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
@@ -321,6 +350,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         # A second train() on the same callback would stack another hook per router and double every count.
         self._remove_hooks()
         routers = declared_routers(model)
+        self._count_matrix, self._rows, self._counted = None, set(), set()
         if routers:
             self._counters = [None] * len(routers)
             self._record_layer_passes(model, [router.module for router in routers])
@@ -341,7 +371,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
         counters = self._counters
-        self._count_step(state.global_step, counters)
+        matrix = self._counters_matrix()
+        whole = matrix is not None and all(counter is not None for counter in counters)
+        self._count_step(state.global_step, counters, matrix if whole else None)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:
             self._reset_counters()
@@ -369,10 +401,15 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                     )
             return
 
-        stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
-        for i, c in enumerate(counters):
-            if c is not None:
-                stacked[i, : c.shape[0]] = c
+        if matrix is not None and matrix.shape == (num_layers, max_e):
+            # The counters themselves, a router that never counted a zero row: reduced in place, as the reset below
+            # zeroes them.
+            stacked = matrix
+        else:
+            stacked = torch.zeros(num_layers, max_e, device=device, dtype=torch.float32)
+            for i, c in enumerate(counters):
+                if c is not None:
+                    stacked[i, : c.shape[0]] = c
 
         if get_global_world_size() > 1:
             dist.all_reduce(stacked, op=dist.ReduceOp.SUM, group=self.reduce_group)
@@ -413,9 +450,45 @@ class MoEMetricsCallback(MoELoadMetricsBase):
                 )
             if indices is None:
                 indices = torch.topk(logits, self.topk, dim=-1).indices
-            self._counters[position] = accumulate_bincount(
-                self._counters[position], indices, logits.shape[-1], weights=resolve_expert_load_weights(indices)
-            )
+            self._count(position, indices, logits.shape[-1], resolve_expert_load_weights(indices))
+
+    def _count(self, position: int, indices: torch.Tensor, size: int, weights: torch.Tensor | None) -> None:
+        """:func:`accumulate_bincount` into this router's counter, which is its row of the count matrix where the
+        widths agree. A row's first count since the zeroing is the histogram scattered into the zero row, the same adds
+        as the fresh histogram the counter would take; a later one adds a histogram as ``accumulate_bincount`` does."""
+        counter = self._counters[position]
+        if counter is None:
+            counter = self._claim_row(position, size, indices.device)
+            if counter is None:
+                self._counters[position] = accumulate_bincount(None, indices, size, weights=weights)
+                return
+            self._counters[position] = counter
+        elif position not in self._rows:
+            self._counters[position] = accumulate_bincount(counter, indices, size, weights=weights)
+            return
+        if position in self._counted:
+            counter.add_(sync_free_bincount(indices, size, weights=weights))
+        else:
+            bincount_into(counter, indices, weights=weights)
+            self._counted.add(position)
+
+    def _claim_row(self, position: int, size: int, device: torch.device) -> torch.Tensor | None:
+        """Router ``position``'s zero row of the count matrix, built at the first router's width; None for another."""
+        if self._count_matrix is None:
+            self._count_matrix = torch.zeros(len(self._counters), size, dtype=torch.float32, device=device)
+        if self._count_matrix.shape[1] != size or self._count_matrix.device != device:
+            return None
+        self._rows.add(position)
+        return self._count_matrix[position]
+
+    def _counters_matrix(self) -> torch.Tensor | None:
+        """The count matrix where every counter is its row or ``None`` (a zero row), else None."""
+        matrix = self._count_matrix
+        if matrix is None or len(self._counters) != matrix.shape[0]:
+            return None
+        if any(counter is not None and position not in self._rows for position, counter in enumerate(self._counters)):
+            return None
+        return matrix
 
     def _model_output_hook(self, module, inputs, output):
         """Fallback: per-layer logits off the model output, for a modeling declaring no router."""
@@ -440,6 +513,9 @@ class MoEMetricsCallback(MoELoadMetricsBase):
 
     def _reset_counters(self) -> None:
         """Done each optimizer step, logged or not, so each metric covers one."""
-        for counter in self._counters:
-            if counter is not None:
+        if self._count_matrix is not None:
+            self._count_matrix.zero_()
+        for position, counter in enumerate(self._counters):
+            if counter is not None and position not in self._rows:
                 counter.zero_()
+        self._counted.clear()

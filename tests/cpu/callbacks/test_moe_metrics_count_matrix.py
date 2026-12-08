@@ -1,0 +1,106 @@
+"""``MoEMetricsCallback`` keeps its routers' counters as rows of one matrix, so a step's first count per router is one
+scatter and the step end rounds, reduces and zeroes the matrix whole. Every logged metric, counter and run total must
+be what one counter per router, each a fresh histogram added in, gives."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from halo.callbacks.moe_metrics import MoEMetricsCallback
+from halo.kernels.histogram import accumulate_bincount, sync_free_bincount
+
+EXPERTS = 8
+TOP_K = 2
+
+
+class _PerRouterCounters(MoEMetricsCallback):
+    """The reference: one counter per router, each count a fresh histogram added in."""
+
+    def _count(self, position, indices, size, weights):
+        self._counters[position] = accumulate_bincount(self._counters[position], indices, size, weights=weights)
+
+
+def _wired(cls, routers: int) -> MoEMetricsCallback:
+    callback = cls(topk=TOP_K)
+    callback._counters = [None] * routers
+    return callback
+
+
+def _routing(seed: int, tokens: int, width: int = EXPERTS) -> torch.Tensor:
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randint(0, width, (tokens, TOP_K), generator=generator)
+
+
+def _run(callback, steps, widths, idle=(), weighted=False):
+    """``steps`` of ``microbatches`` per step; each microbatch routes every router but those in ``idle``."""
+    logged, counters = [], []
+    for step in range(1, steps + 1):
+        for micro in range(3 if step % 2 else 1):
+            for position, width in enumerate(widths):
+                if position in idle:
+                    continue
+                indices = _routing(1000 * step + 10 * micro + position, 5 + micro, width)
+                weights = None
+                if weighted:
+                    weights = torch.arange(1, indices.shape[0] + 1, dtype=torch.float32)[:, None].expand_as(indices)
+                callback._count(position, indices, width, weights)
+        counters.append([None if c is None else c.clone() for c in callback._counters])
+        callback.on_step_end(args=None, state=SimpleNamespace(global_step=step), control=None)
+        logged.append(dict(callback._pending))
+        callback._pending = {}
+    return logged, counters, callback.run_counts_record(steps, token_replicas=1)
+
+
+@pytest.mark.parametrize(
+    ("widths", "idle", "weighted"),
+    (
+        ((EXPERTS,) * 4, (), False),
+        ((EXPERTS,) * 4, (), True),
+        ((EXPERTS,) * 4, (2,), False),
+        ((EXPERTS, EXPERTS + 1, EXPERTS), (), False),
+    ),
+    ids=("every-router", "weighted", "an-idle-router", "a-wider-router"),
+)
+def test_the_count_matrix_logs_what_per_router_counters_log(widths, idle, weighted):
+    got = _run(_wired(MoEMetricsCallback, len(widths)), 4, widths, idle, weighted)
+    want = _run(_wired(_PerRouterCounters, len(widths)), 4, widths, idle, weighted)
+
+    for step, (got_logs, want_logs) in enumerate(zip(got[0], want[0], strict=True), 1):
+        assert got_logs == want_logs, f"step {step}: logged {got_logs}, per-router counters log {want_logs}"
+    for step, (got_counts, want_counts) in enumerate(zip(got[1], want[1], strict=True), 1):
+        for position, (g, w) in enumerate(zip(got_counts, want_counts, strict=True)):
+            assert (g is None) == (w is None), f"step {step} router {position}: counted {g}, reference {w}"
+            if g is not None:
+                assert torch.equal(g, w), f"step {step} router {position}: {g.tolist()} != {w.tolist()}"
+    assert got[2] == want[2], f"run totals {got[2]} != per-router totals {want[2]}"
+
+
+def test_routers_of_one_width_share_one_matrix():
+    callback = _wired(MoEMetricsCallback, 3)
+    for position in range(3):
+        callback._count(position, _routing(position, 4), EXPERTS, None)
+    matrix = callback._count_matrix
+    assert matrix is not None and matrix.shape == (3, EXPERTS)
+    for position, counter in enumerate(callback._counters):
+        assert counter.data_ptr() == matrix[position].data_ptr(), f"router {position}'s counter is no matrix row"
+
+
+def test_a_steps_second_count_adds_a_fresh_histogram():
+    """The first count of a step lands in a zero row; a second must add, not land."""
+    callback = _wired(MoEMetricsCallback, 1)
+    first, second = _routing(1, 6), _routing(2, 6)
+    callback._count(0, first, EXPERTS, None)
+    callback._count(0, second, EXPERTS, None)
+    want = sync_free_bincount(first, EXPERTS) + sync_free_bincount(second, EXPERTS)
+    assert torch.equal(callback._counters[0], want)
+    callback.on_step_end(args=None, state=SimpleNamespace(global_step=1), control=None)
+    assert not callback._counters[0].any(), "the step end must zero the counters"
+    callback._count(0, first, EXPERTS, None)
+    assert torch.equal(callback._counters[0], sync_free_bincount(first, EXPERTS))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
