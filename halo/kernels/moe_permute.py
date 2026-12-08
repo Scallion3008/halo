@@ -10,6 +10,7 @@ import triton
 import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
+from halo.kernels.triton_launch import launch
 
 _BLOCK_H = 1024
 # index_select reads an index of up to this many rows with a kernel of its own, and a longer one through gather's.
@@ -100,7 +101,9 @@ def _gather_reduce(src: torch.Tensor, inv_map: torch.Tensor, weight: torch.Tenso
         return out
     src = src.contiguous()
     grid = (n_out, triton.cdiv(hidden, _BLOCK_H))
-    _gather_reduce_kernel[grid](
+    launch(
+        _gather_reduce_kernel,
+        grid,
         src,
         weight.contiguous() if weight is not None else src,
         inv_map.contiguous(),
@@ -190,7 +193,9 @@ class MoEWeightedUnpermute(torch.autograd.Function):
             grad_out = grad_out.contiguous()
         grad_weights = torch.empty(n_sorted if ctx.weight_grad else 0, device=grad_out.device, dtype=torch.float32)
         if n_sorted:
-            _weighted_unpermute_bwd_kernel[(n_sorted,)](
+            launch(
+                _weighted_unpermute_bwd_kernel,
+                (n_sorted,),
                 grad_out,
                 # Unread without the weight gradient; grad_expert has expert_out's dtype, so the binary is the same.
                 expert_out if ctx.weight_grad else grad_expert,

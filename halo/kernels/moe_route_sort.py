@@ -10,6 +10,7 @@ import triton.language as tl
 
 from halo.kernels.histogram import sync_free_bincount
 from halo.kernels.moe_permute import build_inv_map
+from halo.kernels.triton_launch import launch
 
 # Whole rows of the padded top_k, so every slot of a row lands in the one program that builds its ``inv_map``.
 _BLOCK_SLOTS = 1024
@@ -150,13 +151,25 @@ class _CountingSort(torch.autograd.Function):
         sorted_expert_ids = torch.empty(n_valid, dtype=experts.dtype, device=device)
         inv_map = torch.empty((n_rows, top_k), dtype=torch.long, device=device)
         block = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": rows, "E_PAD": e_pad}
-        _histogram_kernel[(n_blocks,)](experts, hist, n_rows, num_local_experts, **block)
-        _scan_kernel[(1,)](
-            hist, offs, shift, ok, n_blocks, num_local_experts, n_valid, E_PAD=e_pad, CHUNK=max(1, _SCAN_TILE // e_pad)
+        launch(_histogram_kernel, (n_blocks,), experts, hist, n_rows, num_local_experts, **block)
+        launch(
+            _scan_kernel,
+            (1,),
+            hist,
+            offs,
+            shift,
+            ok,
+            n_blocks,
+            num_local_experts,
+            n_valid,
+            E_PAD=e_pad,
+            CHUNK=max(1, _SCAN_TILE // e_pad),
         )
         # Before the placement, as a wrong total would write past the outputs the counts sized or leave them short.
         torch._assert_async(ok, NONLOCAL_EXPERT_ID_MESSAGE if counts is None else RECEIVE_COUNTS_DISAGREE)
-        _place_kernel[(n_blocks,)](
+        launch(
+            _place_kernel,
+            (n_blocks,),
             experts,
             weights,
             shift,
