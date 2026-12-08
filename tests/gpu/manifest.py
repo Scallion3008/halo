@@ -1434,6 +1434,9 @@ MANIFEST: dict[str, TestSpec] = {
     "parallelism/test_fsdp_tied_embeddings.py": TestSpec(
         nproc=2, markers=("gpu", "core", "2gpu", "qwen3"), timeout=600
     ),
+    "parallelism/test_fsdp2_dynamic_units_and_prefetch.py": TestSpec(
+        nproc=2, markers=("gpu", "core", "2gpu"), timeout=300
+    ),
     "parallelism/test_fsdp2_reentrant_recompute.py": TestSpec(
         nproc=2,
         markers=(
