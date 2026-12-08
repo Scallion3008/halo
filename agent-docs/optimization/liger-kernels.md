@@ -279,7 +279,8 @@ rotates a stale buffer from the second launch of a shape at the latest, backward
 4096-token shape, against a control that runs the CuTe DSL kernel directly.
 The bound rotary is `liger_rotary_pos_emb_resolved` (`halo/model_loading/liger/fused_modules.py`). It resolves Liger's
 implementation once per device and calls it; Liger's own entry point resolves it through a compile-disabled
-dispatcher on every call. The kernel is the same.
+dispatcher on every call. The kernel is the same. On the Triton path, Liger's `rope_forward` and `rope_backward` launch
+`_triton_rope` through `halo/kernels/triton_launch.py`, without Triton's per-launch Python.
 
 Upstream Liger's multimodal fused forwards import per-family output classes that transformers folds into its generic
 outputs, and read `rope_deltas` off the model output, where transformers keeps it on the model.

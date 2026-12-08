@@ -8,12 +8,15 @@ from types import MethodType, ModuleType
 
 import torch
 import torch.nn as nn
+import triton
 from fla.modules import FusedRMSNormGated
 from liger_kernel.backends.dispatch import resolve_impl
+from liger_kernel.ops import rope as liger_rope_ops
 from liger_kernel.transformers import LigerRMSNorm
 from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 from halo.kernels.fused_glu import resolve_fused_glu_mul
+from halo.kernels.triton_launch import launch
 from halo.model_loading.liger.cross_entropy import TRAINED_ROWS_MARKER, build_lce_forward, build_trained_rows_forward
 from halo.model_loading.liger.family_specs import LigerFamilySpec
 from halo.model_loading.liger.router_aux_loss import resolve_router_aux_loss
@@ -89,6 +92,65 @@ def liger_rotary_pos_emb_resolved(q, k, cos, sin, position_ids=None, unsqueeze_d
     if impl is None:
         impl = _rope_impls[q.device] = resolve_impl("rope", device=q.device)
     return impl.call(q, k, cos, sin, position_ids, unsqueeze_dim)
+
+
+@functools.cache
+def _rope_blocks(n_q_head: int, n_kv_head: int, head_dim: int) -> tuple[int, int, int, int]:
+    pad_n_q_head, pad_n_kv_head = triton.next_power_of_2(n_q_head), triton.next_power_of_2(n_kv_head)
+    return pad_n_q_head, pad_n_kv_head, triton.next_power_of_2(head_dim), max(pad_n_q_head, pad_n_kv_head)
+
+
+def _launch_rope(q: torch.Tensor, k: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, backward: bool) -> None:
+    """Liger's rotary kernel over contiguous ``[B, S, H, D]`` ``q`` and ``k``, in place, with Liger's arguments."""
+    batch_size, seq_len, n_q_head, head_dim = q.shape
+    n_kv_head = k.shape[2]
+    pad_n_q_head, pad_n_kv_head, pad_hd, block_size = _rope_blocks(n_q_head, n_kv_head, head_dim)
+    launch(
+        liger_rope_ops._triton_rope,
+        (batch_size * seq_len,),
+        q,
+        q.stride(1),
+        k,
+        k.stride(1),
+        cos,
+        cos.stride(-2),
+        sin,
+        sin.stride(-2),
+        seq_len,
+        batch_size,
+        cos.shape[0],
+        n_q_head,
+        n_kv_head,
+        head_dim,
+        pad_n_q_head,
+        pad_n_kv_head,
+        pad_hd,
+        BLOCK_SIZE=block_size,
+        BACKWARD_PASS=backward,
+    )
+
+
+def _rope_forward(q, k, cos, sin):
+    q = q.transpose(1, 2).contiguous()
+    k = k.transpose(1, 2).contiguous()
+    cos = cos.contiguous()
+    sin = sin.contiguous()
+    _launch_rope(q, k, cos, sin, backward=False)
+    return q.transpose(1, 2), k.transpose(1, 2), cos, sin
+
+
+def _rope_backward(dq, dk, cos, sin):
+    dq = dq.transpose(1, 2).contiguous()
+    dk = dk.transpose(1, 2).contiguous()
+    _launch_rope(dq, dk, cos, sin, backward=True)
+    return dq.transpose(1, 2), dk.transpose(1, 2)
+
+
+def patch_liger_rope_launch() -> None:
+    """Liger's Triton rotary, under every implementation that reaches it, launches its kernel through
+    :func:`launch`, which skips Triton's per-launch Python. Idempotent."""
+    liger_rope_ops.rope_forward = _rope_forward
+    liger_rope_ops.rope_backward = _rope_backward
 
 
 def native_rms_norm_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -228,9 +290,11 @@ def apply_fused_modules(module: ModuleType, spec: LigerFamilySpec, flags: dict) 
     # Liger's dispatcher takes the same kernel resolved once.
     if flags.get("rope") and spec.rope:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb_resolved
+        patch_liger_rope_launch()
         patched.append("RoPE")
     elif getattr(module, "apply_rotary_pos_emb", None) is liger_rotary_pos_emb:
         module.apply_rotary_pos_emb = liger_rotary_pos_emb_resolved
+        patch_liger_rope_launch()
 
     if flags.get("fused_linear_cross_entropy") and spec.causal_lm:
         lce_forward = build_lce_forward(spec.router_aux_loss_in_head, spec.fp32_logits)
