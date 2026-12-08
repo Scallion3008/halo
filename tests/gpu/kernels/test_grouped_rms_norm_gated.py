@@ -11,7 +11,11 @@ import os
 import torch
 import transformers.models.nemotron_h.modeling_nemotron_h as nemotron_modeling
 
-from halo.kernels.grouped_rms_norm_gated import grouped_rms_norm_gated
+from halo.kernels.grouped_rms_norm_gated import (
+    grouped_rms_norm_gated,
+    grouped_rms_norm_gated_bwd,
+    grouped_rms_norm_gated_fwd,
+)
 from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
@@ -88,6 +92,51 @@ def test_patched_module_dispatches_and_respects_kill_switch(device: torch.device
         os.environ.pop("HALO_NEMOTRON_FUSED_GATED_NORM", None)
 
 
+def test_bwd_direct_dgate_out_strided_view(device: torch.device) -> None:
+    """Backward writes dgate directly into a row-strided slice of d_projected (aligned & unaligned) without copying."""
+    torch.manual_seed(_SEED)
+    B, L, hidden_size, proj_dim, group_size = 2, 1024, 4096, 10304, 512
+    eps = 1e-5
+    proj = torch.randn(B, L, proj_dim, device=device, dtype=torch.bfloat16)
+    x = torch.randn(B, L, hidden_size, device=device, dtype=torch.bfloat16)
+    w = torch.randn(hidden_size, device=device, dtype=torch.bfloat16) * 0.2 + 1.0
+    dy = torch.randn(B, L, hidden_size, device=device, dtype=torch.bfloat16)
+
+    for offset in (0, 1):
+        gate_view = proj[..., offset : offset + hidden_size]
+        x_ref = x.clone().requires_grad_(True)
+        w_ref = w.clone().requires_grad_(True)
+        g_ref = gate_view.detach().clone().requires_grad_(True)
+        mod = nemotron_modeling.NemotronHRMSNormGated(hidden_size, group_size, eps=eps).to(device=device, dtype=torch.bfloat16)
+        with torch.no_grad():
+            mod.weight.copy_(w_ref)
+        prev = os.environ.get("HALO_NEMOTRON_FUSED_GATED_NORM")
+        os.environ["HALO_NEMOTRON_FUSED_GATED_NORM"] = "0"
+        try:
+            y_ref = mod(x_ref, g_ref)
+            y_ref.backward(dy)
+        finally:
+            if prev is None:
+                os.environ.pop("HALO_NEMOTRON_FUSED_GATED_NORM", None)
+            else:
+                os.environ["HALO_NEMOTRON_FUSED_GATED_NORM"] = prev
+
+        y_tri, x_2d, w_c, rstd, g_2d = grouped_rms_norm_gated_fwd(x, w, group_size, eps, gate_view)
+        sentinel = torch.full((B, L, proj_dim), -7.5, device=device, dtype=torch.bfloat16)
+        dgate_slice = sentinel[..., offset : offset + hidden_size]
+        dx_tri, dw_tri, dg_tri = grouped_rms_norm_gated_bwd(
+            dy, x_2d, w_c, rstd, g_2d, group_size, x.shape, w.dtype, dgate_out=dgate_slice
+        )
+        assert dg_tri is dgate_slice
+        if offset > 0:
+            assert (sentinel[..., :offset] == -7.5).all()
+        assert (sentinel[..., offset + hidden_size :] == -7.5).all()
+        assert fro_rel_err(y_tri, y_ref) <= _BF16_REL
+        assert fro_rel_err(dx_tri, x_ref.grad) <= _BF16_REL
+        assert fro_rel_err(dw_tri, mod.weight.grad) <= _BF16_REL
+        assert fro_rel_err(dgate_slice, g_ref.grad) <= _BF16_REL
+
+
 @gpu_test_main(exact_world_size=1, prefix="grouped_rms_norm_gated")
 def run(ctx):
     device = ctx.device
@@ -106,6 +155,11 @@ def run(ctx):
         checks,
         "patched_dispatch_and_kill_switch",
         functools.partial(test_patched_module_dispatches_and_respects_kill_switch, device),
+    )
+    record_check(
+        checks,
+        "bwd_direct_dgate_out_strided_view",
+        functools.partial(test_bwd_direct_dgate_out_strided_view, device),
     )
     return {"checks": checks}
 
