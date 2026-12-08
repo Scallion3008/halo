@@ -122,6 +122,18 @@ during the unit before it, and the peak stays where it was. ZeRO-3 would hold on
 it keeps FSDP2's order. A recompute in the backward prefetches nothing, because the next group's backward has already
 resharded it.
 
+FSDP2's root gathers its own group first, and a root whose inputs are token ids carries no gradient for its
+post-backward hook, so it reduces from the backward's final callback. Where the root's group holds an untied output
+head alone (`_install_head_last`, `halo/distributed/fsdp.py`), the wrap moves both ends under ZeRO-2. The root's
+pre-forward keeps FSDP2's root work (the wait for the optimizer, the input cast) but gathers nothing; the base
+model's post-forward gathers the head, which the last unit prefetched. A hook on the gradient of the base model's
+output reduces the head once its backward has run, beside the layers' backward. Two outputs alive at once (two
+forwards before a backward, or the base model called twice in one forward) could take the head's backward after the
+first output's hook, so both leave the reduce to the final callback, as without the hook. A PEFT-wrapped root, a
+tied head, a composite, an MTP head or a root holding more than the head keeps FSDP2's hooks. On gpt-oss-20b ep2 on
+2× H200 the head is 1.16 GB gathered: FSDP2's order made the embedding wait 3.5 ms (1k × 1) to 4.5 ms (8k × 1) behind
+two all-gathers each step, and left its 2.5 ms reduce-scatter with nothing to overlap at the end of the backward.
+
 The wrap replaces torch's hooks with its own at the unit's two ends (`_install_unit_hooks`,
 `halo/distributed/fsdp.py`). The first layer's pre-forward and the last layer's post-forward bracket the unit's
 forward, and each later layer casts its inputs as its own group would. transformers' `GradientCheckpointingLayer`

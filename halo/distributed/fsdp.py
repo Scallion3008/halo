@@ -4,6 +4,7 @@ multi-layer unit's hooks and :func:`complete_fsdp2_post_backward` drive FSDP2 in
 import functools
 import itertools
 import logging
+import weakref
 from collections.abc import Sequence
 
 import torch
@@ -16,6 +17,7 @@ from torch.distributed.fsdp._fully_shard._fsdp_common import (
     FSDPMeshInfo,
     TrainingState,
     _cast_fp_tensor,
+    compiled_autograd_enabled,
     is_bw,
 )
 from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
@@ -312,6 +314,102 @@ def _install_forward_prefetch(chain: Sequence[nn.Module]) -> None:
             module.register_forward_pre_hook(disable_if_config_true(functools.partial(_prefetch_in_forward, group)))
 
 
+def _head_only_root_group(model: nn.Module, backbone: nn.Module) -> FSDPParamGroup | None:
+    """The root's shard group where it holds an untied output head alone and ``backbone``, the root's base model, feeds
+    it; else ``None``."""
+    group = model._get_fsdp_state()._fsdp_param_group
+    if group is None or not isinstance(model, PreTrainedModel) or model.base_model is not backbone:
+        return None
+    head = model.get_output_embeddings()
+    if head is None:
+        return None
+    in_head, in_backbone = IdentityParamSet(head.parameters()), IdentityParamSet(backbone.parameters())
+    params = [fsdp_param.sharded_param for fsdp_param in group.fsdp_params]
+    return group if all(p in in_head and p not in in_backbone for p in params) else None
+
+
+class _GraphAlive:
+    """Rides in an autograd node's ``metadata``, so a weak reference to it dies with the graph."""
+
+
+class _HeadReduce:
+    """Reduces a head-only root group from a hook on the backbone output's gradient, which fires once the head's
+    backward has run, while that output's graph is the only one outstanding. A second one before the hook fires (a
+    second forward before the backward, or a second backbone call in one) could take the head's backward after the
+    first output's hook, so it disarms every outstanding hook and the final callback reduces, as it does without them.
+    A graph freed without a backward no longer counts."""
+
+    def __init__(self, group: FSDPParamGroup):
+        self.group = group
+        self.outstanding: list[tuple[list[bool], weakref.ref]] = []
+
+    def watch(self, hidden: torch.Tensor) -> None:
+        self.outstanding = [(armed, alive) for armed, alive in self.outstanding if alive() is not None]
+        armed = [not self.outstanding]
+        for other, _ in self.outstanding:
+            other[0] = False
+        alive = _GraphAlive()
+        hidden.grad_fn.metadata[_GraphAlive] = alive
+        self.outstanding.append((armed, weakref.ref(alive)))
+        hidden.register_hook(functools.partial(self._reached, armed))
+
+    def _reached(self, armed: list[bool], _grad: torch.Tensor) -> None:
+        self.outstanding = [entry for entry in self.outstanding if entry[0] is not armed]
+        if armed[0]:
+            self.group.post_backward()
+
+
+def _install_head_last(model: nn.Module, backbone: nn.Module) -> bool:
+    """Gather a head-only root group at the backbone's output instead of the root's pre-forward, and reduce it once the
+    gradient reaches that output (:class:`_HeadReduce`) instead of in the backward's final callback; returns whether it
+    did. FSDP2 gathers the root's group first, so the embedding waits behind both groups' all-gathers, and the root's
+    inputs (token ids) carry no gradient to hook, so its reduce-scatter waits for the end of the backward."""
+    group = _head_only_root_group(model, backbone)
+    state = model._get_fsdp_state()
+    # A one-module state's pre-forward hook has a handle of its own.
+    if group is None or state._pre_forward_hook_handle is state._post_forward_hook_handle:
+        return False
+    state._pre_forward_hook_handle.remove()
+    head = model.get_output_embeddings()
+    policy = state._mp_policy
+    cast = (
+        functools.partial(_cast_fp_tensor, policy.param_dtype)
+        if policy.cast_forward_inputs and policy.param_dtype
+        else None
+    )
+    reduce = _HeadReduce(group)
+
+    @disable_if_config_true
+    def root_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
+        # FSDPState._pre_forward, but for the group's pre-forward, which the backbone's output runs.
+        if state._training_state == TrainingState.PRE_BACKWARD:
+            if not group.is_unsharded:
+                group.unshard()
+                group.wait_for_unshard()
+            return args, kwargs
+        state._training_state = TrainingState.FORWARD
+        args, kwargs = state._root_pre_forward(module, args, kwargs)
+        if cast is not None:
+            args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
+        return args, kwargs
+
+    @disable_if_config_true
+    def backbone_post_forward(module: nn.Module, args: tuple, output):
+        if is_bw() or state._state_ctx.iter_forward_root is not state:
+            return output
+        group.pre_forward(head, (), {})
+        hidden = output[0]
+        # Where FSDP2 registers no post-backward hook either (traceable FSDP2 reduces from the final callback alone).
+        hooks = torch._dynamo.config.skip_fsdp_hooks and not compiled_autograd_enabled()
+        if hooks and torch.is_grad_enabled() and isinstance(hidden, torch.Tensor) and hidden.grad_fn is not None:
+            reduce.watch(hidden)
+        return output
+
+    model.register_forward_pre_hook(root_pre_forward, prepend=True, with_kwargs=True)
+    backbone.register_forward_hook(backbone_post_forward)
+    return True
+
+
 def _agree_unsharded_grad_presence(group: FSDPParamGroup) -> None:
     """COLLECTIVE over the group's reduce: a rank whose batch holds no image reaches no tower parameter, so its
     reduce-scatter would take a smaller list than its peers' and fault or hang. Zero-filled where another rank holds a
@@ -399,6 +497,7 @@ def apply_fsdp2_per_layer(
     layers = decoder_layers(underlying_model)
     if layers is None:
         _reject_unreachable_decoder_layers(model)
+    multimodal = config_declares_multimodality(getattr(model, "config", None))
 
     sharded = 0
     split_off: list[str] = []
@@ -449,9 +548,12 @@ def apply_fsdp2_per_layer(
     # ZeRO-2 holds every group gathered from its forward to its backward, so gathering one group early leaves the peak
     # where it was; under ZeRO-3 the forward would hold one more group.
     if not reshard_after_forward:
+        below_root = model is not embed_backbone and layers is not None
+        if below_root and find_mtp_head(model) is None and not multimodal and _install_head_last(model, embed_backbone):
+            forward_order.append(model)
         _install_forward_prefetch(forward_order)
 
-    if config_declares_multimodality(getattr(model, "config", None)):
+    if multimodal:
         for module in {embed_backbone, model}:
             _agree_grad_presence_before_reducing(module)
     return sharded
