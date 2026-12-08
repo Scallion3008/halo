@@ -2204,20 +2204,23 @@ if _CUTE_IMPORT_OK:
                             cute.group_modes(s16k, 0, 3), cute.group_modes(thr_mma_q.partition_B(gQq), 0, 3),
                         )
 
-                        # Prologue: Q_eff(m_min), dO(m_min)
+                        # Descending m traversal (m_max - 1 down to m_min) keeps concurrent causal KV clusters
+                        # in L2 lockstep on streaming Q_eff and dO tiles (eliminating L2 thrashing).
+                        m_first = m_max - 1
+                        # Prologue: Q_eff(m_first), dO(m_first)
                         for split in cutlass.range_constexpr(2):
                             pipe_32k.producer_acquire(st_32k)
-                            cute.copy(tma_atom_Qeff, tQgQ[None, split, m_min], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
+                            cute.copy(tma_atom_Qeff, tQgQ[None, split, m_first], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
                             st_32k.advance()
                         for split in cutlass.range_constexpr(2):
                             pipe_32k.producer_acquire(st_32k)
-                            cute.copy(tma_atom_dO, tdOgdO[None, split, m_min], tdOsdO[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
+                            cute.copy(tma_atom_dO, tdOgdO[None, split, m_first], tdOsdO[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
                             st_32k.advance()
 
-                        # Mainloop: Q_eff(mb+1), dO(mb+1) ahead of dOt(mb), Q_efft(mb)
+                        # Mainloop: Q_eff(mb-1), dO(mb-1) ahead of dOt(mb), Q_efft(mb)
                         for mb_idx in cutlass.range(num_m - 1, unroll=1):
-                            mb = m_min + mb_idx
-                            mb_next = mb + 1
+                            mb = m_first - mb_idx
+                            mb_next = mb - 1
                             for split in cutlass.range_constexpr(2):
                                 pipe_32k.producer_acquire(st_32k)
                                 cute.copy(tma_atom_Qeff, tQgQ[None, split, mb_next], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
@@ -2244,7 +2247,7 @@ if _CUTE_IMPORT_OK:
                             st_32k.advance()
 
                         # Epilogue: dOt(last), Q_efft(last)
-                        mb_last = m_max - 1
+                        mb_last = m_min
                         for q_s in cutlass.range_constexpr(2):
                             pipe_16k.producer_acquire(st_16k)
                             cute.copy(tma_atom_dOt_q, tdOq_g[None, q_s, mb_last], tdOq_s[None, st_16k.index], tma_bar_ptr=pipe_16k.producer_get_barrier(st_16k))
@@ -2670,7 +2673,7 @@ if _CUTE_IMPORT_OK:
                         mdPsum_cur = cute.domain_offset((q_off,), mdPsum[None, head_idx_kv])
 
                     for mb_idx in cutlass.range(num_m, unroll=1):
-                        mb = m_min + mb_idx
+                        mb = (m_max - 1) - mb_idx
                         m_base = mb * self.tile_m
                         stat_stage = mb_idx & 1
 
