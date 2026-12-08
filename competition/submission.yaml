@@ -34,7 +34,7 @@ partner_tracks: []
 title: "gpt-oss-20b SFT at ep2 on H200: a fused QuACK expert FFN, a leaner optimizer step and fewer host stalls"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Eleven changes to the training step of gpt-oss-20b SFT with expert parallelism on Hopper. (1) The expert FFN of every bf16 receive runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the clamped SwiGLU and, in the backward, its gradient (halo/kernels/gptoss_expert_ffn.py): the bias gathers, the activation pass and the gate/up split leave the step. The epilogues round to bf16 where the unfused grouped GEMMs and Triton GLU do, in Triton's own instructions, so both paths train the same model; a test runs every finite bf16 value through them against Triton's bits. A receive under 12,288 rows is padded with zero rows to a multiple of 256, so QuACK reuses its launch plans instead of building one per call. (2) AdamWBF16 (halo/optimizers/adamw_bf16.py) launches up to 256 tensors per call on sm_90 and caps registers at 48, where 32 spilled: the 2-GPU shard step falls from 40.3 to 35.9 ms of GPU time. (3) The expert-gradient divide of a single EP group, a 19 GB read-and-write pass every step, folds into AdamWBF16's deferred gradient scale as a per-tensor factor, and clipping scales the expert norms to match (halo/trainers/parallelism/grad_sync.py, grad_clipping.py); the divisor is a power of two, so the update is bit-identical. (4) The expert-bias gradient (halo/kernels/moe_permute.py) builds its one-hot token-major, which keeps cuBLAS off its unaligned kernel when a receive length is not a multiple of 8: 3.3x faster. (5) gpt-oss's LM head projects only the rows that carry a label under Liger's skip_logits (halo/model_loading/liger/), about 75% of the rows. (6) bf16 grouped GEMMs of 16K rows and more run on Hopper through QuACK's varlen GEMM (halo/kernels/grouped_mm.py), bit-identical to torch's grouped_mm and 6 to 18% faster at gpt-oss's expert shapes. (7) ep_buffer_backend auto runs a job that is one 2-GPU EP group on a Hopper GPU over DeepEP's V1 CUDA-IPC buffer at 96 SMs (halo/distributed/expert_parallel/deepep/backends.py); DeepEP's V2 buffer pads gpt-oss's hidden size 2880 to 3072 and runs on 22 SMs at ep2. Every other shape keeps V2. (8) The local grad norm reduces each gradient shard of 2^24 elements or more with its own vector_norm and the rest in one _foreach_norm (halo/trainers/parallelism/grad_clipping.py): 9.1 to 6.0 ms over one rank's 19.5 GiB of gradients on an H200. (9) The EP router and replicated-parameter gradients all-reduce in one bucket per dtype at the end of each backward, where each of 48 per step stalled the compute stream (halo/distributed/expert_parallel/moe_layer/grad_sync.py). (10) Under ZeRO-2 each FSDP2 group gathers the next one from its forward pre-hook, so a gather no longer runs alone after the EP dispatch has drained the device (halo/distributed/fsdp.py). (11) Two host lookups leave the optimizer step: the clip takes its FSDP shard group from the parameters it already holds instead of unwrapping the model, and the deferred-gradient sweep asks isinstance(param, DTensor) instead of building a DTensor alias per parameter through param.data (halo/trainers/parallelism/)."
+description: "Sixteen changes to the training step of gpt-oss-20b SFT with expert parallelism on Hopper. (1) The expert FFN of every bf16 receive runs as QuACK varlen GEMMs whose epilogues add the expert biases, apply the clamped SwiGLU and, in the backward, its gradient (halo/kernels/gptoss_expert_ffn.py): the bias gathers, the activation pass and the gate/up split leave the step. The epilogues round to bf16 where the unfused grouped GEMMs and Triton GLU do, in Triton's own instructions, so both paths train the same model; a test runs every finite bf16 value through them against Triton's bits. A receive under 12,288 rows is padded with zero rows to a multiple of 256, so QuACK reuses its launch plans instead of building one per call. (2) AdamWBF16 (halo/optimizers/adamw_bf16.py) launches up to 256 tensors per call on sm_90 and caps registers at 48, where 32 spilled: the 2-GPU shard step falls from 40.3 to 35.9 ms of GPU time. (3) The expert-gradient divide of a single EP group, a 19 GB read-and-write pass every step, folds into AdamWBF16's deferred gradient scale as a per-tensor factor, and clipping scales the expert norms to match (halo/trainers/parallelism/grad_sync.py, grad_clipping.py); the divisor is a power of two, so the update is bit-identical. (4) The expert-bias gradient (halo/kernels/moe_permute.py) builds its one-hot token-major, which keeps cuBLAS off its unaligned kernel when a receive length is not a multiple of 8: 3.3x faster. (5) gpt-oss's LM head projects only the rows that carry a label under Liger's skip_logits (halo/model_loading/liger/), about 75% of the rows. (6) bf16 grouped GEMMs of 16K rows and more run on Hopper through QuACK's varlen GEMM (halo/kernels/grouped_mm.py), bit-identical to torch's grouped_mm and 6 to 18% faster at gpt-oss's expert shapes. (7) ep_buffer_backend auto runs a job that is one 2-GPU EP group on a Hopper GPU over DeepEP's V1 CUDA-IPC buffer at 96 SMs (halo/distributed/expert_parallel/deepep/backends.py); DeepEP's V2 buffer pads gpt-oss's hidden size 2880 to 3072 and runs on 22 SMs at ep2. Every other shape keeps V2. (8) The local grad norm reduces each gradient shard of 2^24 elements or more with its own vector_norm and the rest in one _foreach_norm (halo/trainers/parallelism/grad_clipping.py): 9.1 to 6.0 ms over one rank's 19.5 GiB of gradients on an H200. (9) The EP router and replicated-parameter gradients all-reduce in one bucket per dtype at the end of each backward, where each of 48 per step stalled the compute stream (halo/distributed/expert_parallel/moe_layer/grad_sync.py). (10) Under ZeRO-2 each FSDP2 group gathers the next one from its forward pre-hook, so a gather no longer runs alone after the EP dispatch has drained the device (halo/distributed/fsdp.py). (11) Two host lookups leave the optimizer step: the clip takes its FSDP shard group from the parameters it already holds instead of unwrapping the model, and the deferred-gradient sweep asks isinstance(param, DTensor) instead of building a DTensor alias per parameter through param.data (halo/trainers/parallelism/). (12) ZeRO-2 FSDP2 units take decoder layers past two while their sharded parameters fit 640 MiB (halo/distributed/fsdp.py): each shard group costs the host about 2 ms a step at any size, and gpt-oss-20b ep2's 12 groups of two layers become two of twelve. An untied output head is gathered last and its gradient reduced inside the backward, and the training step starts the embedding group's gather behind the optimizer step (halo/trainers/distributed_trainer.py). (13) The fused expert FFN pins one QuACK tile per GEMM at gpt-oss's shapes, with the static scheduler below 12,288 rows and the dynamic one from there, and launches its cached plans directly: 3 to 9% less layer GPU time, the same bits. (14) The MoE layer's host work: EP profiler spans only while a profiler records, DeepEP V1's configs built once per SM count, the expert-bias one-hot built once per backward, the MoE metric counters kept as one matrix, and the sort and permute Triton kernels launched past Triton's per-launch Python (halo/distributed/expert_parallel/, halo/kernels/, halo/callbacks/moe_metrics.py). (15) The step loop's host work: AdamWBF16 builds its launch tables once per update and launches a group once it holds 2^27 elements, so the GPU starts while the host builds the rest; the clip's parameter list, the EP sweep's classification and the router aux weight's unwrapped model are kept per model object (halo/optimizers/, halo/trainers/). (16) Attention's host work: FA3's C++ ops are called directly with the arguments transformers would pass on a call without a padding mask, Liger's rotary implementation is resolved once per device, the router aux loss runs its softmax, top-k and counts once over every layer's logits, and the padding mask's all-ones read is queued ahead of the forward instead of waiting behind FSDP's gathers (halo/models/attention/, halo/model_loading/liger/)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -72,30 +72,30 @@ result:
   unit: tokens/s/GPU
   repeats: 3
   seed: 42
-  baseline: 10796.6
-  value: 12815.3
+  baseline: 10730.2
+  value: 13841.6
   conditions: 'reference row gpt-oss-20b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
-    launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.1870 (+18.70%):
+    launch per side, 3 interleaved repeats per side, base 70cd62be9e925056afac9b8fa005bb72573079f8, gain 1.2900 (+29.00%):
     the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
     seq 16k, batch 1 does not fit on the base and head; seq 16k, largest batch that fits (1) does not fit on the base and
     head; seq 32k, batch 1 does not fit on the base and head; seq 32k, largest batch that fits (1) does not fit on the base
     and head. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak
-    allocated GiB, base/head: seq 1k, batch 1 82.0/81.9; seq 1k, largest batch that fits (8) 100.6/98.7; seq 2k, batch 1 82.0/81.9;
-    seq 2k, largest batch that fits (6) 119.7/117.4; seq 4k, batch 1 82.0/81.9; seq 4k, largest batch that fits (2) 100.6/99.1;
-    seq 8k, batch 1 100.6/99.3; seq 8k, largest batch that fits (1) 100.6/99.3; seq 16k, batch 1 -/-; seq 16k, largest batch
+    allocated GiB, base/head: seq 1k, batch 1 82.0/80.4; seq 1k, largest batch that fits (8) 100.6/99.7; seq 2k, batch 1 82.0/80.6;
+    seq 2k, largest batch that fits (6) 119.7/118.5; seq 4k, batch 1 82.0/81.7; seq 4k, largest batch that fits (2) 100.6/100.0;
+    seq 8k, batch 1 100.6/100.3; seq 8k, largest batch that fits (1) 100.6/100.3; seq 16k, batch 1 -/-; seq 16k, largest batch
     that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the end
-    of step 1, base/head: seq 1k, batch 1 29.9/30.1; seq 1k, largest batch that fits (8) 30.5/30.4; seq 2k, batch 1 29.7/30.0;
-    seq 2k, largest batch that fits (6) 30.0/30.3; seq 4k, batch 1 29.9/30.2; seq 4k, largest batch that fits (2) 30.3/30.0;
-    seq 8k, batch 1 31.0/30.6; seq 8k, largest batch that fits (1) 31.0/30.6; seq 16k, batch 1 -/-; seq 16k, largest batch
+    of step 1, base/head: seq 1k, batch 1 30.3/30.1; seq 1k, largest batch that fits (8) 30.2/29.9; seq 2k, batch 1 29.6/29.9;
+    seq 2k, largest batch that fits (6) 30.3/30.5; seq 4k, batch 1 30.7/30.2; seq 4k, largest batch that fits (2) 29.8/30.1;
+    seq 8k, batch 1 29.7/30.2; seq 8k, largest batch that fits (1) 29.7/30.2; seq 16k, batch 1 -/-; seq 16k, largest batch
     that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Median seconds from launch to the start
-    of the measured window, base/head: seq 1k, batch 1 30.9/30.9; seq 1k, largest batch that fits (8) 32.7/32.4; seq 2k, batch
-    1 30.7/30.9; seq 2k, largest batch that fits (6) 33.3/33.1; seq 4k, batch 1 31.4/31.4; seq 4k, largest batch that fits
-    (2) 32.7/32.0; seq 8k, batch 1 33.5/32.7; seq 8k, largest batch that fits (1) 33.5/32.7; seq 16k, batch 1 -/-; seq 16k,
+    of the measured window, base/head: seq 1k, batch 1 31.2/30.7; seq 1k, largest batch that fits (8) 32.5/31.8; seq 2k, batch
+    1 30.6/30.6; seq 2k, largest batch that fits (6) 33.6/33.2; seq 4k, batch 1 32.1/31.3; seq 4k, largest batch that fits
+    (2) 32.2/32.0; seq 8k, batch 1 32.2/32.3; seq 8k, largest batch that fits (1) 32.2/32.3; seq 16k, batch 1 -/-; seq 16k,
     largest batch that fits (1) -/-; seq 32k, batch 1 -/-; seq 32k, largest batch that fits (1) -/-. Step-1 gradient norm,
-    the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 144.1 (144.0 to 144.1)/144.1;
-    seq 1k, largest batch that fits (8) 83.6 (83.6 to 83.6)/83.6; seq 2k, batch 1 115.0 (114.9 to 115.0)/115.1; seq 2k, largest
-    batch that fits (6) 72.6 (72.6 to 72.6)/72.6; seq 4k, batch 1 94.0 (94.0 to 94.0)/94.1; seq 4k, largest batch that fits
-    (2) 78.2 (78.2 to 78.2)/78.2; seq 8k, batch 1 80.2 (80.2 to 80.2)/80.2; seq 8k, largest batch that fits (1) 80.2 (80.2
+    the base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 144.0 (143.9 to 144.1)/144.0;
+    seq 1k, largest batch that fits (8) 83.7 (83.6 to 83.7)/83.6; seq 2k, batch 1 115.0 (114.8 to 115.1)/115.0; seq 2k, largest
+    batch that fits (6) 72.6 (72.6 to 72.6)/72.6; seq 4k, batch 1 94.0 (94.0 to 94.1)/94.1; seq 4k, largest batch that fits
+    (2) 78.2 (78.1 to 78.2)/78.2; seq 8k, batch 1 80.2 (80.2 to 80.2)/80.2; seq 8k, largest batch that fits (1) 80.2 (80.2
     to 80.2)/80.2; seq 16k, batch 1 - (- to -)/-; seq 16k, largest batch that fits (1) - (- to -)/-; seq 32k, batch 1 - (-
     to -)/-; seq 32k, largest batch that fits (1) - (- to -)/-. The update record, printed and not judged: the fewest parameters
     an optimizer step ran over while they held a gradient, base/head, and whether every repeat''s optimizer steps matched
@@ -106,29 +106,29 @@ result:
     as the first base repeat.'
   points:
   - label: seq 1k, batch 1
-    baseline: 4516.1
-    value: 5128.1
+    baseline: 4368.0
+    value: 6721.0
   - label: seq 1k, largest batch that fits (8)
-    baseline: 14353.1
-    value: 17316.9
+    baseline: 14323.0
+    value: 17839.7
   - label: seq 2k, batch 1
-    baseline: 8215.8
-    value: 9847.7
+    baseline: 8150.8
+    value: 10965.1
   - label: seq 2k, largest batch that fits (6)
-    baseline: 15069.7
-    value: 18260.6
+    baseline: 15034.1
+    value: 18429.8
   - label: seq 4k, batch 1
-    baseline: 11464.4
-    value: 13638.8
+    baseline: 11497.8
+    value: 14483.3
   - label: seq 4k, largest batch that fits (2)
-    baseline: 13921.3
-    value: 16550.1
+    baseline: 13919.1
+    value: 17115.0
   - label: seq 8k, batch 1
-    baseline: 13350.7
-    value: 15749.4
+    baseline: 13349.0
+    value: 16206.8
   - label: seq 8k, largest batch that fits (1)
-    baseline: 13350.7
-    value: 15749.4
+    baseline: 13349.0
+    value: 16206.8
 optimization:
   # One of: data-processing | tokenization | sft-step-time | async-rl | weight-sync | other
   # A reference row gives it (README, "Measuring an optimization").
@@ -200,11 +200,11 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/artifacts/ab-c603eddf-vs-70cd62be/"]       # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/ab-f275ca70-vs-70cd62be/"]       # paths with logs, traces or profiles
 agents:             # coding agents used: - {name: "Claude Code", model: "..."}
   - {name: "Claude Code", model: "claude-opus-5-5"}
-notes: "Every change to a path in .github/sensitive-paths was approved by the participant after an account of its mechanism and reach: the DeepEP backend choice, the expert-divide fold, the fused FFN's EP-layer hooks (gpt_oss.py, compute.py, moe_permute.py), the clip and grad norm (grad_clipping.py), the deferred-sweep check (trainers/parallelism/grad_sync.py), the FSDP2 prefetch (fsdp.py) and the router-gradient bucketing (moe_layer/grad_sync.py). QuACK 0.6.4 ships in the public Hopper image, so nothing is installed."           # free form: anything else the judges should know
-limitations: "Measured only on 2x H200 (the gpt-oss-20b-sft-ep2 row). 16k and 32k tokens do not fit on two H200 for the base or for this branch, so the row scores 1k to 8k. The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at 5 of the 7 points and sits one fp32 ulp above it at 2k tokens, batch 1 and 4k tokens, batch 2. The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs; wider EP, several EP groups and other GPUs keep V2, and V1 was not measured there. The kit's largest batch at 1k sits at the base's memory limit: in some runs the base's search picks batch 12, which the base then fits in only some repeats, and that fails the point for any branch."     # free form: where it does not help, what it costs, what you did not test
+notes: "Every change to a path in .github/sensitive-paths was approved by the participant after an account of its mechanism and reach: the DeepEP backend choice, the expert-divide fold, the fused FFN's EP-layer hooks (gpt_oss.py, compute.py, moe_permute.py), the clip and grad norm (grad_clipping.py), the deferred-sweep check (trainers/parallelism/grad_sync.py), the FSDP2 prefetch (fsdp.py) and the router-gradient bucketing (moe_layer/grad_sync.py); and, with the participant's approval of the host-overhead set as a whole, the FSDP2 byte-budget units, head-last gather and step-start gather (fsdp.py, distributed_trainer.py), the MoE layer's host work (deepep/backends.py, moe_layer/layer.py, moe_permute.py, moe_route_sort.py) and the step loop's host work (distributed_trainer.py, sft.py, grad_clipping.py, trainers/parallelism/grad_sync.py). The result was measured at f275ca70; the submitted commit adds only test fixes, a shorter module docstring and a guard in fsdp.py for a ZeRO-2 root with no layer list, which takes the same branch on this row. QuACK 0.6.4 ships in the public Hopper image, so nothing is installed."           # free form: anything else the judges should know
+limitations: "Measured only on 2x H200 (the gpt-oss-20b-sft-ep2 row). 16k and 32k tokens do not fit on two H200 for the base or for this branch, so the row scores 1k to 8k. The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at 5 of the 7 points and sits one fp32 ulp above it at 2k tokens, batch 1 and 4k tokens, batch 2. The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs; wider EP, several EP groups and other GPUs keep V2, and V1 was not measured there. The kit's largest batches at 1k and 2k sit at the base's memory limit: in some runs the base's search picks 1k batch 12 (this run's picked 8), and at 1k batch 12 or 2k batch 6 the base then runs out of memory in some repeats (its fp32 logits copy, with fragmentation that varies with expert routing), which fails the point for any branch. Three earlier runs of this code failed that way, each at one of those two points, with every check on this branch passing."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
