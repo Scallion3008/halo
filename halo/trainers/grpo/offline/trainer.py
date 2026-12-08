@@ -44,6 +44,7 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.kernels.log_softmax_warmup import warm_selective_log_softmax
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
@@ -230,6 +231,9 @@ class OfflineGRPOTrainer(
         )
         self._finish_offline_init(train_dataset, eval_dataset)
         install_qwen3_qk_norm_rope(self.accelerator.unwrap_model(self.model), self.parallelism_config)
+        if self._scores_full_logits:
+            head = self.accelerator.unwrap_model(self.model).get_output_embeddings().weight
+            warm_selective_log_softmax(head.shape[0], head.dtype, head.device)
         if (
             self.accelerator.num_processes == 1
             and self.parallelism_config.ep_size == 1
@@ -578,7 +582,9 @@ class OfflineGRPOTrainer(
             ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
-            input_ids = input_ids[:, -logits_to_keep:]
+            # A fresh tensor: the sliced view's start and row stride follow the prompt and row lengths, and TRL's
+            # kernel compiles one more variant mid-run for each alignment and divisibility class they reach.
+            input_ids = input_ids[:, -logits_to_keep:].clone()
             logits = logits[:, -logits_to_keep:]
             selected_logps = selective_log_softmax(logits, input_ids)
         else:
