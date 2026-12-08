@@ -5,8 +5,10 @@ with the same gathers per step, on gloo ranks: the head's pre-forwards only copy
 import contextlib
 import dataclasses
 import datetime
+import gc
 import hashlib
 import json
+import weakref
 from unittest.mock import patch
 
 import pytest
@@ -240,6 +242,27 @@ def test_the_call_gathers_the_head_once_the_root_has_run_and_only_while_it_is_sh
     for rank_runs in runs:
         head = _ok(rank_runs[case.name]["head"], case.name)
         assert [from_head for _, from_head in head["gathers"]] == expected, head["gathers"]
+
+
+def _freed_worker(rank: int, out: str) -> None:
+    mesh = init_device_mesh("cpu", (WORLD,))
+    model = _wrap(Case(), mesh)
+    recorded = len(fsdp.forward_head_groups(model))
+    alive = weakref.ref(model)
+    del model
+    gc.collect()
+    with open(f"{out}.{rank}", "w") as fh:
+        json.dump({"recorded": recorded, "alive": alive() is not None}, fh)
+
+
+def test_a_dropped_root_is_freed_with_its_recorded_head(tmp_path):
+    """The head's groups reference the root's own modules, so a record kept outside the root would hold every root it
+    ever saw, and with it the root's weights: a second model built in the same process would not fit."""
+    out = str(tmp_path / "freed")
+    run_gloo_ranks(_freed_worker, WORLD, out, pg_timeout=PG_TIMEOUT)
+    for rank in range(WORLD):
+        with open(f"{out}.{rank}") as fh:
+            assert json.load(fh) == {"recorded": len(Case().head), "alive": False}
 
 
 def test_negative_control_a_head_gathered_before_the_optimizer_step_trains_on_stale_weights(runs):
