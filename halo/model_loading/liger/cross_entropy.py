@@ -9,12 +9,14 @@ from collections.abc import Callable
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from liger_kernel.backends.dispatch import resolve_impl
 from liger_kernel.transformers import LigerCrossEntropyLoss
 from liger_kernel.transformers.functional import liger_fused_linear_cross_entropy
 from liger_kernel.transformers.model.loss_utils import LigerForCausalLMLoss, unpack_cross_entropy_result
 from liger_kernel.transformers.model.output_classes import LigerMoeCausalLMOutputWithPast
 from transformers.loss import loss_utils
 
+from halo.kernels.bf16_logits_cross_entropy import bf16_logits_cross_entropy
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, chunked_token_sum, cross_entropy_sum, logit_chunk_rows
 from halo.models.head_transform import HeadTransform, resolve_head_transform, resolve_head_transform_spec
 from halo.models.introspection.config_access import get_config_field
@@ -23,6 +25,8 @@ from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy
 
 # Captured before any patch so the CPU / unsupported-kwarg fallback below cannot recurse.
 _TORCH_CROSS_ENTROPY = F.cross_entropy
+# The Liger cross-entropy implementation whose bits halo.kernels.bf16_logits_cross_entropy reproduces.
+_LIGER_TRITON_IMPL = "nvidia-triton"
 
 
 @functools.lru_cache(maxsize=1)
@@ -258,6 +262,51 @@ def _without_liger_keywords(kwargs: dict) -> dict:
     return {key: value for key, value in kwargs.items() if key not in _LIGER_KEYWORDS}
 
 
+@functools.cache
+def _runs_liger_triton_cross_entropy(device: torch.device) -> bool:
+    return resolve_impl("cross_entropy", device=device).impl_name == _LIGER_TRITON_IMPL
+
+
+def _trained_rows_loss(
+    model: nn.Module,
+    logits: torch.Tensor,
+    row_targets: torch.Tensor,
+    trained: int,
+    num_items_in_batch,
+    return_token_accuracy: bool,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``model.loss_function`` over the trained rows' logits and, if asked, the share of rows whose argmax is their
+    target. Where that is transformers' causal-LM loss over Liger's Triton cross-entropy on bf16 logits, one kernel
+    gives both with the same bits and the logits plane takes its own gradient, with no fp32 copy of it."""
+    if (
+        logits.is_cuda
+        and logits.dtype == torch.bfloat16
+        and logits.is_contiguous()
+        and logits.shape[-1] == model.vocab_size
+        and model.loss_function is loss_utils.ForCausalLMLoss
+        and loss_utils.nn is _LOSS_UTILS_NN
+        and _runs_liger_triton_cross_entropy(logits.device)
+    ):
+        # fixed_cross_entropy's: the sum over the batch's item count, else the mean over the targeted rows.
+        loss, hits = bf16_logits_cross_entropy(
+            logits, row_targets, ignore_index=LABEL_IGNORE_INDEX, n_non_ignore=trained, mean=num_items_in_batch is None
+        )
+        if num_items_in_batch is not None:
+            if torch.is_tensor(num_items_in_batch):
+                num_items_in_batch = num_items_in_batch.to(loss.device)
+            loss = loss / num_items_in_batch
+        return loss, hits.sum() / max(trained, 1) if return_token_accuracy else None
+    token_accuracy = None
+    if return_token_accuracy:
+        # Before the loss, as Liger's CE writes its gradient into fp32 logits.
+        with torch.no_grad():
+            token_accuracy = (logits.argmax(dim=-1) == row_targets).sum() / max(trained, 1)
+    loss = model.loss_function(
+        logits, None, model.vocab_size, num_items_in_batch=num_items_in_batch, shift_labels=row_targets
+    )
+    return loss, token_accuracy
+
+
 def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Callable) -> Callable:
     """``forward``, a transformers MoE ``*ForCausalLM.forward`` whose head is ``lm_head``, ``loss_function`` and, with
     router logits on, ``router_aux_loss_coef`` times ``load_balancing_loss_func``, with Liger's ``skip_logits`` honored:
@@ -293,17 +342,8 @@ def build_trained_rows_forward(forward: Callable, load_balancing_loss_func: Call
             rows = torch.arange(targets.numel(), device=targets.device)
         logits = self.lm_head(hidden_states.reshape(-1, hidden_states.shape[-1]).index_select(0, rows))
         row_targets = targets.index_select(0, rows)
-        token_accuracy = None
-        if return_token_accuracy:
-            # Before the loss, as Liger's CE writes its gradient into fp32 logits.
-            with torch.no_grad():
-                token_accuracy = (logits.argmax(dim=-1) == row_targets).sum() / max(trained, 1)
-        loss = self.loss_function(
-            logits,
-            None,
-            self.vocab_size,
-            num_items_in_batch=kwargs.get("num_items_in_batch"),
-            shift_labels=row_targets,
+        loss, token_accuracy = _trained_rows_loss(
+            self, logits, row_targets, trained, kwargs.get("num_items_in_batch"), return_token_accuracy
         )
         aux_loss = None
         if output_router_logits:
