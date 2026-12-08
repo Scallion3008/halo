@@ -50,7 +50,12 @@ _LOG2_E = 1.4426950408889634
 _BWD_CTA_TILE = 64
 _BWD_CLUSTER_TILE = 128
 _BWD_TILE_K = 128
-_DW_CTAS_PER_SM = 32
+_DW_CTAS_PER_SM = 4
+_PREP_BLOCK_S = 16
+_POST_Q_BLOCK_S = 8
+_POST_KV_BLOCK_S = 8
+_REDUCE_DW_BLOCK_D = 8
+_REDUCE_DW_BLOCK_R = 32
 
 # Compiled CuTe DSL executables keyed by static kernel parameters and tensor dim orders.
 _mla_fwd_cache: dict[tuple, Any] = {}
@@ -108,13 +113,26 @@ def _reduce_dw_deterministic_kernel(
     PARTIAL_ptr,  # noqa: N803  [num_ctas, DIM] fp32
     OUT_ptr,  # noqa: N803  [DIM] dtype
     num_ctas,
+    HALF_ROT: tl.constexpr,  # noqa: N803
+    HALF_DIM: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
+    BLOCK_D: tl.constexpr,  # noqa: N803
+    BLOCK_R: tl.constexpr,  # noqa: N803
 ):
-    offs = tl.arange(0, DIM)
-    acc = tl.zeros((DIM,), dtype=tl.float32)
-    for i in range(0, num_ctas):
-        acc += tl.load(PARTIAL_ptr + i.to(tl.int64) * DIM + offs)
-    tl.store(OUT_ptr + offs, acc.to(OUT_ptr.dtype.element_ty))
+    """Channel-parallel 2D-tiled bitwise-deterministic reduction of ``dw_partial`` (skips zero RoPE slices)."""
+    pid_d = tl.program_id(0).to(tl.int64)
+    col_start = pid_d * BLOCK_D
+    col_offs = col_start + tl.arange(0, BLOCK_D)
+    if col_start < HALF_ROT or (col_start >= HALF_DIM and col_start < HALF_DIM + HALF_ROT):
+        tl.store(OUT_ptr + col_offs, tl.zeros((BLOCK_D,), dtype=OUT_ptr.dtype.element_ty))
+        return
+    acc = tl.zeros((BLOCK_R, BLOCK_D), dtype=tl.float32)
+    r_ar = tl.arange(0, BLOCK_R).to(tl.int64)
+    for r in range(0, num_ctas, BLOCK_R):
+        r_offs = r + r_ar
+        mask = r_offs[:, None] < num_ctas
+        acc += tl.load(PARTIAL_ptr + r_offs[:, None] * DIM + col_offs[None, :], mask=mask, other=0.0)
+    tl.store(OUT_ptr + col_offs, tl.sum(acc, axis=0).to(OUT_ptr.dtype.element_ty))
 
 
 @triton.jit
@@ -154,57 +172,64 @@ def _gemma4_mla_prep_fwd_kernel(
     HALF_ROT: tl.constexpr,  # noqa: N803
     HALF_DIM: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
+    BLOCK_S: tl.constexpr,  # noqa: N803
 ):
-    bs = tl.program_id(0).to(tl.int64)
+    """Multi-token 128-bit vectorized forward prep (BHSD -> BSHD Q_rope, Q_nope*w, K_rope, V)."""
+    pid_s = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
-    b = bs // seq_len
-    s = bs - b * seq_len
+    b = tl.program_id(2).to(tl.int64)
+    s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    mask_s = (s_offs < seq_len)[:, None]
 
     o64 = tl.arange(0, 64)
     o128 = tl.arange(0, 128)
+    o64_2d = o64[None, :]
+    o128_2d = o128[None, :]
 
     if pid_h < n_q_heads:
         h = pid_h
-        q_base = b * q_sb + h * q_sh + s * q_ss
-        qv_base = b * qv_sb + s * qv_ss + h * qv_sh
-        qr_base = b * qr_sb + s * qr_ss + h * qr_sh
+        q_row = b * q_sb + h * q_sh + s_offs[:, None] * q_ss
+        qv_row = b * qv_sb + s_offs[:, None] * qv_ss + h * qv_sh
+        qr_row = b * qr_sb + s_offs[:, None] * qr_ss + h * qr_sh
 
-        zeros64 = tl.zeros((64,), dtype=QV_ptr.dtype.element_ty)
+        zeros64 = tl.zeros((BLOCK_S, 64), dtype=QV_ptr.dtype.element_ty)
         # Rope chunks [0:64] and [256:320]: copy to QR, zero in QV
-        tl.store(QR_ptr + qr_base + o64, tl.load(Q_ptr + q_base + o64))
-        tl.store(QR_ptr + qr_base + 64 + o64, tl.load(Q_ptr + q_base + 256 + o64))
-        tl.store(QV_ptr + qv_base + o64, zeros64)
-        tl.store(QV_ptr + qv_base + 256 + o64, zeros64)
+        tl.store(QR_ptr + qr_row + o64_2d, tl.load(Q_ptr + q_row + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(QR_ptr + qr_row + 64 + o64_2d, tl.load(Q_ptr + q_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(QV_ptr + qv_row + o64_2d, zeros64, mask=mask_s)
+        tl.store(QV_ptr + qv_row + 256 + o64_2d, zeros64, mask=mask_s)
 
         # Nope chunks [64:128], [128:256], [320:384], [384:512]: 128-bit vectorized loads/stores
-        q64a = tl.load(Q_ptr + q_base + 64 + o64).to(tl.float32)
-        w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)
-        tl.store(QV_ptr + qv_base + 64 + o64, (q64a * w64a).to(QV_ptr.dtype.element_ty))
+        w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)[None, :]
+        q64a = tl.load(Q_ptr + q_row + 64 + o64_2d, mask=mask_s).to(tl.float32)
+        tl.store(QV_ptr + qv_row + 64 + o64_2d, (q64a * w64a).to(QV_ptr.dtype.element_ty), mask=mask_s)
 
-        q128a = tl.load(Q_ptr + q_base + 128 + o128).to(tl.float32)
-        w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)
-        tl.store(QV_ptr + qv_base + 128 + o128, (q128a * w128a).to(QV_ptr.dtype.element_ty))
+        w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)[None, :]
+        q128a = tl.load(Q_ptr + q_row + 128 + o128_2d, mask=mask_s).to(tl.float32)
+        tl.store(QV_ptr + qv_row + 128 + o128_2d, (q128a * w128a).to(QV_ptr.dtype.element_ty), mask=mask_s)
 
-        q64b = tl.load(Q_ptr + q_base + 320 + o64).to(tl.float32)
-        w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)
-        tl.store(QV_ptr + qv_base + 320 + o64, (q64b * w64b).to(QV_ptr.dtype.element_ty))
+        w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)[None, :]
+        q64b = tl.load(Q_ptr + q_row + 320 + o64_2d, mask=mask_s).to(tl.float32)
+        tl.store(QV_ptr + qv_row + 320 + o64_2d, (q64b * w64b).to(QV_ptr.dtype.element_ty), mask=mask_s)
 
-        q128b = tl.load(Q_ptr + q_base + 384 + o128).to(tl.float32)
-        w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)
-        tl.store(QV_ptr + qv_base + 384 + o128, (q128b * w128b).to(QV_ptr.dtype.element_ty))
+        w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)[None, :]
+        q128b = tl.load(Q_ptr + q_row + 384 + o128_2d, mask=mask_s).to(tl.float32)
+        tl.store(QV_ptr + qv_row + 384 + o128_2d, (q128b * w128b).to(QV_ptr.dtype.element_ty), mask=mask_s)
     else:
         hk = pid_h - n_q_heads
         if hk < n_kv_heads:
-            k_base = b * k_sb + hk * k_sh + s * k_ss
-            v_base = b * v_sb + hk * v_sh + s * v_ss
-            kr_base = b * kr_sb + s * kr_ss + hk * kr_sh
-            vb_base = b * vb_sb + s * vb_ss + hk * vb_sh
+            k_row = b * k_sb + hk * k_sh + s_offs[:, None] * k_ss
+            v_row = b * v_sb + hk * v_sh + s_offs[:, None] * v_ss
+            kr_row = b * kr_sb + s_offs[:, None] * kr_ss + hk * kr_sh
+            vb_row = b * vb_sb + s_offs[:, None] * vb_ss + hk * vb_sh
 
-            offs_d = tl.arange(0, DIM)
-            tl.store(VB_ptr + vb_base + offs_d, tl.load(V_ptr + v_base + offs_d))
+            tl.store(VB_ptr + vb_row + o128_2d, tl.load(V_ptr + v_row + o128_2d, mask=mask_s), mask=mask_s)
+            tl.store(VB_ptr + vb_row + 128 + o128_2d, tl.load(V_ptr + v_row + 128 + o128_2d, mask=mask_s), mask=mask_s)
+            tl.store(VB_ptr + vb_row + 256 + o128_2d, tl.load(V_ptr + v_row + 256 + o128_2d, mask=mask_s), mask=mask_s)
+            tl.store(VB_ptr + vb_row + 384 + o128_2d, tl.load(V_ptr + v_row + 384 + o128_2d, mask=mask_s), mask=mask_s)
 
-            tl.store(KR_ptr + kr_base + o64, tl.load(K_ptr + k_base + o64))
-            tl.store(KR_ptr + kr_base + 64 + o64, tl.load(K_ptr + k_base + 256 + o64))
+            tl.store(KR_ptr + kr_row + o64_2d, tl.load(K_ptr + k_row + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(KR_ptr + kr_row + 64 + o64_2d, tl.load(K_ptr + k_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
 
 
 @triton.jit
@@ -249,83 +274,112 @@ def _gemma4_mla_prep_bwd_kernel(
     HALF_ROT: tl.constexpr,  # noqa: N803  64
     HALF_DIM: tl.constexpr,  # noqa: N803  256
     DIM: tl.constexpr,  # noqa: N803  512
+    BLOCK_S: tl.constexpr,  # noqa: N803
 ):
-    """128-bit vectorized single-pass backward prep swapping contiguous 64-elem blocks [64:128] <-> [256:320]."""
-    bs = tl.program_id(0).to(tl.int64)
+    """Multi-token 128-bit vectorized single-pass backward prep swapping [64:128] <-> [256:320] and computing dPsum."""
+    pid_s = tl.program_id(0).to(tl.int64)
     pid_h = tl.program_id(1).to(tl.int64)
-    b = bs // seq_len
-    s = bs - b * seq_len
+    b = tl.program_id(2).to(tl.int64)
+    s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    s_valid = s_offs < seq_len
+    mask_s = s_valid[:, None]
+
     o64 = tl.arange(0, 64)
     o128 = tl.arange(0, 128)
+    o64_2d = o64[None, :]
+    o128_2d = o128[None, :]
 
     if pid_h < n_q_heads:
         h = pid_h
-        q_base = b * q_sb + h * q_sh + s * q_ss
-        o_base = b * o_sb + s * o_ss + h * o_sh
-        do_base = b * do_sb + s * do_ss + h * do_sh
-        qe_base = b * qe_sb + s * qe_ss + h * qe_sh
+        q_row = b * q_sb + h * q_sh + s_offs[:, None] * q_ss
+        o_row = b * o_sb + s_offs[:, None] * o_ss + h * o_sh
+        do_row = b * do_sb + s_offs[:, None] * do_ss + h * do_sh
+        qe_row = b * qe_sb + s_offs[:, None] * qe_ss + h * qe_sh
 
         # Contiguous power-of-2 chunks (64 / 128) for 100% 128-bit vectorized loads & stores.
         # Swaps [64:128] <-> [256:320] so output [0:128] holds rope and [128:512] holds nope * w.
-        tl.store(QE_ptr + qe_base + o64, tl.load(Q_ptr + q_base + o64))
-        tl.store(QE_ptr + qe_base + 64 + o64, tl.load(Q_ptr + q_base + 256 + o64))
+        tl.store(QE_ptr + qe_row + o64_2d, tl.load(Q_ptr + q_row + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(QE_ptr + qe_row + 64 + o64_2d, tl.load(Q_ptr + q_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
 
-        q128a = tl.load(Q_ptr + q_base + 128 + o128).to(tl.float32)
-        w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)
-        tl.store(QE_ptr + qe_base + 128 + o128, (q128a * w128a).to(QE_ptr.dtype.element_ty))
+        w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)[None, :]
+        q128a = tl.load(Q_ptr + q_row + 128 + o128_2d, mask=mask_s).to(tl.float32)
+        tl.store(QE_ptr + qe_row + 128 + o128_2d, (q128a * w128a).to(QE_ptr.dtype.element_ty), mask=mask_s)
 
-        q64a = tl.load(Q_ptr + q_base + 64 + o64).to(tl.float32)
-        w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)
-        tl.store(QE_ptr + qe_base + 256 + o64, (q64a * w64a).to(QE_ptr.dtype.element_ty))
+        w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)[None, :]
+        q64a = tl.load(Q_ptr + q_row + 64 + o64_2d, mask=mask_s).to(tl.float32)
+        tl.store(QE_ptr + qe_row + 256 + o64_2d, (q64a * w64a).to(QE_ptr.dtype.element_ty), mask=mask_s)
 
-        q64b = tl.load(Q_ptr + q_base + 320 + o64).to(tl.float32)
-        w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)
-        tl.store(QE_ptr + qe_base + 320 + o64, (q64b * w64b).to(QE_ptr.dtype.element_ty))
+        w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)[None, :]
+        q64b = tl.load(Q_ptr + q_row + 320 + o64_2d, mask=mask_s).to(tl.float32)
+        tl.store(QE_ptr + qe_row + 320 + o64_2d, (q64b * w64b).to(QE_ptr.dtype.element_ty), mask=mask_s)
 
-        q128b = tl.load(Q_ptr + q_base + 384 + o128).to(tl.float32)
-        w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)
-        tl.store(QE_ptr + qe_base + 384 + o128, (q128b * w128b).to(QE_ptr.dtype.element_ty))
+        w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)[None, :]
+        q128b = tl.load(Q_ptr + q_row + 384 + o128_2d, mask=mask_s).to(tl.float32)
+        tl.store(QE_ptr + qe_row + 384 + o128_2d, (q128b * w128b).to(QE_ptr.dtype.element_ty), mask=mask_s)
 
-        # dO permute + dPsum = rowsum(O * dO) using full 512 contiguous load for O/dO!
-        o_all = tl.load(O_ptr + o_base + tl.arange(0, DIM)).to(tl.float32)
-        do_all = tl.load(DO_ptr + do_base + tl.arange(0, DIM)).to(tl.float32)
-        tl.store(DPSUM_ptr + b * dp_sb + s * dp_ss + h, tl.sum(o_all * do_all, axis=0))
+        # Single-pass dO permute + dPsum = rowsum(O * dO): reads each dO chunk once.
+        dpsum = tl.zeros((BLOCK_S,), dtype=tl.float32)
 
-        tl.store(DOP_ptr + qe_base + o64, tl.load(DO_ptr + do_base + o64))
-        tl.store(DOP_ptr + qe_base + 64 + o64, tl.load(DO_ptr + do_base + 256 + o64))
-        tl.store(DOP_ptr + qe_base + 128 + o128, tl.load(DO_ptr + do_base + 128 + o128))
-        tl.store(DOP_ptr + qe_base + 256 + o64, tl.load(DO_ptr + do_base + 64 + o64))
-        tl.store(DOP_ptr + qe_base + 320 + o64, tl.load(DO_ptr + do_base + 320 + o64))
-        tl.store(DOP_ptr + qe_base + 384 + o128, tl.load(DO_ptr + do_base + 384 + o128))
+        do0 = tl.load(DO_ptr + do_row + o64_2d, mask=mask_s, other=0.0)
+        o0 = tl.load(O_ptr + o_row + o64_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o0.to(tl.float32) * do0.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + o64_2d, do0, mask=mask_s)
+
+        do1 = tl.load(DO_ptr + do_row + 256 + o64_2d, mask=mask_s, other=0.0)
+        o1 = tl.load(O_ptr + o_row + 256 + o64_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o1.to(tl.float32) * do1.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + 64 + o64_2d, do1, mask=mask_s)
+
+        do2 = tl.load(DO_ptr + do_row + 128 + o128_2d, mask=mask_s, other=0.0)
+        o2 = tl.load(O_ptr + o_row + 128 + o128_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o2.to(tl.float32) * do2.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + 128 + o128_2d, do2, mask=mask_s)
+
+        do3 = tl.load(DO_ptr + do_row + 64 + o64_2d, mask=mask_s, other=0.0)
+        o3 = tl.load(O_ptr + o_row + 64 + o64_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o3.to(tl.float32) * do3.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + 256 + o64_2d, do3, mask=mask_s)
+
+        do4 = tl.load(DO_ptr + do_row + 320 + o64_2d, mask=mask_s, other=0.0)
+        o4 = tl.load(O_ptr + o_row + 320 + o64_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o4.to(tl.float32) * do4.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + 320 + o64_2d, do4, mask=mask_s)
+
+        do5 = tl.load(DO_ptr + do_row + 384 + o128_2d, mask=mask_s, other=0.0)
+        o5 = tl.load(O_ptr + o_row + 384 + o128_2d, mask=mask_s, other=0.0)
+        dpsum += tl.sum(o5.to(tl.float32) * do5.to(tl.float32), axis=1)
+        tl.store(DOP_ptr + qe_row + 384 + o128_2d, do5, mask=mask_s)
+
+        tl.store(DPSUM_ptr + b * dp_sb + s_offs * dp_ss + h, dpsum, mask=s_valid)
     else:
         hk = pid_h - n_q_heads
         if hk < n_kv_heads:
-            k_base = b * k_sb + hk * k_sh + s * k_ss
-            v_base = b * v_sb + hk * v_sh + s * v_ss
-            ke_base = b * ke_sb + s * ke_ss + hk * ke_sh
+            k_row = b * k_sb + hk * k_sh + s_offs[:, None] * k_ss
+            v_row = b * v_sb + hk * v_sh + s_offs[:, None] * v_ss
+            ke_row = b * ke_sb + s_offs[:, None] * ke_ss + hk * ke_sh
 
             # [0:64] and [64:128] differ between K_eff (K_rope) and V_perm (V_rope)
-            tl.store(VP_ptr + ke_base + o64, tl.load(V_ptr + v_base + o64))
-            tl.store(VP_ptr + ke_base + 64 + o64, tl.load(V_ptr + v_base + 256 + o64))
-            tl.store(KE_ptr + ke_base + o64, tl.load(K_ptr + k_base + o64))
-            tl.store(KE_ptr + ke_base + 64 + o64, tl.load(K_ptr + k_base + 256 + o64))
+            tl.store(VP_ptr + ke_row + o64_2d, tl.load(V_ptr + v_row + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(VP_ptr + ke_row + 64 + o64_2d, tl.load(V_ptr + v_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(KE_ptr + ke_row + o64_2d, tl.load(K_ptr + k_row + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(KE_ptr + ke_row + 64 + o64_2d, tl.load(K_ptr + k_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
 
             # [128:256], [256:320], [320:384], [384:512] are IDENTICAL (V_nope) in both V_perm and K_eff
-            v128a = tl.load(V_ptr + v_base + 128 + o128)
-            tl.store(VP_ptr + ke_base + 128 + o128, v128a)
-            tl.store(KE_ptr + ke_base + 128 + o128, v128a)
+            v128a = tl.load(V_ptr + v_row + 128 + o128_2d, mask=mask_s)
+            tl.store(VP_ptr + ke_row + 128 + o128_2d, v128a, mask=mask_s)
+            tl.store(KE_ptr + ke_row + 128 + o128_2d, v128a, mask=mask_s)
 
-            v64a = tl.load(V_ptr + v_base + 64 + o64)
-            tl.store(VP_ptr + ke_base + 256 + o64, v64a)
-            tl.store(KE_ptr + ke_base + 256 + o64, v64a)
+            v64a = tl.load(V_ptr + v_row + 64 + o64_2d, mask=mask_s)
+            tl.store(VP_ptr + ke_row + 256 + o64_2d, v64a, mask=mask_s)
+            tl.store(KE_ptr + ke_row + 256 + o64_2d, v64a, mask=mask_s)
 
-            v64b = tl.load(V_ptr + v_base + 320 + o64)
-            tl.store(VP_ptr + ke_base + 320 + o64, v64b)
-            tl.store(KE_ptr + ke_base + 320 + o64, v64b)
+            v64b = tl.load(V_ptr + v_row + 320 + o64_2d, mask=mask_s)
+            tl.store(VP_ptr + ke_row + 320 + o64_2d, v64b, mask=mask_s)
+            tl.store(KE_ptr + ke_row + 320 + o64_2d, v64b, mask=mask_s)
 
-            v128b = tl.load(V_ptr + v_base + 384 + o128)
-            tl.store(VP_ptr + ke_base + 384 + o128, v128b)
-            tl.store(KE_ptr + ke_base + 384 + o128, v128b)
+            v128b = tl.load(V_ptr + v_row + 384 + o128_2d, mask=mask_s)
+            tl.store(VP_ptr + ke_row + 384 + o128_2d, v128b, mask=mask_s)
+            tl.store(KE_ptr + ke_row + 384 + o128_2d, v128b, mask=mask_s)
 
 
 @triton.jit
@@ -335,7 +389,8 @@ def _gemma4_mla_post_bwd_q_perm_kernel(
     DQE_ptr,  # noqa: N803  [B, S, Hq, 512] permuted order
     GQ_ptr,  # noqa: N803  [B, Hq, S, 512] original order
     DW_PARTIAL_ptr,  # noqa: N803  [num_ctas, 512] fp32 original order
-    total_rows,
+    num_tiles,
+    num_s_tiles,
     seq_len,
     n_q_heads,
     q_sb,
@@ -352,64 +407,70 @@ def _gemma4_mla_post_bwd_q_perm_kernel(
     HALF_ROT: tl.constexpr,  # noqa: N803
     HALF_DIM: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
+    BLOCK_S: tl.constexpr,  # noqa: N803
 ):
-    """128-bit vectorized unpermute dQ_eff -> grad_Q and deterministic partial grad_w."""
+    """Multi-token contiguous-S persistent unpermute dQ_eff -> grad_Q and deterministic partial grad_w."""
     pid = tl.program_id(0).to(tl.int64)
-    stride = tl.num_programs(0).to(tl.int64)
+    num_ctas = tl.num_programs(0).to(tl.int64)
     o64 = tl.arange(0, 64)
     o128 = tl.arange(0, 128)
+    o64_2d = o64[None, :]
+    o128_2d = o128[None, :]
+    s_ar = tl.arange(0, BLOCK_S).to(tl.int64)
 
-    w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)
-    w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)
-    w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)
-    w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)
+    w64a = tl.load(W_ptr + 64 + o64).to(tl.float32)[None, :]
+    w128a = tl.load(W_ptr + 128 + o128).to(tl.float32)[None, :]
+    w64b = tl.load(W_ptr + 320 + o64).to(tl.float32)[None, :]
+    w128b = tl.load(W_ptr + 384 + o128).to(tl.float32)[None, :]
 
-    dw64a = tl.zeros((64,), dtype=tl.float32)
-    dw128a = tl.zeros((128,), dtype=tl.float32)
-    dw64b = tl.zeros((64,), dtype=tl.float32)
-    dw128b = tl.zeros((128,), dtype=tl.float32)
+    dw64a = tl.zeros((BLOCK_S, 64), dtype=tl.float32)
+    dw128a = tl.zeros((BLOCK_S, 128), dtype=tl.float32)
+    dw64b = tl.zeros((BLOCK_S, 64), dtype=tl.float32)
+    dw128b = tl.zeros((BLOCK_S, 128), dtype=tl.float32)
 
-    idx = pid
-    while idx < total_rows:
-        bs = idx // n_q_heads
-        h = idx - bs * n_q_heads
-        b = bs // seq_len
-        s = bs - b * seq_len
+    tiles_per_cta = num_tiles // num_ctas
+    rem = num_tiles - tiles_per_cta * num_ctas
+    start_tile = pid * tiles_per_cta + tl.minimum(pid, rem)
+    end_tile = start_tile + tiles_per_cta + tl.where(pid < rem, 1, 0)
 
-        dqe_base = b * dqe_sb + s * dqe_ss + h * dqe_sh
+    for tile_id in range(start_tile, end_tile):
+        bh = tile_id // num_s_tiles
+        s_tile = tile_id - bh * num_s_tiles
+        b = bh // n_q_heads
+        h = bh - b * n_q_heads
+
+        s_offs = s_tile * BLOCK_S + s_ar
+        mask_s = (s_offs < seq_len)[:, None]
+
+        dqe_row = b * dqe_sb + s_offs[:, None] * dqe_ss + h * dqe_sh
         # Unpermute 4 power-of-2 nope chunks back to original channel order.
-        dq64a = tl.load(DQE_ptr + dqe_base + 256 + o64).to(tl.float32)
-        dq128a = tl.load(DQE_ptr + dqe_base + 128 + o128).to(tl.float32)
-        dq64b = tl.load(DQE_ptr + dqe_base + 320 + o64).to(tl.float32)
-        dq128b = tl.load(DQE_ptr + dqe_base + 384 + o128).to(tl.float32)
+        dq64a = tl.load(DQE_ptr + dqe_row + 256 + o64_2d, mask=mask_s, other=0.0).to(tl.float32)
+        dq128a = tl.load(DQE_ptr + dqe_row + 128 + o128_2d, mask=mask_s, other=0.0).to(tl.float32)
+        dq64b = tl.load(DQE_ptr + dqe_row + 320 + o64_2d, mask=mask_s, other=0.0).to(tl.float32)
+        dq128b = tl.load(DQE_ptr + dqe_row + 384 + o128_2d, mask=mask_s, other=0.0).to(tl.float32)
 
         if NEEDS_W:
-            q_base = b * q_sb + h * q_sh + s * q_ss
-            dw64a += dq64a * tl.load(Q_ptr + q_base + 64 + o64).to(tl.float32)
-            dw128a += dq128a * tl.load(Q_ptr + q_base + 128 + o128).to(tl.float32)
-            dw64b += dq64b * tl.load(Q_ptr + q_base + 320 + o64).to(tl.float32)
-            dw128b += dq128b * tl.load(Q_ptr + q_base + 384 + o128).to(tl.float32)
+            q_row = b * q_sb + h * q_sh + s_offs[:, None] * q_ss
+            dw64a += dq64a * tl.load(Q_ptr + q_row + 64 + o64_2d, mask=mask_s, other=0.0).to(tl.float32)
+            dw128a += dq128a * tl.load(Q_ptr + q_row + 128 + o128_2d, mask=mask_s, other=0.0).to(tl.float32)
+            dw64b += dq64b * tl.load(Q_ptr + q_row + 320 + o64_2d, mask=mask_s, other=0.0).to(tl.float32)
+            dw128b += dq128b * tl.load(Q_ptr + q_row + 384 + o128_2d, mask=mask_s, other=0.0).to(tl.float32)
 
         if NEEDS_Q:
-            gq_base = b * gq_sb + h * gq_sh + s * gq_ss
-            tl.store(GQ_ptr + gq_base + o64, tl.load(DQE_ptr + dqe_base + o64))
-            tl.store(GQ_ptr + gq_base + 256 + o64, tl.load(DQE_ptr + dqe_base + 64 + o64))
-            tl.store(GQ_ptr + gq_base + 64 + o64, (dq64a * w64a).to(GQ_ptr.dtype.element_ty))
-            tl.store(GQ_ptr + gq_base + 128 + o128, (dq128a * w128a).to(GQ_ptr.dtype.element_ty))
-            tl.store(GQ_ptr + gq_base + 320 + o64, (dq64b * w64b).to(GQ_ptr.dtype.element_ty))
-            tl.store(GQ_ptr + gq_base + 384 + o128, (dq128b * w128b).to(GQ_ptr.dtype.element_ty))
-
-        idx += stride
+            gq_row = b * gq_sb + h * gq_sh + s_offs[:, None] * gq_ss
+            tl.store(GQ_ptr + gq_row + o64_2d, tl.load(DQE_ptr + dqe_row + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(GQ_ptr + gq_row + 256 + o64_2d, tl.load(DQE_ptr + dqe_row + 64 + o64_2d, mask=mask_s), mask=mask_s)
+            tl.store(GQ_ptr + gq_row + 64 + o64_2d, (dq64a * w64a).to(GQ_ptr.dtype.element_ty), mask=mask_s)
+            tl.store(GQ_ptr + gq_row + 128 + o128_2d, (dq128a * w128a).to(GQ_ptr.dtype.element_ty), mask=mask_s)
+            tl.store(GQ_ptr + gq_row + 320 + o64_2d, (dq64b * w64b).to(GQ_ptr.dtype.element_ty), mask=mask_s)
+            tl.store(GQ_ptr + gq_row + 384 + o128_2d, (dq128b * w128b).to(GQ_ptr.dtype.element_ty), mask=mask_s)
 
     if NEEDS_W:
         dw_base = pid * DIM
-        zeros64 = tl.zeros((64,), dtype=tl.float32)
-        tl.store(DW_PARTIAL_ptr + dw_base + o64, zeros64)
-        tl.store(DW_PARTIAL_ptr + dw_base + 256 + o64, zeros64)
-        tl.store(DW_PARTIAL_ptr + dw_base + 64 + o64, dw64a)
-        tl.store(DW_PARTIAL_ptr + dw_base + 128 + o128, dw128a)
-        tl.store(DW_PARTIAL_ptr + dw_base + 320 + o64, dw64b)
-        tl.store(DW_PARTIAL_ptr + dw_base + 384 + o128, dw128b)
+        tl.store(DW_PARTIAL_ptr + dw_base + 64 + o64, tl.sum(dw64a, axis=0))
+        tl.store(DW_PARTIAL_ptr + dw_base + 128 + o128, tl.sum(dw128a, axis=0))
+        tl.store(DW_PARTIAL_ptr + dw_base + 320 + o64, tl.sum(dw64b, axis=0))
+        tl.store(DW_PARTIAL_ptr + dw_base + 384 + o128, tl.sum(dw128b, axis=0))
 
 
 @triton.jit
@@ -436,35 +497,38 @@ def _gemma4_mla_post_bwd_kv_perm_kernel(
     HALF_ROT: tl.constexpr,  # noqa: N803
     HALF_DIM: tl.constexpr,  # noqa: N803
     DIM: tl.constexpr,  # noqa: N803
+    BLOCK_S: tl.constexpr,  # noqa: N803
 ):
-    bs = tl.program_id(0).to(tl.int64)
+    """Multi-token 128-bit vectorized unpermute dK_rope, dV_perm -> grad_K, grad_V."""
+    pid_s = tl.program_id(0).to(tl.int64)
     hk = tl.program_id(1).to(tl.int64)
-    b = bs // seq_len
-    s = bs - b * seq_len
-    o64 = tl.arange(0, 64)
-    o128 = tl.arange(0, 128)
+    b = tl.program_id(2).to(tl.int64)
+    s_offs = pid_s * BLOCK_S + tl.arange(0, BLOCK_S).to(tl.int64)
+    mask_s = (s_offs < seq_len)[:, None]
+    o64_2d = tl.arange(0, 64)[None, :]
+    o128_2d = tl.arange(0, 128)[None, :]
 
     if NEEDS_V:
-        dvp_base = b * dvp_sb + s * dvp_ss + hk * dvp_sh
-        gv_base = b * gv_sb + hk * gv_sh + s * gv_ss
-        tl.store(GV_ptr + gv_base + o64, tl.load(DVP_ptr + dvp_base + o64))
-        tl.store(GV_ptr + gv_base + 64 + o64, tl.load(DVP_ptr + dvp_base + 256 + o64))
-        tl.store(GV_ptr + gv_base + 128 + o128, tl.load(DVP_ptr + dvp_base + 128 + o128))
-        tl.store(GV_ptr + gv_base + 256 + o64, tl.load(DVP_ptr + dvp_base + 64 + o64))
-        tl.store(GV_ptr + gv_base + 320 + o64, tl.load(DVP_ptr + dvp_base + 320 + o64))
-        tl.store(GV_ptr + gv_base + 384 + o128, tl.load(DVP_ptr + dvp_base + 384 + o128))
+        dvp_row = b * dvp_sb + s_offs[:, None] * dvp_ss + hk * dvp_sh
+        gv_row = b * gv_sb + hk * gv_sh + s_offs[:, None] * gv_ss
+        tl.store(GV_ptr + gv_row + o64_2d, tl.load(DVP_ptr + dvp_row + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GV_ptr + gv_row + 64 + o64_2d, tl.load(DVP_ptr + dvp_row + 256 + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GV_ptr + gv_row + 128 + o128_2d, tl.load(DVP_ptr + dvp_row + 128 + o128_2d, mask=mask_s), mask=mask_s)
+        tl.store(GV_ptr + gv_row + 256 + o64_2d, tl.load(DVP_ptr + dvp_row + 64 + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GV_ptr + gv_row + 320 + o64_2d, tl.load(DVP_ptr + dvp_row + 320 + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GV_ptr + gv_row + 384 + o128_2d, tl.load(DVP_ptr + dvp_row + 384 + o128_2d, mask=mask_s), mask=mask_s)
 
     if NEEDS_K:
-        gk_base = b * gk_sb + hk * gk_sh + s * gk_ss
-        dkr_base = b * dkr_sb + s * dkr_ss + hk * dkr_sh
-        zeros64 = tl.zeros((64,), dtype=GK_ptr.dtype.element_ty)
-        zeros128 = tl.zeros((128,), dtype=GK_ptr.dtype.element_ty)
-        tl.store(GK_ptr + gk_base + o64, tl.load(DKR_ptr + dkr_base + o64))
-        tl.store(GK_ptr + gk_base + 256 + o64, tl.load(DKR_ptr + dkr_base + 64 + o64))
-        tl.store(GK_ptr + gk_base + 64 + o64, zeros64)
-        tl.store(GK_ptr + gk_base + 128 + o128, zeros128)
-        tl.store(GK_ptr + gk_base + 320 + o64, zeros64)
-        tl.store(GK_ptr + gk_base + 384 + o128, zeros128)
+        gk_row = b * gk_sb + hk * gk_sh + s_offs[:, None] * gk_ss
+        dkr_row = b * dkr_sb + s_offs[:, None] * dkr_ss + hk * dkr_sh
+        zeros64 = tl.zeros((BLOCK_S, 64), dtype=GK_ptr.dtype.element_ty)
+        zeros128 = tl.zeros((BLOCK_S, 128), dtype=GK_ptr.dtype.element_ty)
+        tl.store(GK_ptr + gk_row + o64_2d, tl.load(DKR_ptr + dkr_row + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GK_ptr + gk_row + 256 + o64_2d, tl.load(DKR_ptr + dkr_row + 64 + o64_2d, mask=mask_s), mask=mask_s)
+        tl.store(GK_ptr + gk_row + 64 + o64_2d, zeros64, mask=mask_s)
+        tl.store(GK_ptr + gk_row + 128 + o128_2d, zeros128, mask=mask_s)
+        tl.store(GK_ptr + gk_row + 320 + o64_2d, zeros64, mask=mask_s)
+        tl.store(GK_ptr + gk_row + 384 + o128_2d, zeros128, mask=mask_s)
 
 
 # ---------------------------------------------------------------------------
@@ -2140,20 +2204,23 @@ if _CUTE_IMPORT_OK:
                             cute.group_modes(s16k, 0, 3), cute.group_modes(thr_mma_q.partition_B(gQq), 0, 3),
                         )
 
-                        # Prologue: Q_eff(m_min), dO(m_min)
+                        # Descending m traversal (m_max - 1 down to m_min) keeps concurrent causal KV clusters
+                        # in L2 lockstep on streaming Q_eff and dO tiles (eliminating L2 thrashing).
+                        m_first = m_max - 1
+                        # Prologue: Q_eff(m_first), dO(m_first)
                         for split in cutlass.range_constexpr(2):
                             pipe_32k.producer_acquire(st_32k)
-                            cute.copy(tma_atom_Qeff, tQgQ[None, split, m_min], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
+                            cute.copy(tma_atom_Qeff, tQgQ[None, split, m_first], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
                             st_32k.advance()
                         for split in cutlass.range_constexpr(2):
                             pipe_32k.producer_acquire(st_32k)
-                            cute.copy(tma_atom_dO, tdOgdO[None, split, m_min], tdOsdO[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
+                            cute.copy(tma_atom_dO, tdOgdO[None, split, m_first], tdOsdO[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
                             st_32k.advance()
 
-                        # Mainloop: Q_eff(mb+1), dO(mb+1) ahead of dOt(mb), Q_efft(mb)
+                        # Mainloop: Q_eff(mb-1), dO(mb-1) ahead of dOt(mb), Q_efft(mb)
                         for mb_idx in cutlass.range(num_m - 1, unroll=1):
-                            mb = m_min + mb_idx
-                            mb_next = mb + 1
+                            mb = m_first - mb_idx
+                            mb_next = mb - 1
                             for split in cutlass.range_constexpr(2):
                                 pipe_32k.producer_acquire(st_32k)
                                 cute.copy(tma_atom_Qeff, tQgQ[None, split, mb_next], tQsQ[None, st_32k.index], tma_bar_ptr=pipe_32k.producer_get_barrier(st_32k))
@@ -2180,7 +2247,7 @@ if _CUTE_IMPORT_OK:
                             st_32k.advance()
 
                         # Epilogue: dOt(last), Q_efft(last)
-                        mb_last = m_max - 1
+                        mb_last = m_min
                         for q_s in cutlass.range_constexpr(2):
                             pipe_16k.producer_acquire(st_16k)
                             cute.copy(tma_atom_dOt_q, tdOq_g[None, q_s, mb_last], tdOq_s[None, st_16k.index], tma_bar_ptr=pipe_16k.producer_get_barrier(st_16k))
@@ -2606,7 +2673,7 @@ if _CUTE_IMPORT_OK:
                         mdPsum_cur = cute.domain_offset((q_off,), mdPsum[None, head_idx_kv])
 
                     for mb_idx in cutlass.range(num_m, unroll=1):
-                        mb = m_min + mb_idx
+                        mb = (m_max - 1) - mb_idx
                         m_base = mb * self.tile_m
                         stat_stage = mb_idx & 1
 
@@ -5696,7 +5763,7 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
             qv = torch.empty((b, s, h_q, dim), dtype=query.dtype, device=query.device)
             k_rope = torch.empty((b, s, h_kv, rotary_dim), dtype=query.dtype, device=query.device)
             v_bshd = torch.empty((b, s, h_kv, dim), dtype=query.dtype, device=query.device)
-            _gemma4_mla_prep_fwd_kernel[(b * s, h_q + h_kv)](
+            _gemma4_mla_prep_fwd_kernel[(triton.cdiv(s, _PREP_BLOCK_S), h_q + h_kv, b)](
                 q_c,
                 k_c,
                 v_c,
@@ -5732,7 +5799,8 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
                 HALF_ROT=half_rot,
                 HALF_DIM=half_dim,
                 DIM=dim,
-                num_warps=2,
+                BLOCK_S=_PREP_BLOCK_S,
+                num_warps=4,
             )
             if is_varlen:
                 out_raw, lse_raw = _mla_forward_bshd(
@@ -5789,7 +5857,7 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
         v_perm = torch.empty((b, s, h_kv, dim), dtype=q_c.dtype, device=q_c.device)
         do_perm = torch.empty((b, s, h_q, dim), dtype=q_c.dtype, device=q_c.device)
         dpsum = torch.empty((b, s, h_q), dtype=torch.float32, device=q_c.device)
-        _gemma4_mla_prep_bwd_kernel[(b * s, h_q + h_kv)](
+        _gemma4_mla_prep_bwd_kernel[(triton.cdiv(s, _PREP_BLOCK_S), h_q + h_kv, b)](
             q_c,
             k_c,
             v_c,
@@ -5830,7 +5898,8 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
             HALF_ROT=half_rot,
             HALF_DIM=half_dim,
             DIM=dim,
-            num_warps=2,
+            BLOCK_S=_PREP_BLOCK_S,
+            num_warps=4,
         )
 
         if is_varlen:
@@ -5850,9 +5919,10 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
                 qe_in, ke_in, vp_in, dop_in, lse_in, dp_in, scale=ctx.scale, cu_seqlens=cu_c, shared_kv_hi=True
             ).view(b, s, h_q, dim)
             grad_q = torch.empty((b, h_q, s, dim), dtype=q_c.dtype, device=q_c.device) if needs_q else q_c
-            total_rows = b * s * h_q
+            num_s_tiles = triton.cdiv(s, _POST_Q_BLOCK_S)
+            num_tiles = b * h_q * num_s_tiles
             dev_idx = q_c.device.index if q_c.device.index is not None else torch.cuda.current_device()
-            num_ctas = min(total_rows, _sm_count(dev_idx) * _DW_CTAS_PER_SM)
+            num_ctas = min(num_tiles, _sm_count(dev_idx) * _DW_CTAS_PER_SM)
             dw_partial = torch.empty((num_ctas, dim), dtype=torch.float32, device=q_c.device) if needs_w else q_c
             _gemma4_mla_post_bwd_q_perm_kernel[(num_ctas,)](
                 q_c,
@@ -5860,7 +5930,8 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
                 dq_eff,
                 grad_q,
                 dw_partial,
-                total_rows,
+                num_tiles,
+                num_s_tiles,
                 s,
                 h_q,
                 q_c.stride(0),
@@ -5877,11 +5948,22 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
                 HALF_ROT=half_rot,
                 HALF_DIM=half_dim,
                 DIM=dim,
+                BLOCK_S=_POST_Q_BLOCK_S,
                 num_warps=4,
             )
             if needs_w:
                 grad_w = torch.empty((dim,), dtype=w_c.dtype, device=w_c.device)
-                _reduce_dw_deterministic_kernel[(1,)](dw_partial, grad_w, num_ctas, DIM=dim, num_warps=4)
+                _reduce_dw_deterministic_kernel[(dim // _REDUCE_DW_BLOCK_D,)](
+                    dw_partial,
+                    grad_w,
+                    num_ctas,
+                    HALF_ROT=half_rot,
+                    HALF_DIM=half_dim,
+                    DIM=dim,
+                    BLOCK_D=_REDUCE_DW_BLOCK_D,
+                    BLOCK_R=_REDUCE_DW_BLOCK_R,
+                    num_warps=2,
+                )
             if not needs_q:
                 grad_q = None
 
@@ -5895,7 +5977,7 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
             dv_p = dv_p.view(b, s, h_kv, dim)
             grad_k = torch.empty((b, h_kv, s, dim), dtype=q_c.dtype, device=q_c.device) if needs_k else q_c
             grad_v = torch.empty((b, h_kv, s, dim), dtype=q_c.dtype, device=q_c.device) if needs_v else q_c
-            _gemma4_mla_post_bwd_kv_perm_kernel[(b * s, h_kv)](
+            _gemma4_mla_post_bwd_kv_perm_kernel[(triton.cdiv(s, _POST_KV_BLOCK_S), h_kv, b)](
                 dk_r,
                 dv_p,
                 grad_k,
@@ -5918,7 +6000,8 @@ class _CuteD512Gemma4MLAAttention(torch.autograd.Function):
                 HALF_ROT=half_rot,
                 HALF_DIM=half_dim,
                 DIM=dim,
-                num_warps=2,
+                BLOCK_S=_POST_KV_BLOCK_S,
+                num_warps=4,
             )
             if not needs_k:
                 grad_k = None
