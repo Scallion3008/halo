@@ -103,7 +103,7 @@ Nothing beyond the libraries the Halo image already ships (QuACK, DeepEP).
 Measured only on 2x H200.
 
 The fused FFN rounds where the unfused path does, so the step-1 loss equals the base's at every point both sides fit
-but two, where it sits one fp32 ulp above it: 2k tokens, batch 1 and 4k tokens, batch 2.
+but two, where it sits one fp32 ulp from it (above at 2k tokens, batch 1; below at 4k tokens, batch 2).
 
 The V1 buffer is chosen only for a job that is one node-local 2-GPU EP group on a Hopper GPU with at least 96 SMs;
 every other shape keeps V2, which was not re-measured.
