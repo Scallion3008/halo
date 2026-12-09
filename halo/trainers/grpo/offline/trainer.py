@@ -22,6 +22,7 @@ import torch
 import torch.nn.functional as F
 from peft import PeftConfig
 from torch import nn
+from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import Dataset, IterableDataset
 from transformers import (
     BaseImageProcessor,
@@ -44,14 +45,22 @@ from halo.data.collators.offline_grpo import (
 )
 from halo.distributed.context_parallel.sequence_chunks import cp_chunk_bounds, cp_sum_rows
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.hardware import is_hopper_gpu
 from halo.kernels.log_softmax_warmup import warm_selective_log_softmax
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX, loss_token_counts_per_row
 from halo.model_loading.parallel.frozen_models import place_and_freeze
 from halo.model_loading.parallel.peft_setup import peft_bf16_autocast, prepare_policy_model
 from halo.model_loading.parallel.whole_model import resolve_trainer_model
+from halo.models.attention.selection import flash_kernel
 from halo.models.families.qwen3 import install_qwen3_qk_norm_rope
 from halo.models.introspection.context_window import is_bounded_length
 from halo.models.introspection.unwrapping import unwrap_framework_wrappers
+from halo.models.segment_markers import (
+    SegmentMarkers,
+    has_dense_packing_leak,
+    packing_isolation_is_measured,
+    segment_markers_for,
+)
 from halo.runtime.collectives import all_gather_cat
 from halo.runtime.ranks import is_global_main_process
 from halo.trainers.construction.training_args_overrides import keep_all_dataset_columns
@@ -80,6 +89,7 @@ from halo.trainers.grpo.offline.offline_rules import (
 )
 from halo.trainers.grpo.offline.pipeline_loss import OfflineGRPOPipelineMixin
 from halo.trainers.grpo.offline.reference import OfflineGRPOReferenceMixin
+from halo.trainers.grpo.packed_forward import build_packed_rows
 from halo.trainers.metrics.world_metrics import WorldMetrics
 
 logger = logging.getLogger(__name__)
@@ -436,11 +446,13 @@ class OfflineGRPOTrainer(
 
     @staticmethod
     def _has_hopper_fa3() -> bool:
-        if not torch.cuda.is_available():
+        if not (torch.cuda.is_available() and is_hopper_gpu()):
             return False
-        from halo.models.attention.selection import _flash_build_imports, is_hopper_gpu  # noqa: PLC0415
-
-        return is_hopper_gpu() and _flash_build_imports("flash_attention_3")
+        try:
+            flash_kernel("flash_attention_3")
+        except ImportError:
+            return False
+        return True
 
     @staticmethod
     def _is_sdpa_config(model: nn.Module) -> bool:
@@ -510,7 +522,11 @@ class OfflineGRPOTrainer(
         n_layers = len(layers)
 
         def _pre_hook(_mod, args, kwargs):
-            x = args[0] if args else (kwargs.get("input_ids") if kwargs.get("input_ids") is not None else kwargs.get("hidden_states"))
+            x = (
+                args[0]
+                if args
+                else (kwargs.get("input_ids") if kwargs.get("input_ids") is not None else kwargs.get("hidden_states"))
+            )
             if x is None or not torch.is_tensor(x) or not getattr(inner, "gradient_checkpointing", False):
                 return
             bsz, seqlen = (x.shape[0], x.shape[1]) if x.dim() >= 2 else (1, x.shape[0])
@@ -547,15 +563,9 @@ class OfflineGRPOTrainer(
             return False
         if not hasattr(unwrapped, "lm_head"):
             return False
-        from halo.models.segment_markers import has_dense_packing_leak, packing_isolation_is_measured  # noqa: PLC0415
-
         return packing_isolation_is_measured(cfg) and not has_dense_packing_leak(cfg)
 
     def _packed_full_logits_logps(self, unwrapped, input_ids, attention_mask, logits_to_keep):
-        from halo.models.segment_markers import SegmentMarkers, segment_markers_for  # noqa: PLC0415
-        from halo.trainers.grpo.logprob_scoring import _completion_window  # noqa: PLC0415
-        from halo.trainers.grpo.packed_forward import build_packed_rows  # noqa: PLC0415
-
         if self._sdpa_upgradable and self._hopper_fa3_available:
             self._set_attn_impl(unwrapped, "flash_attention_3")
         spans, n_comps = self._row_spans_for(attention_mask, logits_to_keep)
@@ -566,9 +576,10 @@ class OfflineGRPOTrainer(
         hidden = self._packed_hidden_state(unwrapped, rows)
         completion_ids = input_ids[:, -logits_to_keep:]
         targets = torch.cat([row_ids[:width] for row_ids, width in zip(completion_ids, widths, strict=True)])
-        logits = unwrapped.lm_head(hidden).unsqueeze(0)
+        logits = self._head_transform(unwrapped).project(unwrapped.lm_head, hidden).unsqueeze(0)
         logps = selective_log_softmax(logits, targets.unsqueeze(0)).squeeze(0)
-        return _completion_window(logps.split(widths), logits_to_keep)
+        padded = pad_sequence(logps.split(widths), batch_first=True)
+        return F.pad(padded, (0, logits_to_keep - padded.size(1)))
 
     def _get_per_token_logps(self, model, input_ids, attention_mask, logits_to_keep):
         if self._scores_full_logits:
