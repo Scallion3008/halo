@@ -594,9 +594,10 @@ class OfflineGRPOTrainer(
             ).logits
             logits = logits[:, :-1, :]  # (B, L-1, V)
 
-            # A fresh tensor: the sliced view's start and row stride follow the prompt and row lengths, and TRL's
-            # kernel compiles one more variant mid-run for each alignment and divisibility class they reach.
-            input_ids = input_ids[:, -logits_to_keep:].clone()
+            # A fresh tensor in its own layout: the sliced view's start and row stride follow the prompt and row
+            # lengths, and TRL's kernel compiles one more variant mid-run for each alignment and divisibility class
+            # they reach. A plain clone would keep the view's row stride.
+            input_ids = input_ids[:, -logits_to_keep:].clone(memory_format=torch.contiguous_format)
             logits = logits[:, -logits_to_keep:]
             selected_logps = selective_log_softmax(logits, input_ids)
         else:
