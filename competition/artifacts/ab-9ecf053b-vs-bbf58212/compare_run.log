@@ -1,0 +1,24 @@
+[compare] scratch root /tmp/halo-ar-work/ref-data (from --root)
+[compare] qwen3-4b-offline-grpo-1gpu: 12 measured launches and 4 discarded warm-up launches, each a model load and 100 steps. A launch an earlier run of the same base, head and kit finished is read back.
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /bucket/runs/full-20261209T141432Z/out/full/6144x1/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /bucket/runs/full-20261209T141432Z/out/full/6144x1/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /bucket/runs/full-20261209T141432Z/out/full/6144x1/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /bucket/runs/full-20261209T141432Z/out/full/6144x1/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /bucket/runs/full-20261209T141432Z/out/full/6144x1/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /bucket/runs/full-20261209T141432Z/out/full/6144x1/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 base in /bucket/runs/full-20261209T141432Z/out/full/6144x1/base-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 1 head in /bucket/runs/full-20261209T141432Z/out/full/6144x1/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /bucket/runs/full-20261209T141432Z/out/full/6144x8/warm-up-base
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /bucket/runs/full-20261209T141432Z/out/full/6144x8/warm-up-head
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /bucket/runs/full-20261209T141432Z/out/full/6144x8/head-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /bucket/runs/full-20261209T141432Z/out/full/6144x8/base-1
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /bucket/runs/full-20261209T141432Z/out/full/6144x8/base-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /bucket/runs/full-20261209T141432Z/out/full/6144x8/head-2
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 head in /bucket/runs/full-20261209T141432Z/out/full/6144x8/head-3
+[compare] qwen3-4b-offline-grpo-1gpu seq 6k, batch 8 base in /bucket/runs/full-20261209T141432Z/out/full/6144x8/base-3
+qwen3-4b-offline-grpo-1gpu: base bbf5821241d1, head 9ecf053b011e
+point                   base samples/s/GPU  head samples/s/GPU  speedup  base GiB  head GiB  checks
+seq 6k, batch 1                       3.13                11.6    3.717      31.5      31.5  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+seq 6k, batch 8                       10.6                41.6    3.931      31.6      46.0  finite_loss ok, batch_digests ok, step1_loss ok, loss_mean ok
+gain (geometric mean over 2 of 2 points): 3.823 (+282.3%, 2 points outside noise)
+[compare] wrote /bucket/runs/full-20261209T141432Z/out/full/result.json

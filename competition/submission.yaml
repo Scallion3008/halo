@@ -23,7 +23,7 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "opt-hf"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
@@ -31,15 +31,15 @@ track: ""
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Offline GRPO full fine-tune of Qwen3-4B: packed FA3 scoring, budgeted checkpointing, fused Q/K norm+RoPE and clip-norm kernels, no mid-run compiles"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Speeds up single-GPU offline GRPO full fine-tuning of Qwen/Qwen3-4B-Instruct-2507 (reference row qwen3-4b-offline-grpo-1gpu) on 1x H200. In OfflineGRPOTrainer: at batch > 1 the completion log-probs are scored on padding-free packed rows through FlashAttention-3 with the family's head transform, and batch 1 keeps SDPA; gradient checkpointing is switched off for as many decoder layers as a VRAM budget allows; LigerRMSNorm is replaced by torch's native rms_norm; the clip scale is applied inside the fused AdamWBF16 step instead of a separate sweep over the gradients. New kernels: one Triton launch per direction for Qwen3's Q/K RMSNorm plus RoPE (halo/kernels/qk_norm_rope.py) and one multi-tensor fp32 sum-of-squares launch for the clip norm (halo/kernels/squared_norm.py). TRL's selective_log_softmax kernel variants are compiled at load and the index it scores is a fresh contiguous tensor, so no step compiles a kernel mid-run. unwrap_framework_wrappers resolves a model's wrappers once instead of probing packages every step."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "bbf5821241d16218737b36fe9dba915892a99ee0"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -54,11 +54,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure qwen3-4b-offline-grpo-1gpu --point 6144x8"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/qwen3-4b-offline-grpo-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 2     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,30 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: samples per second per GPU, geometric mean over the reference row's points
+  unit: samples/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 5.76
+  value: 22.0
+  conditions: 'reference row qwen3-4b-offline-grpo-1gpu (scripts/benchmarks/reference/rows.yaml), 100 steps, one discarded
+    warm-up launch per side per point, 3 interleaved repeats per side, base bbf5821241d16218737b36fe9dba915892a99ee0, gain
+    3.8225 (+282.25%): the geometric mean of the speedups of the 2 points both sides fit, a point within noise counted as
+    1.0 (none). Not measured: none. Checks passed on every repeat: finite_loss, batch_digests, step1_loss, loss_mean. Peak
+    allocated GiB, base/head: seq 6k, batch 1 31.5/31.5; seq 6k, batch 8 31.6/46.0. Median seconds from launch to the end
+    of step 1, base/head: seq 6k, batch 1 61.8/60.9; seq 6k, batch 8 61.3/60.0. Median seconds from launch to the start of
+    the measured window, base/head: seq 6k, batch 1 65.6/61.3; seq 6k, batch 8 66.7/60.8. Step-1 gradient norm, the base''s
+    median and range and the head''s median, printed and not judged: seq 6k, batch 1 3.3 (3.3 to 3.3)/3.3; seq 6k, batch 8
+    1.4 (1.4 to 1.4)/1.4. The update record, printed and not judged: the fewest parameters an optimizer step ran over while
+    they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq 6k,
+    batch 1 398/398, as the first base repeat; seq 6k, batch 8 398/398, as the first base repeat.'
+  points:
+  - label: seq 6k, batch 1
+    baseline: 3.13
+    value: 11.6
+  - label: seq 6k, batch 8
+    baseline: 10.6
+    value: 41.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -89,12 +101,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: ""
+  category: "other"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "openbmb/UltraFeedback"
+  subset: "train"
+  dataset_reason: "The reference row qwen3-4b-offline-grpo-1gpu trains on grouped UltraFeedback rollouts with rewards, which FineWeb's raw text cannot supply."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -155,11 +167,19 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/ab-9ecf053b-vs-bbf58212/result.json"
+  - "competition/artifacts/ab-9ecf053b-vs-bbf58212/compare_run.log"
+  - "competition/artifacts/ab-9ecf053b-vs-bbf58212/compare_report.log"
+# paths with logs, traces or profiles
+agents:
+  - {name: "Antigravity", model: "gemini-3.5-pro"}
+  - {name: "Claude Code", model: "claude-fable-5-2"}
+  - {name: "Codex", model: "gpt-6.2-astra"}
+# coding agents used: - {name: "Claude Code", model: "..."}
+notes: "Measured at commit 9ecf053b011e809511dfa6a906e62f0e32e181de with compare.py run on Hugging Face Jobs, 1x H200; later commits change only competition/. The step-1 gradient norm at seq 6k, batch 8 is 1.3672 on the base and 1.3572 on the head: the fused Q/K kernel rounds to bf16 once after the rotation and the clip norm is summed in fp32."           # free form: anything else the judges should know
+limitations: "Peak allocated memory at seq 6k, batch 8 rises from 31.6 to 46.0 GiB, since checkpointing is off for the layers the VRAM budget covers; the budget assumes the process owns the GPU. Part of the batch-1 gain is one-time kernel compiles moved from the measured steps to load, which a long run would not notice. The budgeted checkpointing and the fused clip norm apply to single-process runs only; the Q/K kernel covers Qwen3. Measured on H200 only. ruff passes on the changed files; the CPU convention tests and the GPU kernel tests were not rerun in the Halo image on the final commit."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "Qwen/Qwen3-4B-Instruct-2507", reference_row: "qwen3-4b-offline-grpo-1gpu"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
