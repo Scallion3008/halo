@@ -12,8 +12,11 @@ import torch.nn.functional as F
 from halo.kernels import rmsnorm as rmsnorm_mod
 from halo.kernels.rmsnorm import (
     _FAST_2816_BWD_WAVES,
+    _FAST_2816_FWD_WAVES,
     _FAST_2816_TRIPLE_BWD_WAVES,
+    _FAST_2816_TRIPLE_FWD_WAVES,
     _bwd_progs_2816,
+    _fwd_progs_2816,
     fused_triple_rms_norm_with_skip,
 )
 
@@ -70,6 +73,9 @@ def test_bwd_progs_2816_scales_waves_by_row_count():
         assert _bwd_progs_2816(4096, 0, max_waves=_FAST_2816_BWD_WAVES) == 296
         assert _bwd_progs_2816(8192, 0, max_waves=_FAST_2816_BWD_WAVES) == 148 * _FAST_2816_BWD_WAVES
         assert _bwd_progs_2816(20480, 0, max_waves=_FAST_2816_TRIPLE_BWD_WAVES) == 148 * _FAST_2816_TRIPLE_BWD_WAVES
+        assert _fwd_progs_2816(64, 0, waves=_FAST_2816_FWD_WAVES) == 64
+        assert _fwd_progs_2816(8192, 0, waves=_FAST_2816_FWD_WAVES) == 148 * _FAST_2816_FWD_WAVES
+        assert _fwd_progs_2816(16384, 0, waves=_FAST_2816_TRIPLE_FWD_WAVES) == 148 * _FAST_2816_TRIPLE_FWD_WAVES
 
 
 if __name__ == "__main__":
