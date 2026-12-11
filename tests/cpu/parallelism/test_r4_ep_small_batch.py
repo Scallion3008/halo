@@ -27,20 +27,20 @@ class _StubEPLayer(moe_layer.EPMoELayerBase):
 def test_shared_overlap_min_tokens_env_and_gate():
     layer = _StubEPLayer(ep_size=2)
     small_cuda = SimpleNamespace(is_cuda=True, shape=(1, 1024, 2816), numel=lambda: 1024 * 2816)
-    mid_cuda = SimpleNamespace(is_cuda=True, shape=(1, 2048, 2816), numel=lambda: 2048 * 2816)
-    big_cuda = SimpleNamespace(is_cuda=True, shape=(1, 4096, 2816), numel=lambda: 4096 * 2816)
-    flat_small = SimpleNamespace(is_cuda=True, shape=(1024, 2816), numel=lambda: 1024 * 2816)
-    flat_big = SimpleNamespace(is_cuda=True, shape=(4096, 2816), numel=lambda: 4096 * 2816)
+    mid_cuda = SimpleNamespace(is_cuda=True, shape=(1, 4096, 2816), numel=lambda: 4096 * 2816)
+    big_cuda = SimpleNamespace(is_cuda=True, shape=(1, 8192, 2816), numel=lambda: 8192 * 2816)
+    flat_small = SimpleNamespace(is_cuda=True, shape=(4096, 2816), numel=lambda: 4096 * 2816)
+    flat_big = SimpleNamespace(is_cuda=True, shape=(8192, 2816), numel=lambda: 8192 * 2816)
 
     with env_pinned("HALO_EP_SHARED_OVERLAP", "1"), env_pinned("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", ""):
-        assert moe_layer.shared_overlap_min_tokens() == 4096
+        assert moe_layer.shared_overlap_min_tokens() == 8192
         assert layer.can_overlap_shared(small_cuda) is False
         assert layer.can_overlap_shared(mid_cuda) is False
         assert layer.can_overlap_shared(big_cuda) is True
         assert layer.can_overlap_shared(flat_small) is False
         assert layer.can_overlap_shared(flat_big) is True
 
-    with env_pinned("HALO_EP_SHARED_OVERLAP", "1"), env_pinned("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", "2048"):
+    with env_pinned("HALO_EP_SHARED_OVERLAP", "1"), env_pinned("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", "4096"):
         assert layer.can_overlap_shared(small_cuda) is False
         assert layer.can_overlap_shared(mid_cuda) is True
         assert layer.can_overlap_shared(big_cuda) is True

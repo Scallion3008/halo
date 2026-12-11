@@ -35,9 +35,9 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 
 
 # Default minimum tokens per rank to launch the sibling dense/shared MLP on a side stream. Below this floor,
-# stream/event + eager-backward Python overhead exceeds the DeepEP time hidden (nsys 2x B300 1024x1: 14-19 ms
-# overhead vs 0.95 ms hidden).
-_DEFAULT_SHARED_OVERLAP_MIN_TOKENS = 4096
+# stream/event + eager-backward Python overhead exceeds the DeepEP time hidden (nsys 2x B300 4096x1: 194x
+# wait_stream + 60x nested run_backward = ~15 ms CPU overhead vs ~4-6 ms DeepEP hidden).
+_DEFAULT_SHARED_OVERLAP_MIN_TOKENS = 8192
 
 
 def shared_overlap_enabled() -> bool:
