@@ -15,7 +15,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import env_flag
-from halo.models.gradient_checkpointing import in_backward_pass
+
+
+def _in_backward_pass() -> bool:
+    """Whether a forward call is executing inside an autograd backward (e.g., checkpoint recompute)."""
+    return torch._C._current_graph_task_id() != -1
 
 # Above this token count, individual linear GEMMs already saturate Blackwell SMs, so paying a runtime
 # ``torch.cat`` only pays off when amortized across recompute-forward + dx + dw (i.e. with grad enabled)
@@ -124,7 +128,7 @@ def joint_linear(x: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
     """
     if len(weights) < 2:
         raise ValueError(f"joint_linear requires at least two weight tensors, got {len(weights)}")
-    if not torch.is_grad_enabled() or in_backward_pass():
+    if not torch.is_grad_enabled() or _in_backward_pass():
         return F.linear(x, torch.cat(weights, dim=0))
     return _JointLinear.apply(x, *weights)
 
