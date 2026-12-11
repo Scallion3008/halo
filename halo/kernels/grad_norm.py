@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import array
 import functools
-from collections import defaultdict, deque
+from collections import deque
 from collections.abc import Sequence
 
 import torch
@@ -22,7 +22,40 @@ _MAX_CTAS = 4096
 _FLUSH_INTERVAL = 64
 _MIN_SLOT_ELEMS = 1024
 _MAX_STAGING_BYTES = 2 * 1024 * 1024
+_INT32_MAX = 0x7FFFFFFF
 _SUPPORTED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
+
+_get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
+_norm_kernel_cache: dict[tuple, tuple] = {}
+_reduce_kernel_cache: dict[tuple, tuple] = {}
+_table_scratch: dict[tuple[int, int], torch.Tensor] = {}
+_partials_scratch: dict[tuple[int, int], torch.Tensor] = {}
+
+
+def _cuda_stream_ptr(device: torch.device, dev_idx: int) -> int:
+    if _get_raw_stream is not None:
+        return _get_raw_stream(dev_idx)
+    return torch.cuda.current_stream(device).cuda_stream
+
+
+def _lookup_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple) -> tuple | None:
+    entry = cache.get(key)
+    if entry is not None:
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None and dev_entry[0] is entry[0] and dev_entry[0]:
+                return entry
+    return None
+
+
+def _store_compiled(kernel, dev_idx: int, cache: dict[tuple, tuple], key: tuple, ck) -> None:
+    if hasattr(ck, "run") and hasattr(ck, "function") and hasattr(ck, "packed_metadata"):
+        dev_caches = getattr(kernel, "device_caches", None)
+        if dev_caches is not None:
+            dev_entry = dev_caches.get(dev_idx)
+            if dev_entry is not None:
+                cache[key] = (dev_entry[0], ck.run, ck.function, ck.packed_metadata)
 
 
 class _StagingSlot:
@@ -40,7 +73,7 @@ class _StagingPool:
     """Per-device FIFO pool of pinned int64 metadata tables for single-copy async H2D staging."""
 
     def __init__(self) -> None:
-        self._slots: dict[tuple[torch.device, int], deque[_StagingSlot]] = {}
+        self._slots: dict[tuple[int, int], deque[_StagingSlot]] = {}
 
     def stage(
         self,
@@ -48,12 +81,14 @@ class _StagingPool:
         numels: array.array,
         prefix_tiles: array.array,
         device: torch.device,
+        dev_idx: int,
+        stream_ptr: int,
     ) -> torch.Tensor:
         count = len(offsets)
         total_i64 = 3 * count + 1
         capacity = max(_MIN_SLOT_ELEMS, 1 << (total_i64 - 1).bit_length())
         slot_bytes = capacity * 8
-        key = (device, capacity)
+        key = (dev_idx, capacity)
         pool = self._slots.get(key)
         if pool is None:
             pool = deque()
@@ -65,7 +100,13 @@ class _StagingPool:
         elif len(pool) < max(1, _MAX_STAGING_BYTES // slot_bytes):
             slot = _StagingSlot(capacity)
 
-        dev_table = torch.empty(total_i64, dtype=torch.int64, device=device)
+        scratch_key = (dev_idx, stream_ptr)
+        dev_buf = _table_scratch.get(scratch_key)
+        if dev_buf is None or dev_buf.numel() < total_i64:
+            dev_buf = torch.empty(capacity, dtype=torch.int64, device=device)
+            _table_scratch[scratch_key] = dev_buf
+        dev_table = dev_buf[:total_i64]
+
         if slot is not None:
             mv = slot.host_mv
             mv[0:count] = offsets
@@ -96,9 +137,7 @@ def _max_ctas_for_device(device_index: int) -> int:
 @triton.jit(do_not_specialize=["num_tensors", "total_tiles", "num_ctas"])
 def _multi_tensor_l2_norm_sq_kernel(
     base_ptr,
-    offsets_ptr,
-    numels_ptr,
-    prefix_tiles_ptr,
+    table_ptr,
     partials_ptr,
     num_tensors,
     total_tiles,
@@ -118,6 +157,11 @@ def _multi_tensor_l2_norm_sq_kernel(
     if tile_start >= tile_end:
         tl.store(partials_ptr + pid, 0.0)
         return
+
+    num_tensors_i64 = num_tensors.to(tl.int64)
+    offsets_ptr = table_ptr
+    numels_ptr = table_ptr + num_tensors_i64
+    prefix_tiles_ptr = table_ptr + 2 * num_tensors_i64
 
     # Binary search prefix_tiles[0..num_tensors] for the tensor owning tile_start.
     lo = 0
@@ -191,47 +235,111 @@ def _reduce_partials_kernel(partials_ptr, out_ptr, n, BLOCK_N: tl.constexpr):
     tl.store(out_ptr, tl.sum(val, axis=0))
 
 
-def _fused_group_l2_norm_sq(group: Sequence[torch.Tensor]) -> torch.Tensor:
+def _fused_group_l2_norm_sq(
+    base: torch.Tensor,
+    ptrs: list[int],
+    numels_list: list[int],
+    dev_idx: int,
+) -> torch.Tensor:
     """Summed squared L2 norm of non-empty, contiguous, 16-byte-aligned CUDA tensors sharing device and dtype."""
-    count = len(group)
-    base = group[0]
+    count = len(ptrs)
     device = base.device
-    base_addr = base.data_ptr()
+    base_addr = ptrs[0]
     elem_size = base.element_size()
 
     offsets = array.array("q")
-    numels = array.array("q")
+    numels = array.array("q", numels_list)
     prefix_tiles = array.array("q", (0,))
     total_tiles = 0
-    for tensor in group:
-        n = tensor.numel()
-        offsets.append((tensor.data_ptr() - base_addr) // elem_size)
-        numels.append(n)
-        total_tiles += (n + _BLOCK_SIZE - 1) // _BLOCK_SIZE
-        prefix_tiles.append(total_tiles)
+    if elem_size == 2:
+        for ptr, n in zip(ptrs, numels_list, strict=True):
+            offsets.append((ptr - base_addr) >> 1)
+            total_tiles += (n + _BLOCK_SIZE - 1) >> 10
+            prefix_tiles.append(total_tiles)
+    elif elem_size == 4:
+        for ptr, n in zip(ptrs, numels_list, strict=True):
+            offsets.append((ptr - base_addr) >> 2)
+            total_tiles += (n + _BLOCK_SIZE - 1) >> 10
+            prefix_tiles.append(total_tiles)
+    else:
+        for ptr, n in zip(ptrs, numels_list, strict=True):
+            offsets.append((ptr - base_addr) // elem_size)
+            total_tiles += (n + _BLOCK_SIZE - 1) // _BLOCK_SIZE
+            prefix_tiles.append(total_tiles)
 
-    dev_table = _staging_pool.stage(offsets, numels, prefix_tiles, device)
-    dev_index = 0 if device.index is None else device.index
-    num_ctas = min(total_tiles, _max_ctas_for_device(dev_index))
-    partials = torch.empty(num_ctas, dtype=torch.float32, device=device)
-
-    _multi_tensor_l2_norm_sq_kernel[(num_ctas,)](
-        base,
-        dev_table,
-        dev_table[count:],
-        dev_table[2 * count :],
-        partials,
-        count,
-        total_tiles,
-        num_ctas,
-        ALIGN_ELEMS=_ALIGN_BYTES // elem_size,
-        BLOCK_SIZE=_BLOCK_SIZE,
-        FLUSH_INTERVAL=_FLUSH_INTERVAL,
-        num_warps=_NUM_WARPS,
-    )
-    if num_ctas == 1:
-        return partials.squeeze(0)
+    stream_ptr = _cuda_stream_ptr(device, dev_idx)
+    dev_table = _staging_pool.stage(offsets, numels, prefix_tiles, device, dev_idx, stream_ptr)
+    max_ctas = _max_ctas_for_device(dev_idx)
+    num_ctas = min(total_tiles, max_ctas)
     out = torch.empty((), dtype=torch.float32, device=device)
+
+    if num_ctas == 1:
+        partials = out
+    else:
+        scratch_key = (dev_idx, stream_ptr)
+        partials = _partials_scratch.get(scratch_key)
+        if partials is None or partials.numel() < max_ctas:
+            partials = torch.empty(max_ctas, dtype=torch.float32, device=device)
+            _partials_scratch[scratch_key] = partials
+
+    can_direct = (
+        count <= _INT32_MAX
+        and total_tiles <= _INT32_MAX
+        and num_ctas <= _INT32_MAX
+        and not torch.compiler.is_compiling()
+    )
+    if can_direct:
+        key = (dev_idx, base.dtype)
+        entry = _lookup_compiled(_multi_tensor_l2_norm_sq_kernel, dev_idx, _norm_kernel_cache, key)
+        if entry is not None:
+            entry[1](
+                num_ctas, 1, 1, stream_ptr, entry[2], entry[3], None, None, None,
+                base, dev_table, partials, count, total_tiles, num_ctas,
+            )  # fmt: skip
+        else:
+            ck = _multi_tensor_l2_norm_sq_kernel[(num_ctas,)](
+                base,
+                dev_table,
+                partials,
+                count,
+                total_tiles,
+                num_ctas,
+                ALIGN_ELEMS=_ALIGN_BYTES // elem_size,
+                BLOCK_SIZE=_BLOCK_SIZE,
+                FLUSH_INTERVAL=_FLUSH_INTERVAL,
+                num_warps=_NUM_WARPS,
+            )
+            _store_compiled(_multi_tensor_l2_norm_sq_kernel, dev_idx, _norm_kernel_cache, key, ck)
+    else:
+        _multi_tensor_l2_norm_sq_kernel[(num_ctas,)](
+            base,
+            dev_table,
+            partials,
+            count,
+            total_tiles,
+            num_ctas,
+            ALIGN_ELEMS=_ALIGN_BYTES // elem_size,
+            BLOCK_SIZE=_BLOCK_SIZE,
+            FLUSH_INTERVAL=_FLUSH_INTERVAL,
+            num_warps=_NUM_WARPS,
+        )
+
+    if num_ctas == 1:
+        return out
+
+    if can_direct:
+        r_key = (dev_idx,)
+        r_entry = _lookup_compiled(_reduce_partials_kernel, dev_idx, _reduce_kernel_cache, r_key)
+        if r_entry is not None:
+            r_entry[1](
+                1, 1, 1, stream_ptr, r_entry[2], r_entry[3], None, None, None,
+                partials, out, num_ctas,
+            )  # fmt: skip
+            return out
+        ck_r = _reduce_partials_kernel[(1,)](partials, out, num_ctas, BLOCK_N=_MAX_CTAS, num_warps=4)
+        _store_compiled(_reduce_partials_kernel, dev_idx, _reduce_kernel_cache, r_key, ck_r)
+        return out
+
     _reduce_partials_kernel[(1,)](partials, out, num_ctas, BLOCK_N=_MAX_CTAS, num_warps=4)
     return out
 
@@ -241,28 +349,99 @@ def multi_tensor_l2_norm_sq(shards: Sequence[torch.Tensor], *, device: torch.dev
     if not shards:
         return torch.zeros((), device=device, dtype=torch.float32)
 
-    cuda_groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = defaultdict(list)
-    fallback: list[torch.Tensor] = []
+    # Single-pass fast path for homogeneous aligned CUDA shards (avoids per-shard torch.device allocs and double pass).
+    first = shards[0]
+    first_dev = first.get_device()
+    first_dt = first.dtype
+    if first_dev >= 0 and first_dt in _SUPPORTED_DTYPES:
+        fast_base: torch.Tensor | None = None
+        fast_ptrs: list[int] = []
+        fast_numels: list[int] = []
+        extra_groups: dict[tuple[int, torch.dtype], tuple[torch.Tensor, list[int], list[int]]] | None = None
+        fallback: list[torch.Tensor] | None = None
+
+        for shard in shards:
+            n = shard.numel()
+            if n == 0:
+                continue
+            s_dev = shard.get_device()
+            s_dt = shard.dtype
+            if (
+                s_dev == first_dev
+                and s_dt is first_dt
+                and shard.is_contiguous()
+                and ((ptr := shard.data_ptr()) & _ALIGN_MASK) == 0
+            ):
+                if fast_base is None:
+                    fast_base = shard
+                fast_ptrs.append(ptr)
+                fast_numels.append(n)
+            elif s_dev >= 0 and s_dt in _SUPPORTED_DTYPES and shard.is_contiguous() and ((ptr := shard.data_ptr()) & _ALIGN_MASK) == 0:
+                if extra_groups is None:
+                    extra_groups = {}
+                key = (s_dev, s_dt)
+                entry = extra_groups.get(key)
+                if entry is None:
+                    extra_groups[key] = (shard, [ptr], [n])
+                else:
+                    entry[1].append(ptr)
+                    entry[2].append(n)
+            else:
+                if fallback is None:
+                    fallback = []
+                fallback.append(shard)
+
+        if fast_base is not None and extra_groups is None and fallback is None:
+            total = _fused_group_l2_norm_sq(fast_base, fast_ptrs, fast_numels, first_dev)
+            return total if total.device == device else total.to(device)
+
+        terms: list[torch.Tensor] = []
+        if fast_base is not None:
+            terms.append(_fused_group_l2_norm_sq(fast_base, fast_ptrs, fast_numels, first_dev))
+        if extra_groups is not None:
+            for (g_dev, _), (g_base, g_ptrs, g_numels) in extra_groups.items():
+                terms.append(_fused_group_l2_norm_sq(g_base, g_ptrs, g_numels, g_dev))
+        if fallback is not None:
+            norms = torch._foreach_norm(fallback, dtype=torch.float32)
+            terms.append(torch.linalg.vector_norm(torch.stack(norms)).pow(2))
+        if not terms:
+            return torch.zeros((), device=device, dtype=torch.float32)
+        total = terms[0].to(device)
+        for term in terms[1:]:
+            total = total + term.to(device)
+        return total
+
+    cuda_groups: dict[tuple[int, torch.dtype], tuple[torch.Tensor, list[int], list[int]]] = {}
+    fallback_list: list[torch.Tensor] = []
 
     for shard in shards:
-        if shard.numel() == 0:
+        n = shard.numel()
+        if n == 0:
             continue
+        s_dev = shard.get_device()
+        s_dt = shard.dtype
         if (
-            shard.is_cuda
-            and shard.dtype in _SUPPORTED_DTYPES
+            s_dev >= 0
+            and s_dt in _SUPPORTED_DTYPES
             and shard.is_contiguous()
-            and (shard.data_ptr() & _ALIGN_MASK) == 0
+            and ((ptr := shard.data_ptr()) & _ALIGN_MASK) == 0
         ):
-            cuda_groups[(shard.device, shard.dtype)].append(shard)
+            key = (s_dev, s_dt)
+            entry = cuda_groups.get(key)
+            if entry is None:
+                cuda_groups[key] = (shard, [ptr], [n])
+            else:
+                entry[1].append(ptr)
+                entry[2].append(n)
         else:
-            fallback.append(shard)
+            fallback_list.append(shard)
 
-    if not cuda_groups and not fallback:
+    if not cuda_groups and not fallback_list:
         return torch.zeros((), device=device, dtype=torch.float32)
 
-    terms: list[torch.Tensor] = [_fused_group_l2_norm_sq(group) for group in cuda_groups.values()]
-    if fallback:
-        norms = torch._foreach_norm(fallback, dtype=torch.float32)
+    terms = [_fused_group_l2_norm_sq(g_base, g_ptrs, g_numels, g_dev) for (g_dev, _), (g_base, g_ptrs, g_numels) in cuda_groups.items()]
+    if fallback_list:
+        norms = torch._foreach_norm(fallback_list, dtype=torch.float32)
         terms.append(torch.linalg.vector_norm(torch.stack(norms)).pow(2))
 
     total = terms[0].to(device)

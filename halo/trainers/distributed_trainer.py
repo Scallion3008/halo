@@ -2,6 +2,7 @@
 module."""
 
 import logging
+import weakref
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -307,6 +308,7 @@ class DistributedTrainerMixin(
         self._window_modules = []
         self._window_end_armed = True
         self._train_mode_verified_model = None
+        self._fast_zero_grad_model = None
         self._warned_empty_labels = False
         self._memory_margin_checked = False
 
@@ -541,6 +543,8 @@ class DistributedTrainerMixin(
         self._parameter_walk_memos = {}
         self._top_level_of = (None, None)
         self._train_mode_verified_model = None
+        self._fast_zero_grad_model = None
+        self._zero_grad_params_token = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         gc_kwargs = getattr(self.args, "gradient_checkpointing_kwargs", None) or {}
@@ -655,9 +659,44 @@ class DistributedTrainerMixin(
             return True
         return False
 
+    def _install_fast_zero_grad(self, model: nn.Module) -> None:
+        """HF's training loop calls ``model.zero_grad()`` right after ``optimizer.step()``, walking ``named_modules()``
+        on every step (~1,200 submodules / ~3.5 ms on large composites). Consume the one-shot validated parameter list
+        that ``_clip_grad_norm`` just built on the same step instead; any other call runs stock ``nn.Module.zero_grad``."""
+        if (
+            getattr(self, "_fast_zero_grad_model", None) is model
+            or type(model).zero_grad is not nn.Module.zero_grad
+            or "zero_grad" in vars(model)
+        ):
+            return
+        trainer_ref = weakref.ref(self)
+        model_ref = weakref.ref(model)
+
+        def _fast_zero_grad(set_to_none: bool = True) -> None:
+            m = model_ref()
+            if m is None:
+                return
+            if set_to_none:
+                trainer = trainer_ref()
+                token = getattr(trainer, "_zero_grad_params_token", None) if trainer is not None else None
+                if token is not None:
+                    trainer._zero_grad_params_token = None
+                    t_model, t_step, t_params = token
+                    state = getattr(trainer, "state", None)
+                    if t_model is m and state is not None and t_step == state.global_step:
+                        for p in t_params:
+                            if p.grad is not None:
+                                p.grad = None
+                        return
+            nn.Module.zero_grad(m, set_to_none=set_to_none)
+
+        model.__dict__["zero_grad"] = _fast_zero_grad
+        self._fast_zero_grad_model = model
+
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
         step's last backward is done, which frees the DeepEP buffers its grows retired."""
+        self._install_fast_zero_grad(model)
         self._accumulate_unmasked_output_tokens(self._extract_output_token_count(inputs))
         self._accumulate_attention_flops(inputs)
         if self._pp_runner is not None:

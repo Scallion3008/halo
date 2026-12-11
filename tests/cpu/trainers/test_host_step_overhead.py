@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn as nn
 
+from halo.distributed.fsdp import _cast_value_if_needed
 from halo.model_loading.liger import cross_entropy
 from halo.model_loading.liger.cross_entropy import (
     _cached_cache_name,
@@ -183,6 +184,73 @@ def test_optimizer_param_ids_cache_invalidates_on_group_mutation():
     assert host._grad_scale_deferring_optimizer([p1, p2]) is host.optimizer
     p3.grad = torch.ones(2)
     assert host._grad_scale_deferring_optimizer([p1, p2]) is None
+
+
+def test_fast_zero_grad_consumes_one_shot_validated_clip_params():
+    class _BaseTrainer:
+        def training_step(self, model, inputs, num_items_in_batch=None):
+            return torch.tensor(1.0)
+
+    class _TestTrainer(DistributedTrainerMixin, _BaseTrainer):
+        pass
+
+    trainer = object.__new__(_TestTrainer)
+    trainer._pp_runner = None
+    trainer._attention_work_bound = True
+    trainer._attention_layout = None
+    trainer._memory_margin_checked = True
+    trainer._window_modules = []
+    trainer._window_end_armed = True
+    trainer._train_mode_verified_model = None
+    trainer._fast_zero_grad_model = None
+    trainer.args = SimpleNamespace(max_grad_norm=1.0, fp16=False)
+    trainer.state = SimpleNamespace(global_step=3)
+    trainer.accelerator = SimpleNamespace(
+        sync_gradients=False,
+        clip_grad_norm_=lambda params, max_norm, norm_type=2: torch.tensor(1.0),
+    )
+
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
+    trainer.training_step(model, {})
+
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    trainer._clip_grad_norm(model)
+
+    with patch.object(nn.Module, "named_modules", side_effect=AssertionError("zero_grad walked named_modules")):
+        model.zero_grad()
+    assert all(p.grad is None for p in model.parameters())
+
+    # Second call without a fresh _clip_grad_norm token falls back to stock nn.Module.zero_grad.
+    for p in model.parameters():
+        p.grad = torch.ones_like(p)
+    model.zero_grad()
+    assert all(p.grad is None for p in model.parameters())
+
+
+def test_cast_value_if_needed_avoids_allocations_and_preserves_custom_objects():
+    class _OpaqueMask:
+        pass
+
+    mask = _OpaqueMask()
+    bf16_t = torch.zeros(2, 4, dtype=torch.bfloat16)
+    int_t = torch.arange(4, dtype=torch.long)
+    args = (bf16_t,)
+    kwargs = {"attention_mask": mask, "position_ids": int_t, "position_embeddings": (bf16_t, bf16_t)}
+
+    # Already-bf16 / non-floating / opaque containers return exact original objects.
+    assert _cast_value_if_needed(torch.bfloat16, args) is args
+    assert _cast_value_if_needed(torch.bfloat16, kwargs) is kwargs
+
+    # Floating fp32 tensor inside nested tuple/dict is cast to target dtype without mutating input.
+    fp32_t = torch.ones(2, 4, dtype=torch.float32)
+    mixed_kwargs = {"attention_mask": mask, "position_embeddings": (fp32_t, bf16_t)}
+    casted = _cast_value_if_needed(torch.bfloat16, mixed_kwargs)
+    assert casted is not mixed_kwargs
+    assert casted["attention_mask"] is mask
+    assert casted["position_embeddings"][0].dtype is torch.bfloat16
+    assert casted["position_embeddings"][1] is bf16_t
+    assert mixed_kwargs["position_embeddings"][0].dtype is torch.float32
 
 
 if __name__ == "__main__":
