@@ -147,6 +147,9 @@ def test_gemma4_attention_patch_is_idempotent_and_matches_upstream_on_cpu():
     cfg._attn_implementation = "eager"
     prev_router = modeling_gemma4.Gemma4TextRouter.forward
     prev_attn = modeling_gemma4.Gemma4TextAttention.forward
+    prev_mlp_cls = modeling_gemma4.Gemma4TextMLP
+    prev_mlp_fwd = modeling_gemma4.Gemma4TextMLP.forward
+    prev_model = modeling_gemma4.Gemma4Model.forward
     try:
         patch_layer_forward(modeling_gemma4.Gemma4TextAttention, gemma4_family.UPSTREAM_ATTENTION_FORWARD)
         torch.manual_seed(11)
@@ -172,6 +175,9 @@ def test_gemma4_attention_patch_is_idempotent_and_matches_upstream_on_cpu():
     finally:
         patch_layer_forward(modeling_gemma4.Gemma4TextRouter, prev_router)
         patch_layer_forward(modeling_gemma4.Gemma4TextAttention, prev_attn)
+        modeling_gemma4.Gemma4TextMLP = prev_mlp_cls
+        patch_layer_forward(prev_mlp_cls, prev_mlp_fwd)
+        patch_layer_forward(modeling_gemma4.Gemma4Model, prev_model)
 
 
 def test_router_scale_fusion_formula_matches_unfused_in_fp32():
