@@ -14,6 +14,8 @@ import torch
 import torch.nn as nn
 from trl import SFTTrainer
 
+from halo.callbacks.efficiency import EfficiencyCallback
+from halo.distributed.parallelism_config import ParallelismConfig
 from halo.optimizers.step_skip import DeviceStepSkipMixin
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.loop.step_guard import NonFiniteStepGuardMixin
@@ -258,6 +260,73 @@ def test_unbound_drain_token_counts_accepts_simple_namespace(monkeypatch):
     assert host.state.num_input_tokens_seen == 20
     assert host.state.total_flos == pytest.approx(200.0)
     assert host._cumulative_unmasked_output_tokens == 10
+
+
+def test_efficiency_on_step_end_coalesces_drain_step_work_into_sft_log(monkeypatch):
+    all_reduces: list[int] = []
+    tolist_calls = 0
+    real_tolist = torch.Tensor.tolist
+
+    def spy_tolist(self):
+        nonlocal tolist_calls
+        tolist_calls += 1
+        return real_tolist(self)
+
+    def fake_all_reduce(tensor, op=None, group=None):
+        all_reduces.append(tensor.numel())
+        tensor.mul_(2.0)
+
+    monkeypatch.setattr(world_metrics, "is_multi_rank_run", lambda: True)
+    monkeypatch.setattr(world_metrics, "collective_device", lambda _group=None: torch.device("cpu"))
+    monkeypatch.setattr(world_metrics.dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(token_metrics, "get_global_world_size", lambda: 2)
+    monkeypatch.setattr(torch.Tensor, "tolist", spy_tolist)
+
+    host = object.__new__(DistributedSFTTrainer)
+    host._pp_runner = None
+    host._ep_config = None
+    host._ep_layers = lambda: []
+    host.model = SimpleNamespace(training=True)
+    host.args = SimpleNamespace(
+        include_num_input_tokens_seen="all",
+        per_device_train_batch_size=1,
+        gradient_accumulation_steps=1,
+        logging_steps=1,
+    )
+    host.state = SimpleNamespace(global_step=3, num_input_tokens_seen=100, total_flos=0.0)
+    host.current_flos = 100.0
+    host._unsummed_input_tokens = torch.tensor(32)
+    host._local_unmasked_token_accum = torch.tensor(16)
+    host._local_attention_work_accum = torch.tensor([1234.0, 4.0], dtype=torch.float64)
+    host._data_wait_seconds = 1.5
+    host._total_train_tokens = 0
+    host._metrics = {"train": defaultdict(list), "eval": defaultdict(list)}
+    host._loss_metrics = {"train": WorldMetrics(), "eval": WorldMetrics()}
+    host.parallelism_config = ParallelismConfig(world_size=2, gpus_per_node=2)
+    host._loss_metrics["train"]._layouts[None] = (("attended_tokens", "sum"), ("mean_token_accuracy", "fraction"))
+    host._loss_metrics["train"].fraction("mean_token_accuracy", torch.tensor(12), torch.tensor(16))
+    host._loss_metrics["train"].sum("attended_tokens", torch.tensor(32))
+
+    cb = EfficiencyCallback(host.parallelism_config, n_warmup_steps=0)
+    cb.training_args = host.args
+    cb.bind_attention_work_source(host)
+    cb._run.step_start_tokens_seen = 100
+    control = SimpleNamespace(should_log=True)
+
+    cb.on_step_begin(host.args, host.state, control)
+    cb.on_step_end(host.args, host.state, control)
+    assert all_reduces == [] and tolist_calls == 0, "logged step should defer drain_step_work to log()"
+
+    logs: dict = {}
+    with patch.object(SFTTrainer, "log", lambda _self, payload, _start_time=None: logs.update(payload)):
+        host.log(logs)
+    cb.on_log(host.args, host.state, control, logs)
+
+    assert len(all_reduces) == 1, f"expected 1 coalesced all_reduce across drain_step_work + log, got {all_reduces}"
+    assert tolist_calls == 1, f"expected 1 host readback across drain_step_work + log, got {tolist_calls}"
+    assert host.state.num_input_tokens_seen == 164
+    assert cb.data_wait.step_data_wait_seconds == pytest.approx(1.5)
+    assert cb._run.step_start_tokens_seen == 164
 
 
 if __name__ == "__main__":

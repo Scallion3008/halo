@@ -224,25 +224,31 @@ def _all_reduce_columns(
     extra_sums: Sequence[Count] = (),
 ) -> tuple[list[float], list[float], list[float], list[float]]:
     """COLLECTIVE over ``group``: ``header``, the summed columns and ``extra_sums`` in one float64 SUM all-reduce, the
-    max-folded ones in one MAX all-reduce, read back in one host sync."""
+    max-folded ones in one MAX all-reduce, read back in one host sync. Rank-local values attached to ``extra_sums``
+    (via a ``local_values`` attribute) ride the same host readback without entering any collective."""
+    local_values = getattr(extra_sums, "local_values", ())
     sums, maxes = rank_fold.columns(layout)
-    if not (header or sums or extra_sums or maxes):
+    if not (header or sums or extra_sums or maxes or local_values):
         return [], [], [], []
     columns = _column(
-        [*header, *sums, *extra_sums, *maxes],
-        rank_fold.device or _home_device(extra_sums) or collective_device(group),
+        [*header, *sums, *extra_sums, *maxes, *local_values],
+        rank_fold.device or _home_device(extra_sums) or _home_device(local_values) or collective_device(group),
     )
     summed = len(header) + len(sums) + len(extra_sums)
+    maxed_end = summed + len(maxes)
     if is_multi_rank_run():
         columns = columns.to(collective_device(group))
         if summed:
             dist.all_reduce(columns[:summed], group=group)
         if maxes:
-            dist.all_reduce(columns[summed:], op=dist.ReduceOp.MAX, group=group)
+            dist.all_reduce(columns[summed:maxed_end], op=dist.ReduceOp.MAX, group=group)
     reduced = columns.tolist()
     header_end = len(header)
     sums_end = header_end + len(sums)
-    return reduced[:header_end], reduced[header_end:sums_end], reduced[sums_end:summed], reduced[summed:]
+    extras = reduced[sums_end:summed]
+    if local_values:
+        extras = [*extras, *reduced[maxed_end:]]
+    return reduced[:header_end], reduced[header_end:sums_end], extras, reduced[summed:maxed_end]
 
 
 def _decoded(
@@ -335,8 +341,11 @@ def _world_states(
 
 def world_sums(values: Sequence[Count], *, local_values: Sequence[Count] = ()) -> list[float]:
     """COLLECTIVE. One all-reduce read back once; every rank sends the same count, zeros with nothing to report.
-    ``local_values`` ride the same host readback without entering the all-reduce. For a counter kept across steps,
-    read where TRL's ``log`` would report one rank's."""
+    ``local_values`` (or values attached via ``values.local_values``) ride the same host readback without entering the
+    all-reduce. For a counter kept across steps, read where TRL's ``log`` would report one rank's."""
+    attached_local = getattr(values, "local_values", ())
+    if attached_local:
+        local_values = (*attached_local, *local_values) if local_values else attached_local
     all_values = [*values, *local_values]
     if not all_values:
         return []

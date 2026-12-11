@@ -52,14 +52,35 @@ def count_attended_tokens(inputs: Mapping[str, torch.Tensor | Any]) -> torch.Ten
     return total
 
 
+class _CoalescedLogCounts(list):
+    """Summed log-step counts carrying optional rank-local values that ride the same host readback."""
+
+    __slots__ = ("local_values",)
+
+    def __init__(self, values: list, *, local_values: tuple = ()):
+        super().__init__(values)
+        self.local_values = local_values
+
+
 def pending_token_counts(trainer) -> list:
-    """This rank's un-reduced ``[input_tokens, output_tokens, flos]`` for a log-step collective."""
+    """This rank's un-reduced ``[input_tokens, output_tokens, flos]`` for a log-step collective, plus ``[data_wait]``
+    and rank-local ``(attention_flops, documents)`` when :meth:`TokenMetricsMixin.arm_deferred_step_work` coalesced
+    the step's work drain into this log."""
     accum = getattr(trainer, "_local_unmasked_token_accum", None)
-    return [trainer._unsummed_input_tokens, 0 if accum is None else accum, trainer.current_flos]
+    base = [trainer._unsummed_input_tokens, 0 if accum is None else accum, trainer.current_flos]
+    if getattr(trainer, "_defer_step_work_to_log", False):
+        wait_seconds = getattr(trainer, "_data_wait_seconds", 0.0)
+        attn = getattr(trainer, "_local_attention_work_accum", None)
+        local_values = (attn[0], attn[1]) if attn is not None else ()
+        return _CoalescedLogCounts([*base, wait_seconds], local_values=local_values)
+    return base
 
 
-def apply_drained_token_counts(trainer, input_tokens: float, output_tokens: float, flos: float) -> None:
-    """Fold world-summed ``(input_tokens, output_tokens, flos)`` into ``trainer`` and reset the accumulators."""
+def apply_drained_token_counts(
+    trainer, input_tokens: float, output_tokens: float, flos: float, *step_work: float
+) -> None:
+    """Fold world-summed ``(input_tokens, output_tokens, flos)`` into ``trainer`` and reset the accumulators; when
+    step work rode the same log collective, stash it for :meth:`TokenMetricsMixin.drain_step_work`."""
     trainer.state.num_input_tokens_seen += int(input_tokens)
     trainer.state.total_flos += flos
     trainer._unsummed_input_tokens = 0
@@ -69,6 +90,13 @@ def apply_drained_token_counts(trainer, input_tokens: float, output_tokens: floa
     previous = getattr(trainer, "_cumulative_unmasked_output_tokens", None)
     if previous is not None or output_tokens > 0:
         trainer._cumulative_unmasked_output_tokens = (previous or 0) + output_tokens
+    if step_work:
+        wait_sum = step_work[0]
+        flops, documents = (step_work[1], int(step_work[2])) if len(step_work) >= 3 else (0.0, 0)
+        trainer._data_wait_seconds = 0.0
+        trainer._local_attention_work_accum = None
+        trainer._defer_step_work_to_log = False
+        trainer._coalesced_step_work = (flops, documents, wait_sum / get_global_world_size())
 
 
 class _TimedIterator:
@@ -99,6 +127,18 @@ class TokenMetricsMixin:
     _unsummed_input_tokens: int | torch.Tensor = 0
     # Seconds this rank blocked fetching batches since the last :meth:`drain_step_work`.
     _data_wait_seconds: float = 0.0
+    # Armed by EfficiencyCallback on logged steps so drain_step_work rides log()'s single all-reduce.
+    _defer_step_work_to_log: bool = False
+    _coalesced_step_work: tuple[float, int, float] | None = None
+
+    def arm_deferred_step_work(self) -> bool:
+        """Defer this step's :meth:`drain_step_work` collective to the upcoming ``log()`` all-reduce when in HF's
+        ``"all"`` token-counting mode; returns whether deferral was armed."""
+        if self.args.include_num_input_tokens_seen != "all":
+            return False
+        self._defer_step_work_to_log = True
+        self._coalesced_step_work = None
+        return True
 
     def _track_num_input_tokens(self, inputs) -> None:
         """In HF's ``"all"`` mode each micro-batch adds its attended tokens (:func:`count_attended_tokens`), padding
@@ -208,6 +248,13 @@ class TokenMetricsMixin:
         """COLLECTIVE in HF's ``"all"`` mode, once per optimizer step: ``(attention FLOPs, documents, data-wait
         seconds)``. The first two are rank-local, as each pipeline stage costs documents through its own layer slice;
         the wait is the mean over ranks."""
+        coalesced = getattr(self, "_coalesced_step_work", None)
+        if coalesced is not None:
+            self._coalesced_step_work = None
+            self._defer_step_work_to_log = False
+            return coalesced
+        if getattr(self, "_defer_step_work_to_log", False):
+            self._defer_step_work_to_log = False
         wait_seconds = self._data_wait_seconds
         self._data_wait_seconds = 0.0
         accum = getattr(self, "_local_attention_work_accum", None)
