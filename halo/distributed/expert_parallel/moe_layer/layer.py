@@ -22,9 +22,10 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag, env_non_negative_int
+from halo.env import env_flag, env_non_negative_int, env_str
 from halo.hardware import current_device
 from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR, NATIVE_BALANCING_BIAS_ADOPTED_ATTR
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
@@ -38,22 +39,51 @@ _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
 # stream/event + eager-backward Python overhead exceeds the DeepEP time hidden (nsys 2x B300 4096x1: 194x
 # wait_stream + 60x nested run_backward = ~15 ms CPU overhead vs ~4-6 ms DeepEP hidden).
 _DEFAULT_SHARED_OVERLAP_MIN_TOKENS = 8192
+_RECORD_FUNCTION = torch.profiler.record_function
+_PROFILER_ENABLED = getattr(torch.autograd, "_profiler_enabled", None)
+_shared_overlap_cache: tuple[str | None, bool] = (None, True)
+_shared_overlap_min_tokens_cache: tuple[str | None, int] = (None, _DEFAULT_SHARED_OVERLAP_MIN_TOKENS)
+_bwd_combine_overlap_cache: tuple[str | None, bool] = (None, True)
 
 
 def shared_overlap_enabled() -> bool:
     """Whether dual-stream overlap of shared/dense MLPs with DeepEP is enabled (default on; ``0`` disables)."""
-    return env_flag("HALO_EP_SHARED_OVERLAP", default=True)
+    global _shared_overlap_cache
+    raw = env_str("HALO_EP_SHARED_OVERLAP")
+    if raw is None:
+        return True
+    if raw == _shared_overlap_cache[0]:
+        return _shared_overlap_cache[1]
+    val = env_flag("HALO_EP_SHARED_OVERLAP", default=True)
+    _shared_overlap_cache = (raw, val)
+    return val
 
 
 def shared_overlap_min_tokens() -> int:
     """Minimum token count per rank for dual-stream shared/dense MLP overlap (``0`` always overlaps)."""
-    return env_non_negative_int("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", _DEFAULT_SHARED_OVERLAP_MIN_TOKENS)
+    global _shared_overlap_min_tokens_cache
+    raw = env_str("HALO_EP_SHARED_OVERLAP_MIN_TOKENS")
+    if raw is None:
+        return _DEFAULT_SHARED_OVERLAP_MIN_TOKENS
+    if raw == _shared_overlap_min_tokens_cache[0]:
+        return _shared_overlap_min_tokens_cache[1]
+    val = env_non_negative_int("HALO_EP_SHARED_OVERLAP_MIN_TOKENS", _DEFAULT_SHARED_OVERLAP_MIN_TOKENS)
+    _shared_overlap_min_tokens_cache = (raw, val)
+    return val
 
 
 def bwd_combine_overlap_enabled() -> bool:
     """Whether two-phase backward overlaps dense-MLP phase-1 backward with DeepEP ``dispatch_backward``
     (``combine_impl``) on the side stream (default on; ``0`` disables)."""
-    return env_flag("HALO_EP_BWD_COMBINE_OVERLAP", default=True)
+    global _bwd_combine_overlap_cache
+    raw = env_str("HALO_EP_BWD_COMBINE_OVERLAP")
+    if raw is None:
+        return True
+    if raw == _bwd_combine_overlap_cache[0]:
+        return _bwd_combine_overlap_cache[1]
+    val = env_flag("HALO_EP_BWD_COMBINE_OVERLAP", default=True)
+    _bwd_combine_overlap_cache = (raw, val)
+    return val
 
 
 def _side_stream_for(device: torch.device | int) -> torch.cuda.Stream:
@@ -539,20 +569,21 @@ class EPMoELayerBase(
 
     def can_overlap_shared(self, tensor: torch.Tensor) -> bool:
         """Whether this layer may run its shared/dense MLP branch on the side stream for ``tensor``."""
-        if not (
-            self._allow_shared_overlap
-            and self.ep_size > 1
-            and tensor.is_cuda
-            and shared_overlap_enabled()
-            and not torch.compiler.is_compiling()
-        ):
+        if not (self._allow_shared_overlap and self.ep_size > 1 and tensor.is_cuda and shared_overlap_enabled()):
             return False
         min_tokens = shared_overlap_min_tokens()
         if min_tokens > 0:
             shape = getattr(tensor, "shape", None)
-            if shape is not None and len(shape) >= 2 and shape[-1] > 0 and tensor.numel() // shape[-1] < min_tokens:
-                return False
-        return True
+            if shape is not None and len(shape) >= 2 and shape[-1] > 0:
+                ndim = len(shape)
+                tokens = (
+                    shape[0]
+                    if ndim == 2
+                    else (shape[0] * shape[1] if ndim == 3 else tensor.numel() // shape[-1])
+                )
+                if tokens < min_tokens:
+                    return False
+        return not torch.compiler.is_compiling()
 
     @abstractmethod
     def forward(self, hidden_states: torch.Tensor, **kwargs): ...
@@ -775,9 +806,16 @@ class EPMoELayerBase(
         inside it, the strided ETP all-reduce couples DeepEP dispatch groups and times out their barrier."""
         # Before the dispatch, not inside the span: a first-call trace between dispatch and combine
         # stalls every peer in DeepEP's barrier.
-        self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
+        if not self._expert_kernels_warmed:
+            self._warm_expert_kernels(flat.device, input_dtype, flat.shape[-1], experts.shape[1])
 
-        self._record_expert_load(experts)
+        layer_dict = self.__dict__
+        if (
+            BALANCING_BIASES_ATTR in layer_dict
+            or layer_dict.get(NATIVE_BALANCING_BIAS_ADOPTED_ATTR, False)
+            or type(self).balancing_biases is not EPBalancingBiasMixin.balancing_biases
+        ):
+            self._record_expert_load(experts)
 
         if self._capture_routing:
             # Capture the global expert ids before dispatch localizes them; int16 (num_experts < 32768).
@@ -789,22 +827,36 @@ class EPMoELayerBase(
             flat = SumGradAcrossGroup.apply(flat, self.expert_tp_group)
             weights = SumGradAcrossGroup.apply(weights, self.expert_tp_group)
 
-        flat = self._rank_uniform_dispatch_input(flat, weights)
+        if not (flat.requires_grad or weights.requires_grad):
+            flat = self._rank_uniform_dispatch_input(flat, weights)
 
         bwd_event_box: dict | None = None
         if after_bwd_combine is not None and flat.is_cuda and torch.is_grad_enabled() and flat.requires_grad:
             bwd_event_box = {}
             flat = _BwdAfterDispatchCombineHook.apply(flat, after_bwd_combine, bwd_event_box)
 
-        with self._perf("ep.dispatch"):
-            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = self.dispatcher.dispatch(
+        perf = self._perf
+        use_perf = perf is not _RECORD_FUNCTION or _PROFILER_ENABLED is None or _PROFILER_ENABLED()
+        dispatcher = self.dispatcher
+        if use_perf:
+            with perf("ep.dispatch"):
+                recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.dispatch(
+                    flat, experts, weights, owner=self
+                )
+        else:
+            recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.dispatch(
                 flat, experts, weights, owner=self
             )
 
         if bwd_event_box is not None and recv_x.requires_grad:
             recv_x = _BwdCombineEventMarker.apply(recv_x, bwd_event_box)
 
-        with self._perf("ep.expert_compute"):
+        if use_perf:
+            with perf("ep.expert_compute"):
+                output = self._compute_experts(
+                    recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
+                )
+        else:
             output = self._compute_experts(
                 recv_x, recv_topk_idx, recv_topk_weights, input_dtype, recv_counts=recv_counts
             )
@@ -814,8 +866,11 @@ class EPMoELayerBase(
             combine_start_event = torch.cuda.Event()
             combine_start_event.record(torch.cuda.current_stream(flat.device))
 
-        with self._perf("ep.combine"):
-            combined = self.dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        if use_perf:
+            with perf("ep.combine"):
+                combined = dispatcher.combine(output, recv_topk_weights, handle, owner=self)
+        else:
+            combined = dispatcher.combine(output, recv_topk_weights, handle, owner=self)
 
         # Launch side-stream phase 2 AFTER DeepEP combine is enqueued on current_stream (waiting only on
         # combine_start_event) so DeepEP acquires its SMs first without cross-rank NVLink skew.

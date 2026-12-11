@@ -50,8 +50,10 @@ def _release_uninitialized_memory_fill() -> None:
 
 def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -> tuple[torch.Tensor, torch.Tensor]:
     """The gradient of a dispatch: a combine over the layout cached on ``ctx.handle``."""
+    if not grad_recv_x.is_contiguous():
+        grad_recv_x = grad_recv_x.contiguous()
     grad_x, grad_topk_weights = ctx.dispatcher.backend.dispatch_backward(
-        grad_recv_x.contiguous(), grad_recv_topk_weights, ctx.handle
+        grad_recv_x, grad_recv_topk_weights, ctx.handle
     )
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
@@ -60,7 +62,9 @@ def _dispatch_backward(ctx, grad_recv_x: torch.Tensor, grad_recv_topk_weights) -
 
 def _combine_backward(ctx, grad_combined_x: torch.Tensor) -> torch.Tensor:
     """The gradient of a combine: a dispatch over the layout cached on ``ctx.handle``."""
-    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x.contiguous(), ctx.handle)
+    if not grad_combined_x.is_contiguous():
+        grad_combined_x = grad_combined_x.contiguous()
+    grad_x = ctx.dispatcher.backend.combine_backward(grad_combined_x, ctx.handle)
     if grad_x.dtype != ctx.input_dtype:
         grad_x = grad_x.to(ctx.input_dtype)
     return grad_x
@@ -71,10 +75,22 @@ class DeepEPDispatchFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_idx: torch.Tensor, topk_weights: torch.Tensor, dispatcher):
-        x = x.contiguous()
-        topk_idx = topk_idx.contiguous().to(deep_ep().topk_idx_t)
+        if not x.is_contiguous():
+            x = x.contiguous()
+        topk_idx_t = getattr(dispatcher, "_topk_idx_t", None)
+        if topk_idx_t is None:
+            topk_idx_t = deep_ep().topk_idx_t
+            if hasattr(dispatcher, "_topk_idx_t"):
+                dispatcher._topk_idx_t = topk_idx_t
+        if topk_idx.dtype != topk_idx_t:
+            topk_idx = topk_idx.to(topk_idx_t)
+        if not topk_idx.is_contiguous():
+            topk_idx = topk_idx.contiguous()
         # DeepEP asserts contiguous float32 top-k weights.
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = dispatcher.backend.dispatch_forward(
             x, topk_idx, topk_weights
         )
@@ -94,8 +110,12 @@ class DeepEPCombineFunction(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, topk_weights: torch.Tensor, handle: object, dispatcher):
-        x = x.contiguous()
-        topk_weights = topk_weights.to(dtype=torch.float32).contiguous()
+        if not x.is_contiguous():
+            x = x.contiguous()
+        if topk_weights.dtype != torch.float32:
+            topk_weights = topk_weights.to(dtype=torch.float32)
+        if not topk_weights.is_contiguous():
+            topk_weights = topk_weights.contiguous()
         combined_x = dispatcher.backend.combine_forward(x, topk_weights, handle)
         ctx.dispatcher = dispatcher
         ctx.handle = handle
@@ -162,6 +182,7 @@ class DeepEPDispatcher:
         self.spans_domains = ep_config.spans_domains
         self._noop = self.ep_size <= 1
         self._live = False
+        self._topk_idx_t: torch.dtype | None = None
         self.backend: DeepEPBackend | None = None
 
         if self._noop:
@@ -183,15 +204,18 @@ class DeepEPDispatcher:
         if self._noop:
             return x, topk_idx, topk_weights, None, None
         scope = active_recompute_scope()
-        if scope is None and owner.training and in_backward_pass():
-            raise RuntimeError(
-                f"{type(owner).__name__}: training forward inside backward with no EP checkpoint "
-                f"scope — gradient checkpointing was re-enabled without install_recompute_scopes "
-                f"(TRL's disable_gradient_checkpointing context manager re-installs a bare "
-                f"checkpoint on exit). A second DeepEP dispatch here corrupts every gradient."
-            )
-        slot = scope.slot(owner, "dispatch") if scope is not None else None
-        if scope is not None and scope.is_recompute:
+        if scope is None:
+            if owner.training and in_backward_pass():
+                raise RuntimeError(
+                    f"{type(owner).__name__}: training forward inside backward with no EP checkpoint "
+                    f"scope — gradient checkpointing was re-enabled without install_recompute_scopes "
+                    f"(TRL's disable_gradient_checkpointing context manager re-installs a bare "
+                    f"checkpoint on exit). A second DeepEP dispatch here corrupts every gradient."
+                )
+            self._ensure_buffer(x.shape[0], topk_idx.shape[1])
+            return DeepEPDispatchFunction.apply(x, topk_idx, topk_weights, self)
+        slot = scope.slot(owner, "dispatch")
+        if scope.is_recompute:
             replayed = ReplayDispatchFunction.apply(
                 x,
                 topk_idx,
@@ -207,22 +231,23 @@ class DeepEPDispatcher:
         recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts = DeepEPDispatchFunction.apply(
             x, topk_idx, topk_weights, self
         )
-        if slot is not None:
-            # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
-            # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
-            slot.update(
-                recv_x=recv_x.detach(),
-                recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
-                recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
-                handle=handle,
-                recv_counts=recv_counts,
-            )
+        # Detached aliases, not clones: DeepEP's copy epilogue lands every result in an allocator-owned
+        # tensor (never a view of the shared arena) and nothing downstream writes into them in place.
+        slot.update(
+            recv_x=recv_x.detach(),
+            recv_topk_idx=recv_topk_idx.detach() if recv_topk_idx is not None else None,
+            recv_topk_weights=recv_topk_weights.detach() if recv_topk_weights is not None else None,
+            handle=handle,
+            recv_counts=recv_counts,
+        )
         return recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     def _ensure_buffer(self, num_tokens: int, num_topk: int) -> None:
         """COLLECTIVE over the EP group."""
-        _release_uninitialized_memory_fill()
-        self.backend.ensure(num_tokens, num_topk, deterministic=_deterministic_dispatch())
+        deterministic = _deterministic_dispatch()
+        if deterministic:
+            _release_uninitialized_memory_fill()
+        self.backend.ensure(num_tokens, num_topk, deterministic=deterministic)
         if not self._live:
             _live_dispatchers[id(self)] = self
             self._live = True
