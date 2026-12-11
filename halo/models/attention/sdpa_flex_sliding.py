@@ -539,7 +539,15 @@ def sdpa_flex_sliding_mask(
     elif use_vmap or spec.sliding_window != local_size:
         return sdpa_mask(**sdpa_kwargs)
 
-    padding_mask = prepare_padding_mask(attention_mask, kv_length, kv_offset)
+    all_ones_hint = (
+        isinstance(attention_mask, torch.Tensor)
+        and getattr(attention_mask, "_halo_all_ones_mask", False)
+        and not is_tracing(attention_mask)
+        and attention_mask.ndim == 2
+        and attention_mask.shape == (batch_size, kv_length)
+        and kv_offset == 0
+    )
+    padding_mask = None if all_ones_hint else prepare_padding_mask(attention_mask, kv_length, kv_offset)
     if allow_is_causal_skip and _ignore_causal_mask_sdpa(
         padding_mask, q_length, kv_length, q_offset, kv_offset, spec.sliding_window
     ):

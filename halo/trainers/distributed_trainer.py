@@ -3,6 +3,7 @@ module."""
 
 import logging
 import weakref
+from collections.abc import Mapping
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -692,6 +693,28 @@ class DistributedTrainerMixin(
 
         model.__dict__["zero_grad"] = _fast_zero_grad
         self._fast_zero_grad_model = model
+
+    def _prepare_inputs(self, inputs):
+        """Tag 2D all-ones CPU ``attention_mask`` tensors before device transfer so ``sdpa_flex_sliding_mask`` can
+        recognize unpadded causal batches without a synchronous GPU reduction behind root FSDP2's AllGather."""
+        all_ones_shape = None
+        if isinstance(inputs, Mapping):
+            am = inputs.get("attention_mask")
+            if (
+                isinstance(am, torch.Tensor)
+                and am.device.type == "cpu"
+                and am.ndim == 2
+                and not am.is_floating_point()
+                and am.numel() > 0
+                and bool((am == 1).all())
+            ):
+                all_ones_shape = am.shape
+        prepared = super()._prepare_inputs(inputs)
+        if all_ones_shape is not None and isinstance(prepared, Mapping):
+            pam = prepared.get("attention_mask")
+            if isinstance(pam, torch.Tensor) and pam.shape == all_ones_shape and not pam.is_floating_point():
+                pam._halo_all_ones_mask = True
+        return prepared
 
     def training_step(self, model, inputs, num_items_in_batch=None):
         """Arm FSDP2's per-window toggles and complete its post-backward after the inherited step. COLLECTIVE once a
