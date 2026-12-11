@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+from transformers.masking_utils import and_masks, causal_mask_function, sliding_window_overlay
 
 from halo.kernels import cute_attention as ca
 from halo.kernels.cute_attention import (
@@ -212,6 +213,57 @@ def test_short_sliding_hd256_mha_keeps_fa4_on_blackwell(monkeypatch: pytest.Monk
     )
     assert out is not None
     assert called == ["fa4"]
+
+
+@pytest.mark.cpu
+def test_hd256_fused_bwd_deterministic_flags(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("FLASH_ATTENTION_DETERMINISTIC", raising=False)
+    monkeypatch.delenv("HALO_CUTE_ATTN_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: False)
+    assert ca._hd256_fused_bwd_deterministic() is False
+
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "1")
+    assert ca._hd256_fused_bwd_deterministic() is True
+    monkeypatch.setenv("FLASH_ATTENTION_DETERMINISTIC", "0")
+    assert ca._hd256_fused_bwd_deterministic() is False
+
+    monkeypatch.setenv("HALO_CUTE_ATTN_DETERMINISTIC", "1")
+    assert ca._hd256_fused_bwd_deterministic() is True
+    monkeypatch.delenv("HALO_CUTE_ATTN_DETERMINISTIC", raising=False)
+
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: True)
+    assert ca._hd256_fused_bwd_deterministic() is True
+
+
+@pytest.mark.cpu
+def test_lazy_single_doc_layout_fast_path_skips_cu_seqlens_allocation(monkeypatch: pytest.MonkeyPatch):
+    slide_fn = and_masks(sliding_window_overlay(1024), causal_mask_function)
+    mask = sfs.sdpa_flex_sliding_mask(
+        batch_size=1,
+        q_length=64,
+        kv_length=64,
+        mask_function=slide_fn,
+        local_size=1024,
+        allow_is_causal_skip=False,
+        device="cpu",
+    )
+    assert isinstance(mask, sfs._LazyCausalMask)
+    q = torch.zeros(1, 16, 64, 256, dtype=torch.bfloat16)
+    k = torch.zeros(1, 8, 64, 256, dtype=torch.bfloat16)
+
+    def fail_lazy_layout(*args, **kwargs):
+        raise AssertionError("_lazy_document_layout should not run for un-packed _LazyCausalMask")
+
+    monkeypatch.setattr(sfs, "_lazy_document_layout", fail_lazy_layout)
+    assert sfs._causal_or_varlen_layout(q, k, mask, True, 1024) == (True, None, 64)
+    assert sfs._causal_or_varlen_layout(q, k, mask, True, None) == (True, None, 64)
+    assert mask._dense is None
+
+    # Cached single-doc cu_seqlens returns the identical tensor for repeated (B, S, device).
+    cu1 = sfs._cached_single_doc_cu_seqlens(2, 64, torch.device("cpu"))
+    cu2 = sfs._cached_single_doc_cu_seqlens(2, 64, torch.device("cpu"))
+    assert cu1 is cu2
+    assert cu1.tolist() == [0, 64, 128]
 
 
 if __name__ == "__main__":
