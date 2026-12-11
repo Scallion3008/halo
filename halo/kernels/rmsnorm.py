@@ -33,10 +33,14 @@ _QUACK_SMALL_HEAD_MIN_NUMEL = 8_000_000
 # F.rms_norm avoids Python autograd.Function overhead and preserves exact bf16 router-tie parity at 1k..4k.
 _FAST_2816_WIDTH = 2816
 _FAST_2816_MIN_ROWS = 8192
+_FAST_2816_FWD_WAVES = 6
+_FAST_2816_FWD_STAGES = 3
+_FAST_2816_TRIPLE_FWD_WAVES = 8
+_FAST_2816_TRIPLE_FWD_STAGES = 3
 _FAST_2816_BWD_WAVES = 4
 _FAST_2816_BWD_STAGES = 3
 _FAST_2816_TRIPLE_BWD_WAVES = 2
-_FAST_2816_TRIPLE_BWD_STAGES = 2
+_FAST_2816_TRIPLE_BWD_STAGES = 3
 _FAST_2816_SUM_BLOCK_P = 64
 _FAST_2816_SUM_BLOCK_C = 32
 _FAST_2816_SUM_BLOCKS = triton.cdiv(_FAST_2816_WIDTH, _FAST_2816_SUM_BLOCK_C)
@@ -92,53 +96,100 @@ def _rmsnorm_fwd_2816_kernel(
     sum_ptr,
     ADD_RESIDUAL: tl.constexpr,
     PRE_ADD: tl.constexpr,
+    PERSISTENT: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    base = row * 2816
     c0 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 2048), 8), 8)
     c1 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 512), 8), 8) + 2048
     c2 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 256), 8), 8) + 2560
 
-    x0 = tl.load(x_ptr + base + c0, eviction_policy="evict_first")
-    x1 = tl.load(x_ptr + base + c1, eviction_policy="evict_first")
-    x2 = tl.load(x_ptr + base + c2, eviction_policy="evict_first")
-    if PRE_ADD:
-        b0 = tl.load(b_ptr + base + c0, eviction_policy="evict_first")
-        b1 = tl.load(b_ptr + base + c1, eviction_policy="evict_first")
-        b2 = tl.load(b_ptr + base + c2, eviction_policy="evict_first")
-        x0 = x0 + b0
-        x1 = x1 + b1
-        x2 = x2 + b2
-        tl.store(sum_ptr + base + c0, x0, eviction_policy="evict_first")
-        tl.store(sum_ptr + base + c1, x1, eviction_policy="evict_first")
-        tl.store(sum_ptr + base + c2, x2, eviction_policy="evict_first")
+    if PERSISTENT:
+        pid = tl.program_id(0).to(tl.int64)
+        n_progs = tl.num_programs(0).to(tl.int64)
+        w0 = tl.load(w_ptr + c0).to(tl.float32)
+        w1 = tl.load(w_ptr + c1).to(tl.float32)
+        w2 = tl.load(w_ptr + c2).to(tl.float32)
+        for row in tl.range(pid, rows, n_progs, num_stages=NUM_STAGES):
+            base = row * 2816
+            x0 = tl.load(x_ptr + base + c0, eviction_policy="evict_first")
+            x1 = tl.load(x_ptr + base + c1, eviction_policy="evict_first")
+            x2 = tl.load(x_ptr + base + c2, eviction_policy="evict_first")
+            if PRE_ADD:
+                b0 = tl.load(b_ptr + base + c0, eviction_policy="evict_first")
+                b1 = tl.load(b_ptr + base + c1, eviction_policy="evict_first")
+                b2 = tl.load(b_ptr + base + c2, eviction_policy="evict_first")
+                x0 = x0 + b0
+                x1 = x1 + b1
+                x2 = x2 + b2
+                tl.store(sum_ptr + base + c0, x0, eviction_policy="evict_first")
+                tl.store(sum_ptr + base + c1, x1, eviction_policy="evict_first")
+                tl.store(sum_ptr + base + c2, x2, eviction_policy="evict_first")
 
-    x0f = x0.to(tl.float32)
-    x1f = x1.to(tl.float32)
-    x2f = x2.to(tl.float32)
-    ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
-    inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
+            x0f = x0.to(tl.float32)
+            x1f = x1.to(tl.float32)
+            x2f = x2.to(tl.float32)
+            ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
+            inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
 
-    w0 = tl.load(w_ptr + c0).to(tl.float32)
-    w1 = tl.load(w_ptr + c1).to(tl.float32)
-    w2 = tl.load(w_ptr + c2).to(tl.float32)
+            y0 = (x0f * inv_rms * w0).to(y_ptr.dtype.element_ty)
+            y1 = (x1f * inv_rms * w1).to(y_ptr.dtype.element_ty)
+            y2 = (x2f * inv_rms * w2).to(y_ptr.dtype.element_ty)
 
-    y0 = (x0f * inv_rms * w0).to(y_ptr.dtype.element_ty)
-    y1 = (x1f * inv_rms * w1).to(y_ptr.dtype.element_ty)
-    y2 = (x2f * inv_rms * w2).to(y_ptr.dtype.element_ty)
+            if ADD_RESIDUAL:
+                r0 = tl.load(res_ptr + base + c0, eviction_policy="evict_first")
+                r1 = tl.load(res_ptr + base + c1, eviction_policy="evict_first")
+                r2 = tl.load(res_ptr + base + c2, eviction_policy="evict_first")
+                y0 = r0 + y0
+                y1 = r1 + y1
+                y2 = r2 + y2
 
-    if ADD_RESIDUAL:
-        r0 = tl.load(res_ptr + base + c0, eviction_policy="evict_first")
-        r1 = tl.load(res_ptr + base + c1, eviction_policy="evict_first")
-        r2 = tl.load(res_ptr + base + c2, eviction_policy="evict_first")
-        y0 = r0 + y0
-        y1 = r1 + y1
-        y2 = r2 + y2
+            tl.store(y_ptr + base + c0, y0, eviction_policy="evict_first")
+            tl.store(y_ptr + base + c1, y1, eviction_policy="evict_first")
+            tl.store(y_ptr + base + c2, y2, eviction_policy="evict_first")
+            tl.store(rstd_ptr + row, inv_rms)
+    else:
+        row = tl.program_id(0).to(tl.int64)
+        base = row * 2816
+        x0 = tl.load(x_ptr + base + c0, eviction_policy="evict_first")
+        x1 = tl.load(x_ptr + base + c1, eviction_policy="evict_first")
+        x2 = tl.load(x_ptr + base + c2, eviction_policy="evict_first")
+        if PRE_ADD:
+            b0 = tl.load(b_ptr + base + c0, eviction_policy="evict_first")
+            b1 = tl.load(b_ptr + base + c1, eviction_policy="evict_first")
+            b2 = tl.load(b_ptr + base + c2, eviction_policy="evict_first")
+            x0 = x0 + b0
+            x1 = x1 + b1
+            x2 = x2 + b2
+            tl.store(sum_ptr + base + c0, x0, eviction_policy="evict_first")
+            tl.store(sum_ptr + base + c1, x1, eviction_policy="evict_first")
+            tl.store(sum_ptr + base + c2, x2, eviction_policy="evict_first")
 
-    tl.store(y_ptr + base + c0, y0, eviction_policy="evict_first")
-    tl.store(y_ptr + base + c1, y1, eviction_policy="evict_first")
-    tl.store(y_ptr + base + c2, y2, eviction_policy="evict_first")
-    tl.store(rstd_ptr + row, inv_rms)
+        x0f = x0.to(tl.float32)
+        x1f = x1.to(tl.float32)
+        x2f = x2.to(tl.float32)
+        ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
+        inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
+
+        w0 = tl.load(w_ptr + c0).to(tl.float32)
+        w1 = tl.load(w_ptr + c1).to(tl.float32)
+        w2 = tl.load(w_ptr + c2).to(tl.float32)
+
+        y0 = (x0f * inv_rms * w0).to(y_ptr.dtype.element_ty)
+        y1 = (x1f * inv_rms * w1).to(y_ptr.dtype.element_ty)
+        y2 = (x2f * inv_rms * w2).to(y_ptr.dtype.element_ty)
+
+        if ADD_RESIDUAL:
+            r0 = tl.load(res_ptr + base + c0, eviction_policy="evict_first")
+            r1 = tl.load(res_ptr + base + c1, eviction_policy="evict_first")
+            r2 = tl.load(res_ptr + base + c2, eviction_policy="evict_first")
+            y0 = r0 + y0
+            y1 = r1 + y1
+            y2 = r2 + y2
+
+        tl.store(y_ptr + base + c0, y0, eviction_policy="evict_first")
+        tl.store(y_ptr + base + c1, y1, eviction_policy="evict_first")
+        tl.store(y_ptr + base + c2, y2, eviction_policy="evict_first")
+        tl.store(rstd_ptr + row, inv_rms)
 
 
 @triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["w_ptr"])
@@ -224,36 +275,44 @@ def _triple_rmsnorm_fwd_2816_kernel(
     rstd_ptr,
     rows,
     eps,
+    NUM_STAGES: tl.constexpr,
 ):
-    row = tl.program_id(0).to(tl.int64)
-    base = row * 2816
+    pid = tl.program_id(0).to(tl.int64)
+    n_progs = tl.num_programs(0).to(tl.int64)
     c0 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 2048), 8), 8)
     c1 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 512), 8), 8) + 2048
     c2 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 256), 8), 8) + 2560
 
-    x0f = tl.load(x_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
-    x1f = tl.load(x_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
-    x2f = tl.load(x_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
-    ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
-    inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
-    tl.store(rstd_ptr + row, inv_rms)
-
-    x0n = x0f * inv_rms
-    x1n = x1f * inv_rms
-    x2n = x2f * inv_rms
+    # Hoist all three weights once per CTA in native dtype to eliminate L1 weight-reload saturation without register spill.
+    w10, w11, w12 = tl.load(w1_ptr + c0), tl.load(w1_ptr + c1), tl.load(w1_ptr + c2)
+    w20, w21, w22 = tl.load(w2_ptr + c0), tl.load(w2_ptr + c1), tl.load(w2_ptr + c2)
+    w30, w31, w32 = tl.load(w3_ptr + c0), tl.load(w3_ptr + c1), tl.load(w3_ptr + c2)
     out_ty = y1_ptr.dtype.element_ty
 
-    tl.store(y1_ptr + base + c0, (x0n * tl.load(w1_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y1_ptr + base + c1, (x1n * tl.load(w1_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y1_ptr + base + c2, (x2n * tl.load(w1_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+    for row in tl.range(pid, rows, n_progs, num_stages=NUM_STAGES):
+        base = row * 2816
+        x0f = tl.load(x_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
+        x1f = tl.load(x_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
+        x2f = tl.load(x_ptr + base + c2, eviction_policy="evict_first").to(tl.float32)
+        ss = tl.sum(x0f * x0f, axis=0) + tl.sum(x1f * x1f, axis=0) + tl.sum(x2f * x2f, axis=0)
+        inv_rms = 1.0 / tl.sqrt((ss * (1.0 / 2816.0) + eps).to(tl.float32))
+        tl.store(rstd_ptr + row, inv_rms)
 
-    tl.store(y2_ptr + base + c0, (x0n * tl.load(w2_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y2_ptr + base + c1, (x1n * tl.load(w2_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y2_ptr + base + c2, (x2n * tl.load(w2_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        x0n = x0f * inv_rms
+        x1n = x1f * inv_rms
+        x2n = x2f * inv_rms
 
-    tl.store(y3_ptr + base + c0, (x0n * tl.load(w3_ptr + c0).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y3_ptr + base + c1, (x1n * tl.load(w3_ptr + c1).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
-    tl.store(y3_ptr + base + c2, (x2n * tl.load(w3_ptr + c2).to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y1_ptr + base + c0, (x0n * w10.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y1_ptr + base + c1, (x1n * w11.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y1_ptr + base + c2, (x2n * w12.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+
+        tl.store(y2_ptr + base + c0, (x0n * w20.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y2_ptr + base + c1, (x1n * w21.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y2_ptr + base + c2, (x2n * w22.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+
+        tl.store(y3_ptr + base + c0, (x0n * w30.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y3_ptr + base + c1, (x1n * w31.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
+        tl.store(y3_ptr + base + c2, (x2n * w32.to(tl.float32)).to(out_ty), eviction_policy="evict_first")
 
 
 @triton.jit(do_not_specialize=["rows"], do_not_specialize_on_alignment=["w1_ptr", "w2_ptr", "w3_ptr"])
@@ -280,6 +339,11 @@ def _triple_rmsnorm_bwd_2816_kernel(
     c1 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 512), 8), 8) + 2048
     c2 = tl.max_contiguous(tl.multiple_of(tl.arange(0, 256), 8), 8) + 2560
 
+    # Keep all three weights hoisted in native dtype across the persistent row loop (1.5x-1.7x faster at 3 stages).
+    w10, w11, w12 = tl.load(w1_ptr + c0), tl.load(w1_ptr + c1), tl.load(w1_ptr + c2)
+    w20, w21, w22 = tl.load(w2_ptr + c0), tl.load(w2_ptr + c1), tl.load(w2_ptr + c2)
+    w30, w31, w32 = tl.load(w3_ptr + c0), tl.load(w3_ptr + c1), tl.load(w3_ptr + c2)
+
     if WEIGHT_GRAD:
         a10 = tl.zeros([2048], dtype=tl.float32)
         a11 = tl.zeros([512], dtype=tl.float32)
@@ -305,9 +369,9 @@ def _triple_rmsnorm_bwd_2816_kernel(
             a10 += d0 * x0
             a11 += d1 * x1
             a12 += d2 * x2
-        g0 = d0 * tl.load(w1_ptr + c0).to(tl.float32)
-        g1 = d1 * tl.load(w1_ptr + c1).to(tl.float32)
-        g2 = d2 * tl.load(w1_ptr + c2).to(tl.float32)
+        g0 = d0 * w10.to(tl.float32)
+        g1 = d1 * w11.to(tl.float32)
+        g2 = d2 * w12.to(tl.float32)
 
         d0 = tl.load(dy2_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
         d1 = tl.load(dy2_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
@@ -316,9 +380,9 @@ def _triple_rmsnorm_bwd_2816_kernel(
             a20 += d0 * x0
             a21 += d1 * x1
             a22 += d2 * x2
-        g0 += d0 * tl.load(w2_ptr + c0).to(tl.float32)
-        g1 += d1 * tl.load(w2_ptr + c1).to(tl.float32)
-        g2 += d2 * tl.load(w2_ptr + c2).to(tl.float32)
+        g0 += d0 * w20.to(tl.float32)
+        g1 += d1 * w21.to(tl.float32)
+        g2 += d2 * w22.to(tl.float32)
 
         d0 = tl.load(dy3_ptr + base + c0, eviction_policy="evict_first").to(tl.float32)
         d1 = tl.load(dy3_ptr + base + c1, eviction_policy="evict_first").to(tl.float32)
@@ -327,9 +391,9 @@ def _triple_rmsnorm_bwd_2816_kernel(
             a30 += d0 * x0
             a31 += d1 * x1
             a32 += d2 * x2
-        g0 += d0 * tl.load(w3_ptr + c0).to(tl.float32)
-        g1 += d1 * tl.load(w3_ptr + c1).to(tl.float32)
-        g2 += d2 * tl.load(w3_ptr + c2).to(tl.float32)
+        g0 += d0 * w30.to(tl.float32)
+        g1 += d1 * w31.to(tl.float32)
+        g2 += d2 * w32.to(tl.float32)
 
         # Linearity of RMSNorm backward: sum_k (g_k - x_n * mean(g_k * x_n)) = g_sum - x_n * mean(g_sum * x_n).
         mean = (tl.sum(g0 * x0, axis=0) + tl.sum(g1 * x1, axis=0) + tl.sum(g2 * x2, axis=0)) * (1.0 / 2816.0)
@@ -455,13 +519,52 @@ def _get_or_compile_2816(
     dw = torch.empty_like(w)
 
     ck_fwd = _rmsnorm_fwd_2816_kernel[(rows,)](
-        x, w, y, rstd, rows, 1e-6, x, x, x, ADD_RESIDUAL=False, PRE_ADD=False, num_warps=4
+        x,
+        w,
+        y,
+        rstd,
+        rows,
+        1e-6,
+        x,
+        x,
+        x,
+        ADD_RESIDUAL=False,
+        PRE_ADD=False,
+        PERSISTENT=True,
+        NUM_STAGES=_FAST_2816_FWD_STAGES,
+        num_warps=4,
     )
     ck_fwd_res = _rmsnorm_fwd_2816_kernel[(rows,)](
-        x, w, y, rstd, rows, 1e-6, x, x, x, ADD_RESIDUAL=True, PRE_ADD=False, num_warps=4
+        x,
+        w,
+        y,
+        rstd,
+        rows,
+        1e-6,
+        x,
+        x,
+        x,
+        ADD_RESIDUAL=True,
+        PRE_ADD=False,
+        PERSISTENT=False,
+        NUM_STAGES=1,
+        num_warps=4,
     )
     ck_fwd_pre = _rmsnorm_fwd_2816_kernel[(rows,)](
-        x, w, y, rstd, rows, 1e-6, x, x, s, ADD_RESIDUAL=False, PRE_ADD=True, num_warps=4
+        x,
+        w,
+        y,
+        rstd,
+        rows,
+        1e-6,
+        x,
+        x,
+        s,
+        ADD_RESIDUAL=False,
+        PRE_ADD=True,
+        PERSISTENT=False,
+        NUM_STAGES=1,
+        num_warps=4,
     )
     ck_bwd_wg = _rmsnorm_bwd_2816_kernel[(rows,)](
         x, w, x, rstd, dx, part, rows, WEIGHT_GRAD=True, NUM_STAGES=_FAST_2816_BWD_STAGES, num_warps=4
@@ -478,7 +581,9 @@ def _get_or_compile_2816(
         BLOCK_C=_FAST_2816_SUM_BLOCK_C,
         num_warps=8,
     )
-    ck_t_fwd = _triple_rmsnorm_fwd_2816_kernel[(rows,)](x, w, w, w, y, y, y, rstd, rows, 1e-6, num_warps=4)
+    ck_t_fwd = _triple_rmsnorm_fwd_2816_kernel[(rows,)](
+        x, w, w, w, y, y, y, rstd, rows, 1e-6, NUM_STAGES=_FAST_2816_TRIPLE_FWD_STAGES, num_warps=4
+    )
     ck_t_bwd_swg = _triple_rmsnorm_bwd_2816_kernel[(rows,)](
         x,
         w,
@@ -608,6 +713,10 @@ def _aligned_2d(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     return out if out.data_ptr() % 16 == 0 else out.clone()
 
 
+def _fwd_progs_2816(rows: int, device_index: int, *, waves: int) -> int:
+    return max(1, min(rows, _sm_count(device_index) * waves))
+
+
 def _bwd_progs_2816(rows: int, device_index: int, *, max_waves: int = _FAST_2816_BWD_WAVES) -> int:
     sm = _sm_count(device_index)
     waves = 1 if rows <= 2048 else (2 if rows <= 4096 else max_waves)
@@ -674,14 +783,29 @@ class _FastRMSNorm2816(torch.autograd.Function):
         x2 = _aligned_2d(hidden_states, rows, _FAST_2816_WIDTH)
         out = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
         rstd = torch.empty(rows, device=x2.device, dtype=torch.float32)
+        idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
+        progs = _fwd_progs_2816(rows, idx, waves=_FAST_2816_FWD_WAVES)
         kernels = _get_or_compile_2816(x2.device, x2.dtype, weight.dtype)
         if kernels:
             st = torch.cuda.current_stream(x2.device).cuda_stream
             f_run, f_fn, f_meta = kernels["fwd"]
-            f_run(rows, 1, 1, st, f_fn, f_meta, None, None, None, x2, weight, out, rstd, rows, eps, x2, x2, x2)
+            f_run(progs, 1, 1, st, f_fn, f_meta, None, None, None, x2, weight, out, rstd, rows, eps, x2, x2, x2)
         else:
-            _rmsnorm_fwd_2816_kernel[(rows,)](
-                x2, weight, out, rstd, rows, eps, x2, x2, x2, ADD_RESIDUAL=False, PRE_ADD=False, num_warps=4
+            _rmsnorm_fwd_2816_kernel[(progs,)](
+                x2,
+                weight,
+                out,
+                rstd,
+                rows,
+                eps,
+                x2,
+                x2,
+                x2,
+                ADD_RESIDUAL=False,
+                PRE_ADD=False,
+                PERSISTENT=True,
+                NUM_STAGES=_FAST_2816_FWD_STAGES,
+                num_warps=4,
             )
         ctx.save_for_backward(x2, weight, rstd)
         return out
@@ -714,7 +838,20 @@ class _FusedRMSNormResidualAdd2816(torch.autograd.Function):
             f_run(rows, 1, 1, st, f_fn, f_meta, None, None, None, x2, weight, out, rstd, rows, eps, r2, x2, x2)
         else:
             _rmsnorm_fwd_2816_kernel[(rows,)](
-                x2, weight, out, rstd, rows, eps, r2, x2, x2, ADD_RESIDUAL=True, PRE_ADD=False, num_warps=4
+                x2,
+                weight,
+                out,
+                rstd,
+                rows,
+                eps,
+                r2,
+                x2,
+                x2,
+                ADD_RESIDUAL=True,
+                PRE_ADD=False,
+                PERSISTENT=False,
+                NUM_STAGES=1,
+                num_warps=4,
             )
         ctx.save_for_backward(x2, weight, rstd)
         return out
@@ -748,7 +885,20 @@ class _FusedAddRMSNorm2816(torch.autograd.Function):
             f_run(rows, 1, 1, st, f_fn, f_meta, None, None, None, a2, weight, out, rstd, rows, eps, a2, b2, s2)
         else:
             _rmsnorm_fwd_2816_kernel[(rows,)](
-                a2, weight, out, rstd, rows, eps, a2, b2, s2, ADD_RESIDUAL=False, PRE_ADD=True, num_warps=4
+                a2,
+                weight,
+                out,
+                rstd,
+                rows,
+                eps,
+                a2,
+                b2,
+                s2,
+                ADD_RESIDUAL=False,
+                PRE_ADD=True,
+                PERSISTENT=False,
+                NUM_STAGES=1,
+                num_warps=4,
             )
         ctx.save_for_backward(s2, weight, rstd)
         return out
@@ -786,13 +936,17 @@ class _FusedTripleRMSNormWithSkip2816(torch.autograd.Function):
         y2 = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
         y3 = torch.empty(hidden_states.shape, dtype=x2.dtype, device=x2.device)
         rstd = torch.empty(rows, device=x2.device, dtype=torch.float32)
+        idx = x2.device.index if x2.device.index is not None else torch.cuda.current_device()
+        progs = _fwd_progs_2816(rows, idx, waves=_FAST_2816_TRIPLE_FWD_WAVES)
         kernels = _get_or_compile_2816(x2.device, x2.dtype, w1.dtype)
         if kernels:
             st = torch.cuda.current_stream(x2.device).cuda_stream
             f_run, f_fn, f_meta = kernels["triple_fwd"]
-            f_run(rows, 1, 1, st, f_fn, f_meta, None, None, None, x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps)
+            f_run(progs, 1, 1, st, f_fn, f_meta, None, None, None, x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps)
         else:
-            _triple_rmsnorm_fwd_2816_kernel[(rows,)](x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps, num_warps=4)
+            _triple_rmsnorm_fwd_2816_kernel[(progs,)](
+                x2, w1, w2, w3, y1, y2, y3, rstd, rows, eps, NUM_STAGES=_FAST_2816_TRIPLE_FWD_STAGES, num_warps=4
+            )
         ctx.save_for_backward(x2, w1, w2, w3, rstd)
         ctx.orig_shape = hidden_states.shape
         ctx.side_wait_box = side_wait_box
