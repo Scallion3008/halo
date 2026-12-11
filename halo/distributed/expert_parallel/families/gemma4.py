@@ -20,6 +20,7 @@ from halo.distributed.expert_parallel.moe_layer.layer import (
     wait_side_stream_in_backward,
 )
 from halo.env import env_flag, env_str
+from halo.kernels.fused_router import fused_gemma4_router_tail, warm_fused_router_kernels
 from halo.kernels.indexed_scale import indexed_scale
 from halo.kernels.rmsnorm import (
     _FAST_2816_MIN_ROWS,
@@ -29,9 +30,11 @@ from halo.kernels.rmsnorm import (
     fused_add_rms_norm,
     fused_rms_norm_residual_add,
     fused_triple_rms_norm_with_skip,
+    rms_norm_gemma,
     warm_blackwell_rmsnorm_kernels,
 )
 from halo.kernels.scalar_mul import fused_residual_add_scalar_mul, warm_scalar_mul_kernels
+from halo.models.families.gemma4 import gemma4_dense_mlp_phase1
 from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward
 from halo.models.moe.family_specs import GEMMA4
 
@@ -39,6 +42,19 @@ _PATCHED_ATTR = "_halo_ep_overlap_patched"
 _GLU_MUL_ATTR = "_halo_glu_mul"
 _triple_rmsnorm_cache: tuple[str | None, bool] = (None, True)
 _combine_overlap_cache: tuple[str | None, bool] = (None, True)
+_fused_router_cache: tuple[str | None, bool] = (None, True)
+
+
+def _fused_router_enabled() -> bool:
+    global _fused_router_cache
+    raw = env_str("HALO_FUSED_ROUTER")
+    if raw is None:
+        return True
+    if raw == _fused_router_cache[0]:
+        return _fused_router_cache[1]
+    val = env_flag("HALO_FUSED_ROUTER", default=True)
+    _fused_router_cache = (raw, val)
+    return val
 
 
 def _triple_rmsnorm_enabled() -> bool:
@@ -148,9 +164,29 @@ def _can_fuse_triple_post_attn_norms(layer: nn.Module, residual: torch.Tensor) -
     )
 
 
+def _can_use_direct_router_tail(router: nn.Module, x: torch.Tensor) -> bool:
+    """Whether ``router`` can bypass its 3-tuple return and run the fused deterministic Triton router tail."""
+    if not (_fused_router_enabled() and x.is_cuda and not _has_hooks(router)):
+        return False
+    router_norm = router._modules.get("norm")
+    if router_norm is not None and _has_hooks(router_norm):
+        return False
+    return (
+        hasattr(router, "scale")
+        and hasattr(router, "scalar_root_size")
+        and hasattr(router, "proj")
+        and hasattr(router, "per_expert_scale")
+        and hasattr(router, "eps")
+        and hasattr(router, "config")
+        and router.scale.dtype == x.dtype
+    )
+
+
 def _gemma4_router_tail(router: nn.Module, router_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """Post-norm body of ``Gemma4TextRouter.forward`` (matches ``halo.models.families.gemma4._router_forward``)."""
     expert_scores = router.proj(router_in)
+    if _fused_router_enabled():
+        return fused_gemma4_router_tail(expert_scores, router.per_expert_scale, top_k=router.config.top_k_experts)
     router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
     top_k_weights, top_k_index = torch.topk(router_probabilities, k=router.config.top_k_experts, dim=-1)
     top_k_weights = top_k_weights / top_k_weights.sum(dim=-1, keepdim=True)
@@ -173,10 +209,7 @@ def _can_split_dense_mlp(mlp: nn.Module) -> bool:
 def _dense_mlp_phase1(layer: nn.Module, x_side: torch.Tensor, *, pre_normed: bool = False) -> torch.Tensor:
     """First half of ``dense_mlp`` (``[pre_ffn_ln ->] gate/up -> glu``), run beside DeepEP dispatch."""
     x_norm = x_side if pre_normed else layer.pre_feedforward_layernorm(x_side)
-    gate = layer.mlp.gate_proj(x_norm)
-    up = layer.mlp.up_proj(x_norm)
-    glu_mul = getattr(layer.mlp, _GLU_MUL_ATTR, None)
-    return glu_mul(gate, up) if glu_mul is not None else layer.mlp.act_fn(gate) * up
+    return gemma4_dense_mlp_phase1(layer.mlp, x_norm)
 
 
 def _dense_mlp_phase2(layer: nn.Module, mid: torch.Tensor) -> torch.Tensor:
@@ -305,7 +338,16 @@ def _build_gemma4_decoder_layer_forward(original_forward):
             # Run router and pre-norm before launching dense_mlp on the side stream so dense_mlp overlaps DeepEP
             # dispatch and post-dispatch sorting rather than finishing while the router is still running.
             hidden_states_flat = residual.reshape(-1, hidden_dim)
-            _, top_k_weights, top_k_index = router(hidden_states_flat)
+            if _can_use_direct_router_tail(router, hidden_states_flat):
+                w_router = router.scale * router.scalar_root_size
+                router_in = (
+                    F.rms_norm(hidden_states_flat, (hidden_dim,), w_router, router.eps)
+                    if can_direct_small_rms
+                    else rms_norm_gemma(hidden_states_flat, w_router, router.eps)
+                )
+                top_k_weights, top_k_index = _gemma4_router_tail(router, router_in)
+            else:
+                _, top_k_weights, top_k_index = router(hidden_states_flat)
             moe_input = (
                 _fast_small_rms_norm(pre_ffn_ln2, hidden_states_flat)
                 if can_direct_small_rms
@@ -501,6 +543,7 @@ class EPGemma4MoELayer(EPMoELayerBase):
                 for scalar_dtype in dict.fromkeys((dtype, torch.float32)):
                     warm_scalar_mul_kernels(device, dtype, scalar_dtype)
                     warm_blackwell_rmsnorm_kernels(device, dtype, scalar_dtype)
+                    warm_fused_router_kernels(self.num_experts, top_k, device, dtype, scalar_dtype)
 
     def forward(  # type: ignore[override]
         self,
