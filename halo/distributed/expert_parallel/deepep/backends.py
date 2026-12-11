@@ -46,22 +46,24 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
-# Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64) pair for capacity all-reduce without pageable H2D.
-_capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64, private CUDA stream) triple for capacity
+# all-reduce without pageable H2D or blocking behind Layer-0 main-stream compute.
+_capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Stream]] = {}
 
 
-def _capacity_buffer_pair(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor]:
+def _capacity_buffer_state(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Stream]:
     idx = (
         device
         if isinstance(device, int)
         else (device.index if device.index is not None else torch.cuda.current_device())
     )
-    pair = _capacity_buffers.get(idx)
-    if pair is None:
+    state = _capacity_buffers.get(idx)
+    if state is None:
         host = torch.empty((1,), dtype=torch.int64, pin_memory=True)
         dev = torch.empty((1,), dtype=torch.int64, device=f"cuda:{idx}")
-        pair = _capacity_buffers[idx] = (host, dev)
-    return pair
+        stream = torch.cuda.Stream(device=idx)
+        state = _capacity_buffers[idx] = (host, dev, stream)
+    return state
 
 
 @lru_cache(maxsize=1)
@@ -339,15 +341,28 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        if torch.cuda.is_available() and dist.is_initialized() and isinstance(d.dispatch_group, dist.ProcessGroup):
-            host_cap, dev_cap = _capacity_buffer_pair(torch.cuda.current_device())
+        if (
+            torch.cuda.is_available()
+            and dist.is_initialized()
+            and isinstance(d.dispatch_group, dist.ProcessGroup)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            host_cap, dev_cap, cap_stream = _capacity_buffer_state(torch.cuda.current_device())
             host_cap[0] = num_tokens
-            dev_cap.copy_(host_cap, non_blocking=True)
-            cap = dev_cap
+            # Run the 8-byte capacity all-reduce on a private stream decoupled from the main stream:
+            # ``num_tokens`` is already known on CPU, so syncing only ``cap_stream`` avoids stalling
+            # the CPU behind Layer-0 attention and FSDP2 collectives queued on the main stream.
+            with torch.cuda.stream(cap_stream):
+                dev_cap.copy_(host_cap, non_blocking=True)
+                dist.all_reduce(dev_cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+                host_cap.copy_(dev_cap, non_blocking=True)
+            cap_stream.synchronize()
+            max_tokens = int(host_cap[0].item())
         else:
             cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            max_tokens = int(cap.item())
+        needed = ep_dispatch_capacity(max_tokens)
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
