@@ -117,6 +117,14 @@ class _PendingStep(NamedTuple):
     data_wait: float
 
 
+class _DeferredStep(NamedTuple):
+    """A step whose work drain was coalesced into the upcoming ``log()`` collective."""
+
+    start: BoundaryMark
+    end: BoundaryMark
+    is_warmup: bool
+
+
 class _StepWork(NamedTuple):
     """What the bound trainer reports for the step that just ended."""
 
@@ -235,6 +243,8 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self._run = _RunState(n_warmup_steps)
         # Read at the next step end or log, when their end mark has passed.
         self._pending_steps: list[_PendingStep] = []
+        self._deferred_step: _DeferredStep | None = None
+        self._deferred_state = None
         self._parallelism_config = parallelism_config
         self._full_model_params = num_full_model_params
         self._report_mfu_diagnostics = report_mfu_diagnostics
@@ -267,6 +277,7 @@ class EfficiencyCallback(transformers.TrainerCallback):
         self._run.step_start = None
 
     def on_step_begin(self, args, state, control, **kwargs):
+        self._finalize_deferred_step(state)
         self._initialize_once_model_arrives(args, kwargs)
         if self._run.step_start is None:
             self._run.step_start = mark_boundary()
@@ -274,7 +285,26 @@ class EfficiencyCallback(transformers.TrainerCallback):
             torch.cuda.reset_peak_memory_stats()
 
     def on_step_end(self, args, state, control, **kwargs):
+        self._finalize_deferred_step(state)
         step_end = mark_boundary()
+        source = self._attention_source() if self._attention_source is not None else None
+        arm = getattr(source, "arm_deferred_step_work", None) if source is not None else None
+        if (
+            control is not None
+            and getattr(control, "should_log", False)
+            and getattr(state, "global_step", 0) > 0
+            and arm is not None
+            and arm()
+        ):
+            is_warmup = self._is_warmup_step(state)
+            if not is_warmup:
+                # One step later the earlier end marks have passed, so reading them waits on nothing.
+                self._record_pending_steps()
+                self._record_memory()
+            self._deferred_step = _DeferredStep(self._run.step_start, step_end, is_warmup)
+            self._deferred_state = state
+            self._run.step_start = step_end
+            return
         # Before the warmup gate, so a warmup step's work never leaks into the first measured one.
         work = self._drain_step_work()
         if not self._is_warmup_step(state):
@@ -297,12 +327,18 @@ class EfficiencyCallback(transformers.TrainerCallback):
             self._run.step_start_tokens_seen = state.num_input_tokens_seen
 
     def on_evaluate(self, args, state, control, **kwargs):
+        self._finalize_deferred_step(state)
         self._run.step_start = None
 
     def on_save(self, args, state, control, **kwargs):
+        self._finalize_deferred_step(state)
         self._run.step_start = None
 
+    def on_train_end(self, args, state, control, **kwargs):
+        self._finalize_deferred_step(state)
+
     def on_log(self, args, state, control, logs, **kwargs):
+        self._finalize_deferred_step(state)
         if self._is_warmup_step(state):
             return
         self._record_pending_steps()
@@ -324,8 +360,33 @@ class EfficiencyCallback(transformers.TrainerCallback):
     @property
     def measured_step_times(self) -> tuple[float, ...]:
         """Every measured step's time in seconds, unrounded and in order."""
+        self._finalize_deferred_step(self._deferred_state)
         self._record_pending_steps()
         return tuple(self._run.step_times)
+
+    def _finalize_deferred_step(self, state) -> None:
+        deferred = self._deferred_step
+        if deferred is None:
+            return
+        self._deferred_step = None
+        fallback_state = self._deferred_state
+        self._deferred_state = None
+        resolved_state = state if state is not None else fallback_state
+        work = self._drain_step_work()
+        if not deferred.is_warmup and resolved_state is not None:
+            rank_tokens, cluster_tokens = self._step_tokens(resolved_state)
+            self._pending_steps.append(
+                _PendingStep(
+                    deferred.start,
+                    deferred.end,
+                    rank_tokens,
+                    cluster_tokens,
+                    work.attention_flops,
+                    work.data_wait,
+                )
+            )
+        if resolved_state is not None and resolved_state.num_input_tokens_seen is not None:
+            self._run.step_start_tokens_seen = resolved_state.num_input_tokens_seen
 
     def _initialize_once_model_arrives(self, args, kwargs) -> None:
         """Re-run :meth:`_initialize_metrics` when HF first hands the model over; ``on_init_end`` may precede that."""

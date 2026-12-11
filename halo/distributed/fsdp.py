@@ -11,14 +11,17 @@ import torch.distributed as dist
 import torch.nn as nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp._fully_shard._fsdp_collectives import AllGatherResult
 from torch.distributed.fsdp._fully_shard._fsdp_common import (
     DDPMeshInfo,
     FSDPMeshInfo,
     TrainingState,
     _cast_fp_tensor,
+    compiled_autograd_enabled,
     is_bw,
 )
-from torch.distributed.fsdp._fully_shard._fsdp_param_group import FSDPParamGroup
+from torch.distributed.fsdp._fully_shard._fsdp_param import ShardedState, unsafe_setattr_param
+from torch.distributed.fsdp._fully_shard._fsdp_param_group import AllGatherState, FSDPParamGroup
 from torch.distributed.fsdp._fully_shard._fsdp_state import disable_if_config_true
 from torch.distributed.tensor import DTensor
 from torch.distributed.utils import _apply_to_tensors
@@ -233,6 +236,282 @@ def layers_per_shard_group(reshard_after_forward: bool) -> int:
     return 1 if reshard_after_forward else LAYERS_PER_UNIT
 
 
+def _cast_value_if_needed(target_dtype: torch.dtype, value):
+    """Equivalent to ``_apply_to_tensors(partial(_cast_fp_tensor, target_dtype), value)`` while returning ``value``
+    untouched (zero tuple/dict allocations) when every tensor already matches ``target_dtype`` or is non-floating."""
+    t = type(value)
+    if t is torch.Tensor:
+        if value.dtype is target_dtype or not value.is_floating_point():
+            return value
+        return value.to(target_dtype)
+    if t is tuple:
+        changed = False
+        out = []
+        for item in value:
+            new_item = _cast_value_if_needed(target_dtype, item)
+            if new_item is not item:
+                changed = True
+            out.append(new_item)
+        return tuple(out) if changed else value
+    if t is dict:
+        changed = False
+        out_dict = None
+        for k, v in value.items():
+            new_v = _cast_value_if_needed(target_dtype, v)
+            if new_v is not v:
+                if not changed:
+                    out_dict = dict(value)
+                    changed = True
+                out_dict[k] = new_v
+        return out_dict if changed else value
+    if t is list:
+        changed = False
+        out = []
+        for item in value:
+            new_item = _cast_value_if_needed(target_dtype, item)
+            if new_item is not item:
+                changed = True
+            out.append(new_item)
+        return out if changed else value
+    if isinstance(value, torch.Tensor):
+        return _cast_fp_tensor(target_dtype, value)
+    if isinstance(value, (tuple, list, dict)):
+        return _apply_to_tensors(functools.partial(_cast_fp_tensor, target_dtype), value)
+    return value
+
+
+def _can_use_fast_all_gather(group: FSDPParamGroup) -> bool:
+    """Whether a lazy-initialized ``group`` qualifies for the cached AllGather plan and unified unit storage: uniform
+    same-dtype dim-0 FSDP shards on ``world_size > 1`` without custom pre/post all-gather hooks, TP DTensor nesting,
+    or CPU offload."""
+    if not isinstance(group.mesh_info, FSDPMeshInfo) or not group.fsdp_params:
+        return False
+    if group._all_gather_process_group.size() <= 1:
+        return False
+    if getattr(group, "post_forward_mesh_info", None) is not None:
+        return False
+    if not hasattr(group, "_sharded_state") or not hasattr(group, "_to_unsharded") or not hasattr(group, "_to_sharded"):
+        return False
+    first_dtype = group.fsdp_params[0]._sharded_param_data.dtype
+    for p in group.fsdp_params:
+        orig_dtype = getattr(p, "orig_dtype", p._sharded_param_data.dtype)
+        param_dtype = getattr(p, "param_dtype", None)
+        if orig_dtype is not (param_dtype or orig_dtype):
+            return False
+        if p.fsdp_placement.dim != 0 or p.is_dtensor:
+            return False
+        if p._sharded_param_data.dtype is not first_dtype or p._sharded_param_data.device != group.device:
+            return False
+        inner = p._sharded_local_tensor
+        if hasattr(inner, "fsdp_pre_all_gather") or hasattr(inner, "fsdp_post_all_gather"):
+            return False
+    return True
+
+
+def _activate_fast_all_gather(group: FSDPParamGroup, orig_unshard) -> bool:
+    """Bind the cached AllGather plan and unified 256-byte-aligned ``UntypedStorage`` onto a lazy-initialized
+    ``FSDPParamGroup`` (cutting ~10 ms/step CPU across 600 params)."""
+    if not _can_use_fast_all_gather(group):
+        group.unshard = orig_unshard
+        return False
+
+    fsdp_params = group.fsdp_params
+    pg = group._all_gather_process_group
+    world_size = pg.size()
+    rank = pg.rank()
+    device = group.device
+    device_handle = group.device_handle
+    all_gather_inputs = [p._sharded_param_data for p in fsdp_params]
+    inp_split_sizes = [t.numel() for t in all_gather_inputs]
+    all_gather_input_numel = sum(inp_split_sizes)
+    dtype = all_gather_inputs[0].dtype
+    elem_size = all_gather_inputs[0].element_size()
+
+    # Pack all unsharded param outputs into one 256-byte-aligned storage so unshard/reshard does 1 resize_ instead of N.
+    elem_align = max(1, 256 // elem_size)
+    total_elems = 0
+    param_elem_offsets: list[int] = []
+    for s in inp_split_sizes:
+        param_elem_offsets.append(total_elems)
+        full_s = world_size * s
+        total_elems += ((full_s + elem_align - 1) // elem_align) * elem_align
+    total_bytes = total_elems * elem_size
+    unit_storage = torch.empty(0, dtype=dtype, device=device).untyped_storage()
+
+    copy_out_views: list[torch.Tensor] = []
+    copy_out_views_tuple: tuple[torch.Tensor, ...] = ()
+    setattr_unsharded: list[tuple[nn.Module, str, nn.Parameter]] = []
+    setattr_sharded: list[tuple[nn.Module, str, nn.Parameter]] = []
+    rg_pairs: list[tuple[nn.Parameter, nn.Parameter]] = []
+    plan_initialized = False
+
+    def _init_unit_views() -> None:
+        nonlocal copy_out_views_tuple, plan_initialized
+        # Lazily bind views once unit_storage is resized to total_bytes on the first unshard, so unused isolated
+        # groups (e.g. media towers) allocate zero memory and as_strided sees valid storage bounds.
+        with torch.inference_mode(False), torch.no_grad():
+            for p, s, elem_off in zip(fsdp_params, inp_split_sizes, param_elem_offsets, strict=True):
+                out_1d = torch.empty(0, dtype=dtype, device=device)
+                out_1d.set_(unit_storage, elem_off, (world_size * s,), (1,))
+                p.all_gather_outputs = [out_1d]
+                unsharded_view = torch.as_strided(
+                    out_1d,
+                    p._orig_size,
+                    p._contiguous_orig_stride,
+                    storage_offset=elem_off,
+                )
+                u_param = nn.Parameter(unsharded_view, requires_grad=p.sharded_param.requires_grad)
+                p._unsharded_param = u_param
+                copy_out_views.append(out_1d.view(world_size, s))
+                s_param = p.sharded_param
+                rg_pairs.append((s_param, u_param))
+                info = p._module_info
+                setattr_unsharded.append((info.module, info.param_name, u_param))
+                setattr_sharded.append((info.module, info.param_name, s_param))
+                for shared_mod, shared_name in zip(info.shared_modules, info.shared_param_names, strict=True):
+                    setattr_unsharded.append((shared_mod, shared_name, u_param))
+                    setattr_sharded.append((shared_mod, shared_name, s_param))
+        copy_out_views_tuple = tuple(copy_out_views)
+        plan_initialized = True
+
+    orig_wait_for_unshard = group.wait_for_unshard
+    orig_to_unsharded = group._to_unsharded
+    orig_to_sharded = group._to_sharded
+    _sharded = ShardedState.SHARDED
+    _unsharded = ShardedState.UNSHARDED
+    _forward = TrainingState.FORWARD
+    _pre_backward = TrainingState.PRE_BACKWARD
+
+    def fast_to_unsharded() -> None:
+        if not plan_initialized or compiled_autograd_enabled() or torch._dynamo.is_compiling():
+            orig_to_unsharded()
+            return
+        if not group.is_unsharded:
+            for s_param, u_param in rg_pairs:
+                if u_param.requires_grad is not s_param.requires_grad:
+                    u_param.requires_grad_(s_param.requires_grad)
+            for mod, attr, u_param in setattr_unsharded:
+                unsafe_setattr_param(mod, attr, u_param)
+            for p in fsdp_params:
+                p.sharded_state = _unsharded
+            group._sharded_state = _unsharded
+
+    def fast_to_sharded() -> None:
+        if not plan_initialized or compiled_autograd_enabled() or torch._dynamo.is_compiling():
+            orig_to_sharded()
+            return
+        if not group.is_sharded:
+            for mod, attr, s_param in setattr_sharded:
+                unsafe_setattr_param(mod, attr, s_param)
+            if unit_storage.size() != 0:
+                unit_storage.resize_(0)
+            for p in fsdp_params:
+                p.sharded_state = _sharded
+            group._sharded_state = _sharded
+
+    def fast_unshard(async_op: bool = False) -> None:
+        if group._all_gather_result is not None or group.is_unsharded:
+            return
+        if not group.unshard_in_backward and group._training_state == _pre_backward:
+            return
+        if compiled_autograd_enabled() or torch._dynamo.is_compiling() or fsdp_params[0].sharded_state != _sharded:
+            orig_unshard(async_op)
+            return
+        if group._reshard_after_forward_event is not None:
+            group._wait_all_gather_streams_on_event(group._reshard_after_forward_event)
+            group._reshard_after_forward_event = None
+        copy_in_stream, ag_stream = group.comm_ctx.get_all_gather_streams(async_op, group._training_state)
+        with torch.no_grad():
+            with device_handle.stream(copy_in_stream):
+                all_gather_output = group._all_gather_comm.allocate(
+                    (all_gather_input_numel * world_size,), dtype=dtype, device=device
+                )
+                all_gather_input, all_gather_output = torch.ops.fsdp.all_gather_copy_in(
+                    all_gather_inputs,
+                    all_gather_output,
+                    inp_split_sizes,
+                    all_gather_input_numel,
+                    rank,
+                )
+            ag_stream.wait_stream(copy_in_stream)
+            with device_handle.stream(ag_stream):
+                all_gather_work = group._all_gather_comm(
+                    output_tensor=all_gather_output,
+                    input_tensor=all_gather_input,
+                    group=pg,
+                    async_op=async_op,
+                )
+                all_gather_event = ag_stream.record_event()
+        group._all_gather_result = AllGatherResult(
+            all_gather_output,
+            all_gather_event,
+            all_gather_work,
+            (),
+            (),
+            inp_split_sizes,
+        )
+
+    def fast_wait_for_unshard() -> None:
+        res = group._all_gather_result
+        if res is None:
+            return
+        if res.param_all_gather_input_dtypes or compiled_autograd_enabled() or torch._dynamo.is_compiling():
+            orig_wait_for_unshard()
+            return
+        async_op = res.all_gather_work is not None
+        if group._training_state == _forward and (prev_all_gather_state := group.comm_ctx.all_gather_state):
+            group._wait_all_gather_streams_on_event(prev_all_gather_state.event)
+            group.comm_ctx.all_gather_state = None
+        with torch.no_grad():
+            if res.all_gather_event is not None:
+                device_handle.current_stream().wait_event(res.all_gather_event)
+            if isinstance(res.all_gather_work, dist.distributed_c10d.Work):
+                res.all_gather_work.wait()
+            if unit_storage.size() != total_bytes:
+                unit_storage.resize_(total_bytes)
+            if not plan_initialized:
+                _init_unit_views()
+            ag_2d = res.all_gather_output.view(world_size, -1)
+            with torch.autograd._unsafe_preserve_version_counter(copy_out_views_tuple):
+                torch.ops.fsdp.split_with_sizes_copy(ag_2d, inp_split_sizes, dim=1, out=copy_out_views)
+        fast_to_unsharded()
+        copy_out_event = device_handle.Event()
+        copy_out_event.record()
+        if not async_op and group._training_state == _forward:
+            group.comm_ctx.all_gather_state = AllGatherState(res, copy_out_event)
+        else:
+            group._wait_all_gather_streams_on_event(copy_out_event)
+        group._all_gather_result = None
+
+    group._to_unsharded = fast_to_unsharded
+    group._to_sharded = fast_to_sharded
+    group.unshard = fast_unshard
+    group.wait_for_unshard = fast_wait_for_unshard
+    group._halo_fast_all_gather_installed = True
+    return True
+
+
+def _install_fast_all_gather(group: FSDPParamGroup) -> None:
+    """Arm one-shot activation of the fast AllGather path on ``group``'s first ``unshard()`` (after FSDP2's
+    ``lazy_init`` has populated ``orig_dtype``/``param_dtype`` and without touching unused isolated groups)."""
+    if getattr(group, "_halo_fast_all_gather_armed", False):
+        return
+    if not isinstance(group.mesh_info, FSDPMeshInfo) or not group.fsdp_params:
+        return
+    if group._all_gather_process_group.size() <= 1:
+        return
+    orig_unshard = group.unshard
+
+    def lazy_arm_unshard(async_op: bool = False) -> None:
+        if _activate_fast_all_gather(group, orig_unshard):
+            group.unshard(async_op)
+        else:
+            orig_unshard(async_op)
+
+    group.unshard = lazy_arm_unshard
+    group._halo_fast_all_gather_armed = True
+
+
 def _install_unit_hooks(unit: list[nn.Module]) -> None:
     """Replace torch's forward hooks on a multi-layer ``fully_shard`` group so its layers train as in groups of their
     own, per-layer GC included. The first layer's pre-forward and the last's post-forward bracket the forward, and each
@@ -250,11 +529,7 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     state._pre_forward_hook_handle.remove()
     first, last = unit[0], unit[-1]
     policy = state._mp_policy
-    cast = (
-        functools.partial(_cast_fp_tensor, policy.param_dtype)
-        if policy.cast_forward_inputs and policy.param_dtype
-        else None
-    )
+    cast_dtype = policy.param_dtype if policy.cast_forward_inputs and policy.param_dtype else None
 
     @disable_if_config_true
     def first_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
@@ -272,8 +547,9 @@ def _install_unit_hooks(unit: list[nn.Module]) -> None:
     @disable_if_config_true
     def later_pre_forward(module: nn.Module, args: tuple, kwargs: dict) -> tuple[tuple, dict]:
         # FSDP2's pre-forward casts unless the group is in PRE_BACKWARD, as in a non-reentrant recompute.
-        if cast is not None and state._training_state != TrainingState.PRE_BACKWARD:
-            args, kwargs = _apply_to_tensors(cast, args), _apply_to_tensors(cast, kwargs)
+        if cast_dtype is not None and state._training_state != TrainingState.PRE_BACKWARD:
+            args = _cast_value_if_needed(cast_dtype, args)
+            kwargs = _cast_value_if_needed(cast_dtype, kwargs)
         if is_bw() and not group.is_unsharded:
             group.unshard()
             group.wait_for_unshard()
@@ -596,6 +872,8 @@ def apply_fsdp2_per_layer(
             for module in {embed_backbone, model}:
                 if _group_holds_any_param(module, media_trainable_ids):
                     _agree_grad_presence_before_reducing(module)
+    for group in fsdp2_param_groups(model):
+        _install_fast_all_gather(group)
     return sharded
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from itertools import chain
+from operator import attrgetter
 
 import torch
 import torch.distributed as dist
@@ -18,6 +19,8 @@ from halo.hardware import current_device
 from halo.kernels.grad_norm import multi_tensor_l2_norm_sq
 from halo.trainers.parallelism.ep_layers import require_ep_config
 from halo.trainers.parallelism.parameter_memos import ParameterMemoMixin
+
+_get_grad = attrgetter("grad")
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -198,7 +201,17 @@ class GradientClippingMixin(ParameterMemoMixin):
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
-            params = trainable_clip_params(parameters)
+            validated = getattr(self, "_validated_clip_params", None)
+            if validated is not None and parameters is validated:
+                cached = getattr(self, "_clip_trainable_cache", None)
+                if cached is not None and cached[0] is validated:
+                    params = cached[1]
+                else:
+                    params = [p for p in validated if p.requires_grad]
+                    self._clip_trainable_cache = (validated, params, frozenset(map(id, params)))
+                    self._clip_bucket_split_cache = None
+            else:
+                params = trainable_clip_params(parameters)
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
@@ -227,8 +240,11 @@ class GradientClippingMixin(ParameterMemoMixin):
         opt_ids = optimizer_param_ids(self, optimizer)
         # When clipped params and optimizer params are the exact same parameter objects, their grad-bearing subsets
         # are guaranteed identical without inspecting p.grad on every parameter.
-        if len(params) == len(opt_ids) and frozenset(map(id, params)) == opt_ids:
-            return optimizer
+        if len(params) == len(opt_ids):
+            cached = getattr(self, "_clip_trainable_cache", None)
+            param_ids = cached[2] if cached is not None and cached[1] is params else frozenset(map(id, params))
+            if param_ids == opt_ids:
+                return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -306,11 +322,57 @@ class GradientClippingMixin(ParameterMemoMixin):
             "other": other_shards,
         }
         if self._device_mesh is None:
+            _tensor_cls = torch.Tensor
+            _dtensor_cls = DTensor
+            trainable_cache = getattr(self, "_clip_trainable_cache", None)
+            if trainable_cache is not None and trainable_cache[1] is params:
+                split_cache = getattr(self, "_clip_bucket_split_cache", None)
+                if (
+                    split_cache is not None
+                    and split_cache[0] is params
+                    and split_cache[1] is expert_ids
+                    and split_cache[2] == len(expert_ids)
+                ):
+                    expert_params, non_expert_params = split_cache[3], split_cache[4]
+                else:
+                    expert_params = [p for p in params if id(p) in expert_ids]
+                    non_expert_params = [p for p in params if id(p) not in expert_ids]
+                    self._clip_bucket_split_cache = (
+                        params,
+                        expert_ids,
+                        len(expert_ids),
+                        expert_params,
+                        non_expert_params,
+                    )
+                for grad in map(_get_grad, expert_params):
+                    if grad is None:
+                        continue
+                    t = type(grad)
+                    if t is _tensor_cls:
+                        expert_shards.append(grad)
+                    elif t is _dtensor_cls or isinstance(grad, _dtensor_cls):
+                        expert_shards.append(grad._local_tensor)
+                    else:
+                        expert_shards.append(grad)
+                for grad in map(_get_grad, non_expert_params):
+                    if grad is None:
+                        continue
+                    t = type(grad)
+                    if t is _dtensor_cls:
+                        fsdp_shards.append(grad._local_tensor)
+                    elif t is _tensor_cls:
+                        other_shards.append(grad)
+                    elif isinstance(grad, _dtensor_cls):
+                        fsdp_shards.append(grad._local_tensor)
+                    else:
+                        other_shards.append(grad)
+                return shards
             for param in params:
                 grad = param.grad
                 if grad is None:
                     continue
-                is_dtensor = type(grad) is not torch.Tensor and isinstance(grad, DTensor)
+                t = type(grad)
+                is_dtensor = t is _dtensor_cls or (t is not _tensor_cls and isinstance(grad, _dtensor_cls))
                 local = grad._local_tensor if is_dtensor else grad
                 if id(param) in expert_ids:
                     expert_shards.append(local)
@@ -381,7 +443,14 @@ class GradientClippingMixin(ParameterMemoMixin):
         if is_sagemaker_mp_enabled() and self.args.fp16:
             return super()._clip_grad_norm(model)
         params = self._memoized_over_parameters("clip_params", model, lambda: list(model.parameters()))
-        return self.accelerator.clip_grad_norm_(params, self.args.max_grad_norm)
+        state = getattr(self, "state", None)
+        if state is not None:
+            self._zero_grad_params_token = (model, state.global_step, params)
+        self._validated_clip_params = params
+        try:
+            return self.accelerator.clip_grad_norm_(params, self.args.max_grad_norm)
+        finally:
+            self._validated_clip_params = None
 
     def _has_mixed_mesh_grads(self, model) -> bool:
         """Always ``False``: HF would send mixed DTensor/plain gradients to its own per-mesh norm, bypassing the
