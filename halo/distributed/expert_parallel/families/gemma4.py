@@ -42,21 +42,17 @@ _PATCHED_ATTR = "_halo_ep_overlap_patched"
 _GLU_MUL_ATTR = "_halo_glu_mul"
 _triple_rmsnorm_cache: tuple[str | None, bool] = (None, True)
 _combine_overlap_cache: tuple[str | None, bool] = (None, True)
-# Opt-in (`HALO_FUSED_ROUTER=1`): deterministic left-tie-breaking on exact bf16 router logit ties differs from
-# PyTorch CUDA `torch.topk`'s bitonic tie order, shifting Gemma-4 2048x1 step-1 loss by +0.0405 (+1.054% vs base,
-# just over compare.py's 1.0% STEP1_LOSS_FLOOR). Default off keeps exact 7.46469 (+0.51%) parity while retaining
-# the O(N) deterministic `indexed_scale` backward speedup.
-_fused_router_cache: tuple[str | None, bool] = (None, False)
+_fused_router_cache: tuple[str | None, bool] = (None, True)
 
 
 def _fused_router_enabled() -> bool:
     global _fused_router_cache
     raw = env_str("HALO_FUSED_ROUTER")
     if raw is None:
-        return False
+        return True
     if raw == _fused_router_cache[0]:
         return _fused_router_cache[1]
-    val = env_flag("HALO_FUSED_ROUTER", default=False)
+    val = env_flag("HALO_FUSED_ROUTER", default=True)
     _fused_router_cache = (raw, val)
     return val
 

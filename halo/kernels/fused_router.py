@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from halo.kernels.indexed_scale import _indexed_scale_bwd_cuda, indexed_scale, warm_indexed_scale_kernel
 
@@ -88,10 +89,12 @@ def _fused_router_fwd_kernel(
     z = tl.load(scores_ptr + r_offs[:, None] * E + e_offs[None, :], mask=mask, other=0.0).to(tl.float32)
     z = tl.where(e_mask[None, :], z, -float("inf"))
 
-    # Full-row fp32 softmax matching F.softmax(expert_scores, dim=-1, dtype=torch.float32).
+    # Full-row fp32 softmax matching F.softmax(expert_scores, dim=-1, dtype=torch.float32) using IEEE libdevice.exp
+    # and round-to-nearest tl.div_rn (Triton's tl.exp and / lower to ex2.approx.f32 and div.approx.f32, whose 2-ULP
+    # drift amplifies across Gemma-4's 30-layer bf16 router ties).
     z_max = tl.max(z, axis=1)[:, None]
-    ex = tl.where(e_mask[None, :], tl.exp(z - z_max), 0.0)
-    cur = tl.where(e_mask[None, :], ex / tl.sum(ex, axis=1)[:, None], -float("inf"))
+    ex = tl.where(e_mask[None, :], libdevice.exp(z - z_max), 0.0)
+    cur = tl.where(e_mask[None, :], tl.div_rn(ex, tl.sum(ex, axis=1)[:, None]), -float("inf"))
 
     # Deterministic top-K extraction in registers (smallest index wins ties).
     k_offs = tl.arange(0, K_PAD)
@@ -106,7 +109,7 @@ def _fused_router_fwd_kernel(
         cur = tl.where(e_offs[None, :] == idx_k[:, None], -float("inf"), cur)
 
     top_v = tl.where(k_mask[None, :], top_v, 0.0)
-    norm_w = top_v / tl.sum(top_v, axis=1)[:, None]
+    norm_w = tl.div_rn(top_v, tl.sum(top_v, axis=1)[:, None])
 
     out_mask = r_mask[:, None] & k_mask[None, :]
     scales = tl.load(scale_ptr + top_i, mask=out_mask, other=0.0).to(tl.float32)
