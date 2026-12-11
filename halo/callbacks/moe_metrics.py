@@ -285,17 +285,22 @@ class MoEMetricsCallback(MoELoadMetricsBase):
         self._model_type: str | None = None
         self._warned_logits_only: set = set()
         self._warned_empty = False
+        # Set uniformly on every rank when on_train_begin declines wiring (e.g. output_router_logits=False).
+        self._wiring_declined = False
 
     def on_train_begin(self, args, state, control, **kwargs):
         model = kwargs.get("model")
         if model is None:
             return
+        self._wiring_declined = False
         cfg = getattr(model, "config", None)
         if cfg is None:
+            self._wiring_declined = True
             if is_global_main_process():
                 logger.warning("MoEMetricsCallback: model has no config; skipping wiring.")
             return
         if router_logits_forced_off(cfg):
+            self._wiring_declined = True
             # Re-enabling here would undo the balancing strategy's decision to leave it off.
             if is_global_main_process():
                 logger.warning(
@@ -306,6 +311,7 @@ class MoEMetricsCallback(MoELoadMetricsBase):
             return
         if not get_config_field(cfg, "output_router_logits", False):
             if not self.enable_router_logits:
+                self._wiring_declined = True
                 if is_global_main_process():
                     logger.info(
                         "MoEMetricsCallback: output_router_logits is off and no balancing mode requires "
@@ -341,6 +347,10 @@ class MoEMetricsCallback(MoELoadMetricsBase):
     @torch.no_grad()
     def on_step_end(self, args, state, control, **kwargs):
         counters = self._counters
+        # When on_train_begin declined wiring uniformly across ranks (no hooks registered and no counters),
+        # skip the rank_max collective and host sync entirely.
+        if self._wiring_declined and not counters:
+            return
         self._count_step(state.global_step, counters)
         # The gate reads rank-uniform trainer state, so no rank can skip the collective below.
         if state.global_step % self.log_every_n_steps != 0:

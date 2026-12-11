@@ -90,5 +90,17 @@ def test_non_logging_step_issues_no_collective_on_any_rank(recording_dist):
     assert torch.equal(cb._counters[0], torch.zeros(4)), "counters must still be zeroed each step"
 
 
+def test_declined_wiring_issues_no_collective_on_any_rank(recording_dist):
+    """When on_train_begin declines wiring uniformly (output_router_logits off), on_step_end skips rank_max."""
+    model = type("M", (), {"config": type("C", (), {"output_router_logits": False})()})()
+    cb = MoEMetricsCallback(topk=1, enable_router_logits=False)
+    cb.on_train_begin(args=None, state=None, control=None, model=model)
+    assert cb._hook_handles == [] and cb._wiring_declined is True
+
+    cb.on_step_end(args=None, state=_State(global_step=1), control=None)
+
+    assert recording_dist.calls == [], f"declined callback must issue no collective, got {recording_dist.calls}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
