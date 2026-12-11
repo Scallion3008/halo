@@ -46,22 +46,24 @@ _warned_env: set = set()
 # Keys apart the private per-layer arenas built when sharing is off.
 _arena_serial = itertools.count()
 _deepep_env_configured = False
-# Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64) pair for capacity all-reduce without pageable H2D.
-_capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# Per-CUDA-device (pinned host 1-elem int64, device 1-elem int64, private CUDA stream) triple for capacity
+# all-reduce without pageable H2D or blocking behind Layer-0 main-stream compute.
+_capacity_buffers: dict[int, tuple[torch.Tensor, torch.Tensor, torch.cuda.Stream]] = {}
 
 
-def _capacity_buffer_pair(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor]:
+def _capacity_buffer_state(device: torch.device | int) -> tuple[torch.Tensor, torch.Tensor, torch.cuda.Stream]:
     idx = (
         device
         if isinstance(device, int)
         else (device.index if device.index is not None else torch.cuda.current_device())
     )
-    pair = _capacity_buffers.get(idx)
-    if pair is None:
+    state = _capacity_buffers.get(idx)
+    if state is None:
         host = torch.empty((1,), dtype=torch.int64, pin_memory=True)
         dev = torch.empty((1,), dtype=torch.int64, device=f"cuda:{idx}")
-        pair = _capacity_buffers[idx] = (host, dev)
-    return pair
+        stream = torch.cuda.Stream(device=idx)
+        state = _capacity_buffers[idx] = (host, dev, stream)
+    return state
 
 
 @lru_cache(maxsize=1)
@@ -295,18 +297,26 @@ class _ElasticBackend(DeepEPBackend):
     def ensure(self, num_tokens: int, num_topk: int, *, deterministic: bool) -> None:
         d = self._d
         needed = self._resolve_capacity(num_tokens, num_topk)
-        reject_oversized_dispatch(needed, spans_domains=d.spans_domains)
+        if d.spans_domains:
+            reject_oversized_dispatch(needed, spans_domains=True)
 
         # A changed top-k reshapes the wire and a changed mode (a forward ahead of Trainer.__init__)
         # rebuilds the buffer, so this layer moves to the arena for the new kind.
-        mode_changed = self._arena is not None and self._arena.deterministic != deterministic
-        new_kind = num_topk != self._num_topk or mode_changed
-        if self.buffer is not None and needed <= self._arena.capacity and not new_kind:
+        arena = self._arena
+        if (
+            arena is not None
+            and arena.buffer is not None
+            and needed <= arena.capacity
+            and num_topk == self._num_topk
+            and arena.deterministic == deterministic
+        ):
             return
+        mode_changed = arena is not None and arena.deterministic != deterministic
+        new_kind = num_topk != self._num_topk or mode_changed
 
         _configure_deepep_env(d.spans_domains)
-        if self._arena is not None and new_kind:
-            self._arena.release(free_buffer=True)
+        if arena is not None and new_kind:
+            arena.release(free_buffer=True)
             self._arena = None
         if self._arena is None:
             self._arena = _ElasticArena.acquire(
@@ -339,15 +349,28 @@ class _ElasticBackend(DeepEPBackend):
                     f"HALO_EP_CAPACITY_DEDUP=0 to size every layer with its own all-reduce."
                 )
             return cached
-        if torch.cuda.is_available() and dist.is_initialized() and isinstance(d.dispatch_group, dist.ProcessGroup):
-            host_cap, dev_cap = _capacity_buffer_pair(torch.cuda.current_device())
+        if (
+            torch.cuda.is_available()
+            and dist.is_initialized()
+            and isinstance(d.dispatch_group, dist.ProcessGroup)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            host_cap, dev_cap, cap_stream = _capacity_buffer_state(torch.cuda.current_device())
             host_cap[0] = num_tokens
-            dev_cap.copy_(host_cap, non_blocking=True)
-            cap = dev_cap
+            # Run the 8-byte capacity all-reduce on a private stream decoupled from the main stream:
+            # ``num_tokens`` is already known on CPU, so syncing only ``cap_stream`` avoids stalling
+            # the CPU behind Layer-0 attention and FSDP2 collectives queued on the main stream.
+            with torch.cuda.stream(cap_stream):
+                dev_cap.copy_(host_cap, non_blocking=True)
+                dist.all_reduce(dev_cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+                host_cap.copy_(dev_cap, non_blocking=True)
+            cap_stream.synchronize()
+            max_tokens = int(host_cap[0].item())
         else:
             cap = torch.tensor([num_tokens], device="cuda", dtype=torch.int64)
-        dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
-        needed = ep_dispatch_capacity(int(cap.item()))
+            dist.all_reduce(cap, op=dist.ReduceOp.MAX, group=d.dispatch_group)
+            max_tokens = int(cap.item())
+        needed = ep_dispatch_capacity(max_tokens)
         if EP_CAPACITY_DEDUP:
             capacity_scope.store(d.dispatch_group, gid, num_topk, needed)
         return needed
@@ -380,39 +403,53 @@ class _ElasticBackend(DeepEPBackend):
         )
 
     def dispatch_forward(self, x, topk_idx, topk_weights):
-        recv_x, recv_topk_idx, recv_topk_weights, handle, _ = self.buffer.dispatch(
-            self._pad(x),
+        arena = self._arena
+        needs_pad = self._needs_pad
+        recv_x, recv_topk_idx, recv_topk_weights, handle, _ = arena.buffer.dispatch(
+            self._pad(x) if needs_pad else x,
             topk_idx=topk_idx,
             topk_weights=topk_weights,
             num_experts=self._d.num_experts,
-            num_max_tokens_per_rank=self._arena.capacity,
+            num_max_tokens_per_rank=arena.capacity,
             num_sms=self._resolved_num_sms,
             num_qps=DEEPEP_NUM_QPS,
         )
         recv_counts = tuple(handle.num_recv_tokens_per_expert_list)
-        return self._slice(recv_x), recv_topk_idx, recv_topk_weights, handle, recv_counts
+        return self._slice(recv_x) if needs_pad else recv_x, recv_topk_idx, recv_topk_weights, handle, recv_counts
 
     # ``num_qps`` is passed on the combines too: a combine inherits only ``num_sms`` from the handle and
     # recomputes the QP count, so without it the knob would cover only the dispatch half.
 
     def dispatch_backward(self, grad_recv_x, grad_recv_topk_weights, handle):
-        grad_x, grad_w, _ = self.buffer.combine(
-            self._pad(grad_recv_x), handle=handle, topk_weights=grad_recv_topk_weights, num_qps=DEEPEP_NUM_QPS
+        needs_pad = self._needs_pad
+        grad_x, grad_w, _ = self._arena.buffer.combine(
+            self._pad(grad_recv_x) if needs_pad else grad_recv_x,
+            handle=handle,
+            topk_weights=grad_recv_topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(grad_x), grad_w
+        return self._slice(grad_x) if needs_pad else grad_x, grad_w
 
     def combine_forward(self, x, topk_weights, handle):
-        combined_x, _, _ = self.buffer.combine(
-            self._pad(x), handle=handle, topk_weights=topk_weights, num_qps=DEEPEP_NUM_QPS
+        needs_pad = self._needs_pad
+        combined_x, _, _ = self._arena.buffer.combine(
+            self._pad(x) if needs_pad else x,
+            handle=handle,
+            topk_weights=topk_weights,
+            num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(combined_x)
+        return self._slice(combined_x) if needs_pad else combined_x
 
     def combine_backward(self, grad_combined_x, handle):
         # num_sms must be explicit here: a handle-reuse dispatch resolves it too late, so 0 raises NoneType % int.
-        grad_x, _, _, _, _ = self.buffer.dispatch(
-            self._pad(grad_combined_x), handle=handle, num_sms=self._resolved_num_sms, num_qps=DEEPEP_NUM_QPS
+        needs_pad = self._needs_pad
+        grad_x, _, _, _, _ = self._arena.buffer.dispatch(
+            self._pad(grad_combined_x) if needs_pad else grad_combined_x,
+            handle=handle,
+            num_sms=self._resolved_num_sms,
+            num_qps=DEEPEP_NUM_QPS,
         )
-        return self._slice(grad_x)
+        return self._slice(grad_x) if needs_pad else grad_x
 
     def _pad(self, t: torch.Tensor) -> torch.Tensor:
         """Zero-pad the feature dim to the wire width in one pass (``F.pad`` makes two)."""
