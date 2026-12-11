@@ -145,6 +145,29 @@ def eager_qkv_norm_rope(
     return q_out, k_out, v_out
 
 
+def eager_qkv_norm_rope_packed(
+    qkv: torch.Tensor,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    k_eq_v: bool = False,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Reference PyTorch packed-QKV RMSNorm + RoPE + BSHD->BHSD transpose."""
+    b, s = qkv.shape[0], qkv.shape[1]
+    total_h = n_q_heads + n_kv_heads + (0 if k_eq_v else n_kv_heads)
+    qkv_4d = qkv.reshape(b, s, total_h, head_dim)
+    q = qkv_4d.narrow(2, 0, n_q_heads)
+    k = qkv_4d.narrow(2, n_q_heads, n_kv_heads)
+    v = None if k_eq_v else qkv_4d.narrow(2, n_q_heads + n_kv_heads, n_kv_heads)
+    return eager_qkv_norm_rope(q, k, v, q_weight, k_weight, cos, sin, eps=eps)
+
+
 def can_use_fused_norm_rope(
     q: torch.Tensor,
     q_weight: torch.Tensor,
@@ -224,6 +247,62 @@ def can_use_fused_qkv_norm_rope(
     if not (_MIN_HEAD_DIM <= d <= _MAX_HEAD_DIM and _is_power_of_two(d)):
         return False
     return v is None or (v.is_cuda and v.ndim == 4 and v.shape == k.shape and v.dtype == qd)
+
+
+def can_use_fused_qkv_norm_rope_packed(
+    qkv: torch.Tensor,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    k_eq_v: bool = False,
+) -> bool:
+    """Whether a packed ``[B, S, total_h * D]`` or ``[B, S, total_h, D]`` QKV tensor satisfies the fused Triton
+    kernel's preconditions."""
+    if not (
+        fused_qk_norm_rope_enabled()
+        and qkv.is_cuda
+        and q_weight.is_cuda
+        and k_weight.is_cuda
+        and cos.is_cuda
+        and sin.is_cuda
+    ):
+        return False
+    if cos.requires_grad or sin.requires_grad:
+        return False
+    if qkv.ndim not in (3, 4) or q_weight.ndim != 1 or k_weight.ndim != 1 or cos.ndim != 3 or sin.ndim != 3:
+        return False
+    if cos.shape != sin.shape or n_q_heads < 0 or n_kv_heads < 0:
+        return False
+    qd = qkv.dtype
+    if (
+        qd not in _SUPPORTED_DTYPES
+        or q_weight.dtype not in _SUPPORTED_DTYPES
+        or k_weight.dtype not in _SUPPORTED_DTYPES
+        or cos.dtype not in _SUPPORTED_DTYPES
+        or sin.dtype not in _SUPPORTED_DTYPES
+    ):
+        return False
+    b, s = qkv.shape[0], qkv.shape[1]
+    total_h = n_q_heads + n_kv_heads + (0 if k_eq_v else n_kv_heads)
+    if qkv.ndim == 3:
+        if qkv.shape[2] != total_h * head_dim:
+            return False
+    elif qkv.shape[2] != total_h or qkv.shape[3] != head_dim:
+        return False
+    if (
+        q_weight.shape[0] != head_dim
+        or k_weight.shape[0] != head_dim
+        or cos.shape[0] not in (1, b)
+        or cos.shape[1] != s
+        or cos.shape[2] != head_dim
+    ):
+        return False
+    return _MIN_HEAD_DIM <= head_dim <= _MAX_HEAD_DIM and _is_power_of_two(head_dim)
 
 
 def _fwd_1d_chunk_and_grid(n_tokens: int, total_h: int, device_index: int) -> tuple[int, int]:
@@ -1461,6 +1540,181 @@ class _FusedNormRoPE(torch.autograd.Function):
         return (dxq if needs_dxq else None), dwq, None, None, None
 
 
+def _run_qkv_norm_rope_fwd(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_in: torch.Tensor,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    k_eq_v: bool,
+    eps: float,
+    need_grad: bool,
+):
+    qw_in = q_weight.contiguous()
+    kw_in = k_weight.contiguous()
+    cos_in = _ensure_unit_last_stride(cos)
+    sin_in = _ensure_unit_last_stride(sin)
+
+    b, s, hq, d = q_in.shape
+    hkv = k_in.shape[2]
+    n_tokens = b * s
+    qd = q_in.dtype
+    out_dtype = (
+        qd
+        if (cos_in.dtype == qd and sin_in.dtype == qd)
+        else torch.promote_types(torch.promote_types(qd, cos_in.dtype), sin_in.dtype)
+    )
+    dev = q_in.device
+    oq = torch.empty((b, hq, s, d), device=dev, dtype=out_dtype)
+    ok = torch.empty((b, hkv, s, d), device=dev, dtype=out_dtype)
+    ov = torch.empty((b, hkv, s, d), device=dev, dtype=k_in.dtype)
+
+    rq = torch.empty((n_tokens, hq), device=dev, dtype=torch.float32) if need_grad else oq
+    rk = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if need_grad else ok
+    rv = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if (need_grad and not k_eq_v) else ov
+
+    total_h = hq + hkv + (0 if k_eq_v else hkv)
+    if n_tokens > 0 and total_h > 0:
+        q_sb, q_ss, q_sh, _ = q_in.stride()
+        k_sb, k_ss, k_sh, _ = k_in.stride()
+        v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_in.stride()[:3]
+        oq_sb, oq_sh, oq_ss, _ = oq.stride()
+        ok_sb, ok_sh, ok_ss, _ = ok.stride()
+        ov_sb, ov_sh, ov_ss, _ = ov.stride()
+        cos_s0, cos_ss, _ = cos_in.stride()
+        sin_s0, sin_ss, _ = sin_in.stride()
+        cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+        sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
+        if d <= _FWD_TILED_MAX_HEAD_DIM:
+            _launch_fwd_tiled(
+                q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                oq, ok, ov, rq, rk, rv,
+                s, n_tokens, hq, hkv, eps,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                cos_sb, cos_ss, sin_sb, sin_ss,
+                has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d, total_h=total_h,
+            )  # fmt: skip
+        else:
+            aligned = (
+                _is_vec_aligned(q_in, k_in, oq, ok, ov, cos_in, sin_in)
+                if k_eq_v
+                else _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
+            )
+            chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, q_in.get_device())
+            _launch_fwd_1d(
+                q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
+                oq, ok, ov, rq, rk, rv,
+                s, n_tokens, chunk_t, hq, hkv, eps,
+                q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+                oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
+                cos_sb, cos_ss, sin_sb, sin_ss,
+                has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d,
+                aligned=aligned, grid_t=grid_t, total_h=total_h,
+            )  # fmt: skip
+    return oq, ok, ov, qw_in, kw_in, cos_in, sin_in, rq, rk, rv, out_dtype
+
+
+def _run_qkv_norm_rope_bwd(
+    q_in: torch.Tensor,
+    k_in: torch.Tensor,
+    v_arg: torch.Tensor,
+    qw_in: torch.Tensor,
+    kw_in: torch.Tensor,
+    cos_in: torch.Tensor,
+    sin_in: torch.Tensor,
+    rq: torch.Tensor,
+    rk: torch.Tensor,
+    rv_arg: torch.Tensor,
+    grad_q: torch.Tensor | None,
+    grad_k: torch.Tensor | None,
+    grad_v: torch.Tensor | None,
+    dxq: torch.Tensor,
+    dxk: torch.Tensor,
+    dxv: torch.Tensor,
+    *,
+    k_eq_v: bool,
+    out_dtype: torch.dtype,
+    needs_dxq: bool,
+    needs_dxk: bool,
+    needs_dxv: bool,
+    needs_dwq: bool,
+    needs_dwk: bool,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    b, s, hq, d = q_in.shape
+    hkv = k_in.shape[2]
+    n_tokens = b * s
+    dev = q_in.device
+    # In real attention backward all three gradients are present; materialize zeros only for partial synthetic calls.
+    dq_in = (
+        _ensure_unit_last_stride(grad_q)
+        if grad_q is not None
+        else torch.zeros((b, hq, s, d), device=dev, dtype=out_dtype)
+    )
+    dk_in = (
+        _ensure_unit_last_stride(grad_k)
+        if grad_k is not None
+        else torch.zeros((b, hkv, s, d), device=dev, dtype=out_dtype)
+    )
+    dv_in = (
+        _ensure_unit_last_stride(grad_v)
+        if grad_v is not None
+        else torch.zeros((b, hkv, s, d), device=dev, dtype=k_in.dtype)
+    )
+
+    total_h = hq + hkv + (0 if k_eq_v else hkv)
+    dev_idx = q_in.get_device()
+    stream_ptr = _cuda_stream_ptr(dev, dev_idx)
+    p_tok = _bwd_p_tok(n_tokens, total_h, dev_idx)
+
+    dwq_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 0, hq * p_tok, d) if needs_dwq else dxq
+    dwk_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 1, hkv * p_tok, d) if needs_dwk else dxk
+
+    q_sb, q_ss, q_sh, _ = q_in.stride()
+    k_sb, k_ss, k_sh, _ = k_in.stride()
+    v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_arg.stride()[:3]
+    dq_sb, dq_sh, dq_ss, _ = dq_in.stride()
+    dk_sb, dk_sh, dk_ss, _ = dk_in.stride()
+    dv_sb, dv_sh, dv_ss, _ = dv_in.stride()
+    dxq_sb, dxq_ss, dxq_sh, _ = dxq.stride()
+    dxk_sb, dxk_ss, dxk_sh, _ = dxk.stride()
+    dxv_sb, dxv_ss, dxv_sh = (dxk_sb, dxk_ss, dxk_sh) if k_eq_v else dxv.stride()[:3]
+    cos_s0, cos_ss, _ = cos_in.stride()
+    sin_s0, sin_ss, _ = sin_in.stride()
+    cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
+    sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
+    aligned = (
+        _is_vec_aligned(q_in, k_in, dq_in, dk_in, dv_in, dxq, dxk, cos_in, sin_in)
+        if k_eq_v
+        else _is_vec_aligned(q_in, k_in, v_arg, dq_in, dk_in, dv_in, dxq, dxk, dxv, cos_in, sin_in)
+    )
+
+    _launch_bwd(
+        q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in,
+        rq, rk, rv_arg,
+        dq_in, dk_in, dv_in,
+        dxq, dxk, dxv,
+        dwq_p, dwk_p,
+        s, n_tokens, hq, hkv,
+        q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
+        dq_sb, dq_sh, dq_ss, dk_sb, dk_sh, dk_ss, dv_sb, dv_sh, dv_ss,
+        dxq_sb, dxq_ss, dxq_sh, dxk_sb, dxk_ss, dxk_sh, dxv_sb, dxv_ss, dxv_sh,
+        cos_sb, cos_ss, sin_sb, sin_ss,
+        has_kv=True, k_eq_v=k_eq_v,
+        needs_dxq=needs_dxq, needs_dxk=needs_dxk, needs_dxv=needs_dxv,
+        needs_dwq=needs_dwq, needs_dwk=needs_dwk,
+        head_dim=d, aligned=aligned, p_tok=p_tok, total_h=total_h,
+        dev_idx=dev_idx, stream_ptr=stream_ptr,
+    )  # fmt: skip
+
+    dwq = dwq_p.sum(dim=0).to(qw_in.dtype) if needs_dwq else None
+    dwk = dwk_p.sum(dim=0).to(kw_in.dtype) if needs_dwk else None
+    return dwq, dwk
+
+
 class _FusedQKVNormRoPE(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -1478,70 +1732,11 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
         k_in = _ensure_unit_last_stride(k)
         k_eq_v = v is None
         v_in = k_in if k_eq_v else _ensure_unit_last_stride(v)
-        qw_in = q_weight.contiguous()
-        kw_in = k_weight.contiguous()
-        cos_in = _ensure_unit_last_stride(cos)
-        sin_in = _ensure_unit_last_stride(sin)
-
-        b, s, hq, d = q_in.shape
-        hkv = k_in.shape[2]
-        n_tokens = b * s
-        qd = q_in.dtype
-        out_dtype = (
-            qd
-            if (cos_in.dtype == qd and sin_in.dtype == qd)
-            else torch.promote_types(torch.promote_types(qd, cos_in.dtype), sin_in.dtype)
-        )
-        dev = q_in.device
-        oq = torch.empty((b, hq, s, d), device=dev, dtype=out_dtype)
-        ok = torch.empty((b, hkv, s, d), device=dev, dtype=out_dtype)
-        ov = torch.empty((b, hkv, s, d), device=dev, dtype=k_in.dtype)
-
         nig = ctx.needs_input_grad
         need_grad = nig[0] or nig[1] or nig[2] or nig[3] or nig[4]
-        rq = torch.empty((n_tokens, hq), device=dev, dtype=torch.float32) if need_grad else oq
-        rk = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if need_grad else ok
-        rv = torch.empty((n_tokens, hkv), device=dev, dtype=torch.float32) if (need_grad and not k_eq_v) else ov
-
-        total_h = hq + hkv + (0 if k_eq_v else hkv)
-        if n_tokens > 0 and total_h > 0:
-            q_sb, q_ss, q_sh, _ = q_in.stride()
-            k_sb, k_ss, k_sh, _ = k_in.stride()
-            v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_in.stride()[:3]
-            oq_sb, oq_sh, oq_ss, _ = oq.stride()
-            ok_sb, ok_sh, ok_ss, _ = ok.stride()
-            ov_sb, ov_sh, ov_ss, _ = ov.stride()
-            cos_s0, cos_ss, _ = cos_in.stride()
-            sin_s0, sin_ss, _ = sin_in.stride()
-            cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
-            sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
-            if d <= _FWD_TILED_MAX_HEAD_DIM:
-                _launch_fwd_tiled(
-                    q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
-                    oq, ok, ov, rq, rk, rv,
-                    s, n_tokens, hq, hkv, eps,
-                    q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
-                    oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
-                    cos_sb, cos_ss, sin_sb, sin_ss,
-                    has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d, total_h=total_h,
-                )  # fmt: skip
-            else:
-                aligned = (
-                    _is_vec_aligned(q_in, k_in, oq, ok, ov, cos_in, sin_in)
-                    if k_eq_v
-                    else _is_vec_aligned(q_in, k_in, v_in, oq, ok, ov, cos_in, sin_in)
-                )
-                chunk_t, grid_t = _fwd_1d_chunk_and_grid(n_tokens, total_h, q_in.get_device())
-                _launch_fwd_1d(
-                    q_in, k_in, v_in, qw_in, kw_in, cos_in, sin_in,
-                    oq, ok, ov, rq, rk, rv,
-                    s, n_tokens, chunk_t, hq, hkv, eps,
-                    q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
-                    oq_sb, oq_sh, oq_ss, ok_sb, ok_sh, ok_ss, ov_sb, ov_sh, ov_ss,
-                    cos_sb, cos_ss, sin_sb, sin_ss,
-                    has_kv=True, k_eq_v=k_eq_v, store_rstd=need_grad, head_dim=d,
-                    aligned=aligned, grid_t=grid_t, total_h=total_h,
-                )  # fmt: skip
+        oq, ok, ov, qw_in, kw_in, cos_in, sin_in, rq, rk, rv, out_dtype = _run_qkv_norm_rope_fwd(
+            q_in, k_in, v_in, q_weight, k_weight, cos, sin, k_eq_v=k_eq_v, eps=eps, need_grad=need_grad
+        )
         if need_grad:
             ctx.set_materialize_grads(False)
             ctx.save_for_backward(
@@ -1575,10 +1770,9 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
         if not (needs_dxq or needs_dwq or needs_dxk or needs_dwk or needs_dxv):
             return None, None, None, None, None, None, None, None
 
-        b, s, hq, d = q_in.shape
+        b, s, hq, _ = q_in.shape
         hkv = k_in.shape[2]
-        n_tokens = b * s
-        if n_tokens == 0 or (hq == 0 and hkv == 0):
+        if b * s == 0 or (hq == 0 and hkv == 0):
             return (
                 torch.zeros_like(q_in) if needs_dxq else None,
                 torch.zeros_like(k_in) if needs_dxk else None,
@@ -1591,82 +1785,146 @@ class _FusedQKVNormRoPE(torch.autograd.Function):
             )
 
         dev = q_in.device
-        # In real attention backward all three gradients are present; materialize zeros only for partial synthetic calls.
-        dq_in = (
-            _ensure_unit_last_stride(grad_q)
-            if grad_q is not None
-            else torch.zeros((b, hq, s, d), device=dev, dtype=ctx.out_dtype)
-        )
-        dk_in = (
-            _ensure_unit_last_stride(grad_k)
-            if grad_k is not None
-            else torch.zeros((b, hkv, s, d), device=dev, dtype=ctx.out_dtype)
-        )
-        dv_in = (
-            _ensure_unit_last_stride(grad_v)
-            if grad_v is not None
-            else torch.zeros((b, hkv, s, d), device=dev, dtype=k_in.dtype)
-        )
-
-        total_h = hq + hkv + (0 if k_eq_v else hkv)
-        dev_idx = q_in.get_device()
-        stream_ptr = _cuda_stream_ptr(dev, dev_idx)
-        p_tok = _bwd_p_tok(n_tokens, total_h, dev_idx)
-
         dxq = torch.empty(q_in.shape, device=dev, dtype=q_in.dtype) if needs_dxq else q_in
         dxk = torch.empty(k_in.shape, device=dev, dtype=k_in.dtype) if needs_dxk else k_in
         v_arg = k_in if k_eq_v else v_in
         rv_arg = rk if k_eq_v else rv
         dxv = dxk if k_eq_v else (torch.empty(v_in.shape, device=dev, dtype=v_in.dtype) if needs_dxv else v_in)
 
-        dwq_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 0, hq * p_tok, d) if needs_dwq else dxq
-        dwk_p = _stream_dw_scratch(dev, dev_idx, stream_ptr, 1, hkv * p_tok, d) if needs_dwk else dxk
-
-        q_sb, q_ss, q_sh, _ = q_in.stride()
-        k_sb, k_ss, k_sh, _ = k_in.stride()
-        v_sb, v_ss, v_sh = (k_sb, k_ss, k_sh) if k_eq_v else v_arg.stride()[:3]
-        dq_sb, dq_sh, dq_ss, _ = dq_in.stride()
-        dk_sb, dk_sh, dk_ss, _ = dk_in.stride()
-        dv_sb, dv_sh, dv_ss, _ = dv_in.stride()
-        dxq_sb, dxq_ss, dxq_sh, _ = dxq.stride()
-        dxk_sb, dxk_ss, dxk_sh, _ = dxk.stride()
-        dxv_sb, dxv_ss, dxv_sh = (dxk_sb, dxk_ss, dxk_sh) if k_eq_v else dxv.stride()[:3]
-        cos_s0, cos_ss, _ = cos_in.stride()
-        sin_s0, sin_ss, _ = sin_in.stride()
-        cos_sb = 0 if cos_in.shape[0] == 1 else cos_s0
-        sin_sb = 0 if sin_in.shape[0] == 1 else sin_s0
-        aligned = (
-            _is_vec_aligned(q_in, k_in, dq_in, dk_in, dv_in, dxq, dxk, cos_in, sin_in)
-            if k_eq_v
-            else _is_vec_aligned(q_in, k_in, v_arg, dq_in, dk_in, dv_in, dxq, dxk, dxv, cos_in, sin_in)
-        )
-
-        _launch_bwd(
-            q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in,
-            rq, rk, rv_arg,
-            dq_in, dk_in, dv_in,
-            dxq, dxk, dxv,
-            dwq_p, dwk_p,
-            s, n_tokens, hq, hkv,
-            q_sb, q_ss, q_sh, k_sb, k_ss, k_sh, v_sb, v_ss, v_sh,
-            dq_sb, dq_sh, dq_ss, dk_sb, dk_sh, dk_ss, dv_sb, dv_sh, dv_ss,
-            dxq_sb, dxq_ss, dxq_sh, dxk_sb, dxk_ss, dxk_sh, dxv_sb, dxv_ss, dxv_sh,
-            cos_sb, cos_ss, sin_sb, sin_ss,
-            has_kv=True, k_eq_v=k_eq_v,
+        dwq, dwk = _run_qkv_norm_rope_bwd(
+            q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in, rq, rk, rv_arg,
+            grad_q, grad_k, grad_v, dxq, dxk, dxv,
+            k_eq_v=k_eq_v, out_dtype=ctx.out_dtype,
             needs_dxq=needs_dxq, needs_dxk=needs_dxk, needs_dxv=needs_dxv,
             needs_dwq=needs_dwq, needs_dwk=needs_dwk,
-            head_dim=d, aligned=aligned, p_tok=p_tok, total_h=total_h,
-            dev_idx=dev_idx, stream_ptr=stream_ptr,
         )  # fmt: skip
-
-        dwq = dwq_p.sum(dim=0).to(qw_in.dtype) if needs_dwq else None
-        dwk = dwk_p.sum(dim=0).to(kw_in.dtype) if needs_dwk else None
         return (
             dxq if needs_dxq else None,
             dxk if needs_dxk else None,
             dxv if needs_dxv else None,
             dwq,
             dwk,
+            None,
+            None,
+            None,
+        )
+
+
+class _FusedPackedQKVNormRoPE(torch.autograd.Function):
+    """Fused QKV RMSNorm + RoPE + transpose reading a packed ``[B, S, total_h * D]`` (or ``[B, S, total_h, D]``)
+    joint-projection output in place and writing ``dQKV`` directly into one contiguous packed tensor in backward,
+    eliminating split/slice/cat copies on both sides of the projection."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        qkv: torch.Tensor,
+        n_q_heads: int,
+        n_kv_heads: int,
+        head_dim: int,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        k_eq_v: bool,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        qkv_shape = qkv.shape
+        b, s = qkv_shape[0], qkv_shape[1]
+        total_h = n_q_heads + n_kv_heads + (0 if k_eq_v else n_kv_heads)
+        qkv_in = qkv if qkv.is_contiguous() else qkv.contiguous()
+        qkv_4d = qkv_in.view(b, s, total_h, head_dim)
+        q_in = qkv_4d.narrow(2, 0, n_q_heads)
+        k_in = qkv_4d.narrow(2, n_q_heads, n_kv_heads)
+        v_in = k_in if k_eq_v else qkv_4d.narrow(2, n_q_heads + n_kv_heads, n_kv_heads)
+
+        nig = ctx.needs_input_grad
+        need_grad = nig[0] or nig[4] or nig[5]
+        oq, ok, ov, qw_in, kw_in, cos_in, sin_in, rq, rk, rv, out_dtype = _run_qkv_norm_rope_fwd(
+            q_in, k_in, v_in, q_weight, k_weight, cos, sin, k_eq_v=k_eq_v, eps=eps, need_grad=need_grad
+        )
+        if need_grad:
+            ctx.set_materialize_grads(False)
+            ctx.save_for_backward(
+                qkv_4d,
+                qw_in,
+                kw_in,
+                cos_in,
+                sin_in,
+                rq,
+                rk,
+                None if k_eq_v else rv,
+            )
+            ctx.qkv_shape = qkv_shape
+            ctx.n_q_heads = n_q_heads
+            ctx.n_kv_heads = n_kv_heads
+            ctx.k_eq_v = k_eq_v
+            ctx.out_dtype = out_dtype
+        return oq, ok, ov
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None, grad_v: torch.Tensor | None):
+        qkv_4d, qw_in, kw_in, cos_in, sin_in, rq, rk, rv = ctx.saved_tensors
+        hq = ctx.n_q_heads
+        hkv = ctx.n_kv_heads
+        k_eq_v = ctx.k_eq_v
+        nig = ctx.needs_input_grad
+        needs_dx = nig[0] and (grad_q is not None or grad_k is not None or grad_v is not None)
+        needs_dxq = needs_dx and grad_q is not None
+        needs_dxk = needs_dx and (grad_k is not None or (k_eq_v and grad_v is not None))
+        needs_dxv = (not k_eq_v) and needs_dx and grad_v is not None
+        needs_dwq = nig[4] and grad_q is not None
+        needs_dwk = nig[5] and grad_k is not None
+
+        if not (needs_dxq or needs_dxk or needs_dxv or needs_dwq or needs_dwk):
+            return None, None, None, None, None, None, None, None, None, None
+
+        b, s, _, _ = qkv_4d.shape
+        if b * s == 0 or (hq == 0 and hkv == 0):
+            return (
+                torch.zeros(ctx.qkv_shape, device=qkv_4d.device, dtype=qkv_4d.dtype) if needs_dx else None,
+                None,
+                None,
+                None,
+                torch.zeros_like(qw_in) if needs_dwq else None,
+                torch.zeros_like(kw_in) if needs_dwk else None,
+                None,
+                None,
+                None,
+                None,
+            )
+
+        q_in = qkv_4d.narrow(2, 0, hq)
+        k_in = qkv_4d.narrow(2, hq, hkv)
+        v_arg = k_in if k_eq_v else qkv_4d.narrow(2, hq + hkv, hkv)
+        rv_arg = rk if k_eq_v else rv
+
+        if needs_dx:
+            all_written = needs_dxq and needs_dxk and (k_eq_v or needs_dxv)
+            dx_qkv = torch.empty_like(qkv_4d) if all_written else torch.zeros_like(qkv_4d)
+            dxq = dx_qkv.narrow(2, 0, hq)
+            dxk = dx_qkv.narrow(2, hq, hkv)
+            dxv = dxk if k_eq_v else dx_qkv.narrow(2, hq + hkv, hkv)
+        else:
+            dx_qkv = None
+            dxq, dxk, dxv = q_in, k_in, v_arg
+
+        dwq, dwk = _run_qkv_norm_rope_bwd(
+            q_in, k_in, v_arg, qw_in, kw_in, cos_in, sin_in, rq, rk, rv_arg,
+            grad_q, grad_k, grad_v, dxq, dxk, dxv,
+            k_eq_v=k_eq_v, out_dtype=ctx.out_dtype,
+            needs_dxq=needs_dxq, needs_dxk=needs_dxk, needs_dxv=needs_dxv,
+            needs_dwq=needs_dwq, needs_dwk=needs_dwk,
+        )  # fmt: skip
+        return (
+            dx_qkv.view(ctx.qkv_shape) if dx_qkv is not None else None,
+            None,
+            None,
+            None,
+            dwq,
+            dwk,
+            None,
             None,
             None,
             None,
@@ -1703,3 +1961,28 @@ def fused_qkv_norm_rope(
     if can_use_fused_qkv_norm_rope(q, k, v, q_weight, k_weight, cos, sin):
         return _FusedQKVNormRoPE.apply(q, k, v, q_weight, k_weight, cos, sin, eps)
     return eager_qkv_norm_rope(q, k, v, q_weight, k_weight, cos, sin, eps=eps)
+
+
+def fused_qkv_norm_rope_packed(
+    qkv: torch.Tensor,
+    n_q_heads: int,
+    n_kv_heads: int,
+    head_dim: int,
+    q_weight: torch.Tensor,
+    k_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    *,
+    k_eq_v: bool = False,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused QKV RMSNorm + RoPE + transpose directly over a packed ``[B, S, total_h * D]`` joint-projection output."""
+    if can_use_fused_qkv_norm_rope_packed(
+        qkv, n_q_heads, n_kv_heads, head_dim, q_weight, k_weight, cos, sin, k_eq_v=k_eq_v
+    ):
+        return _FusedPackedQKVNormRoPE.apply(
+            qkv, n_q_heads, n_kv_heads, head_dim, q_weight, k_weight, cos, sin, k_eq_v, eps
+        )
+    return eager_qkv_norm_rope_packed(
+        qkv, n_q_heads, n_kv_heads, head_dim, q_weight, k_weight, cos, sin, k_eq_v=k_eq_v, eps=eps
+    )
