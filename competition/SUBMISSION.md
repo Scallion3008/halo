@@ -10,7 +10,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Category (optimization tracks): sft-step-time
 - Reference row (optimization tracks): gpt-oss-20b-sft-ep2
 - Best-use tracks: none
-- Team lead: @waterpingy
+- Team lead: @Scallion3008
 - Branch of the public fork that holds the final code: gptoss-opt
 
 ## What changed and why
