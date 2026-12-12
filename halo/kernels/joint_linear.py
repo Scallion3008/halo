@@ -22,9 +22,10 @@ def _in_backward_pass() -> bool:
     return torch._C._current_graph_task_id() != -1
 
 # Above this token count, individual linear GEMMs already saturate Blackwell SMs, so paying a runtime
-# ``torch.cat`` only pays off when amortized across recompute-forward + dx + dw (i.e. with grad enabled)
-# and when the fused weights are balanced (3+ projections or smallest slice >= 25% of total output width).
+# ``torch.cat`` weight copy twice per layer only pays off up to ``_MAX_TOKENS`` (and only when grad is enabled
+# and 2-way splits are balanced above ``_LARGE_M_TOKEN_THRESHOLD``).
 _LARGE_M_TOKEN_THRESHOLD = 2048
+_MAX_TOKENS = 4096
 
 
 def joint_linear_enabled() -> bool:
@@ -48,7 +49,7 @@ def can_use_joint_linear(x: torch.Tensor, modules: Sequence[nn.Module]) -> bool:
         return False
     in_features = x.shape[-1]
     n_tokens = x.numel() // in_features
-    if n_tokens > _LARGE_M_TOKEN_THRESHOLD and not torch.is_grad_enabled():
+    if n_tokens > _MAX_TOKENS or (n_tokens > _LARGE_M_TOKEN_THRESHOLD and not torch.is_grad_enabled()):
         return False
     x_dtype = x.dtype
     total_out = 0
