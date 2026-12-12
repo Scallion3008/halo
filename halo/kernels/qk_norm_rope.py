@@ -323,6 +323,39 @@ def _num_warps_for_head_dim(head_dim: int) -> int:
     return 1 if head_dim <= 512 else 2
 
 
+@triton.jit
+def _cast_rtne(x, dtype: tl.constexpr):
+    if dtype == tl.float32:
+        return x
+    return x.to(dtype, fp_downcast_rounding="rtne")
+
+
+@triton.jit
+def _add_no_fma(a, b):
+    # Separate-round fp32 add: prevents LLVM/NVPTX from contracting bf16/fp16 products into FMA,
+    # keeping fused QK-norm + RoPE bitwise-aligned with eager ``F.rms_norm`` + ``apply_rotary_pos_emb``.
+    return tl.inline_asm_elementwise(
+        "add.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
+@triton.jit
+def _sub_no_fma(a, b):
+    return tl.inline_asm_elementwise(
+        "sub.rn.f32 $0, $1, $2;",
+        "=f,f,f",
+        [a, b],
+        dtype=tl.float32,
+        is_pure=True,
+        pack=1,
+    )
+
+
 @triton.jit(
     do_not_specialize=[
         "seq_len",
@@ -406,23 +439,24 @@ def _qkv_norm_rope_fwd_tiled_kernel(
         if STORE_RSTD:
             tl.store(rq_ptr + t_offs * n_q_heads + h, rstd, mask=t_mask)
         rstd2d = rstd[:, None]
-        z1 = x1 * rstd2d * w1
-        z2 = x2 * rstd2d * w2
+        q_ty = oq_ptr.dtype.element_ty
+        z1 = _cast_rtne(x1 * rstd2d * w1, q_ty).to(tl.float32)
+        z2 = _cast_rtne(x2 * rstd2d * w2, q_ty).to(tl.float32)
         cos_base = (b * cos_sb + s * cos_ss)[:, None]
         sin_base = (b * sin_sb + s * sin_ss)[:, None]
         c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
         c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
         s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
         s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-        y1 = z1 * c1 - z2 * s1
-        y2 = z2 * c2 + z1 * s2
+        y1 = _sub_no_fma(_cast_rtne(z1 * c1, q_ty).to(tl.float32), _cast_rtne(z2 * s1, q_ty).to(tl.float32))
+        y2 = _add_no_fma(_cast_rtne(z2 * c2, q_ty).to(tl.float32), _cast_rtne(z1 * s2, q_ty).to(tl.float32))
         y_base = (b * oq_sb + s * oq_ss + h * oq_sh)[:, None]
         tl.store(
-            oq_ptr + y_base + d_offs[None, :], y1.to(oq_ptr.dtype.element_ty), mask=mask2d, eviction_policy="evict_first"
+            oq_ptr + y_base + d_offs[None, :], _cast_rtne(y1, q_ty), mask=mask2d, eviction_policy="evict_first"
         )
         tl.store(
             oq_ptr + y_base + HALF_DIM + d_offs[None, :],
-            y2.to(oq_ptr.dtype.element_ty),
+            _cast_rtne(y2, q_ty),
             mask=mask2d,
             eviction_policy="evict_first",
         )
@@ -460,26 +494,27 @@ def _qkv_norm_rope_fwd_tiled_kernel(
                     mask=mask2d,
                     eviction_policy="evict_first",
                 )
-            z1 = xh1 * w1
-            z2 = xh2 * w2
+            k_ty = ok_ptr.dtype.element_ty
+            z1 = _cast_rtne(xh1 * w1, k_ty).to(tl.float32)
+            z2 = _cast_rtne(xh2 * w2, k_ty).to(tl.float32)
             cos_base = (b * cos_sb + s * cos_ss)[:, None]
             sin_base = (b * sin_sb + s * sin_ss)[:, None]
             c1 = tl.load(cos_ptr + cos_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
             c2 = tl.load(cos_ptr + cos_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
             s1 = tl.load(sin_ptr + sin_base + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
             s2 = tl.load(sin_ptr + sin_base + HALF_DIM + d_offs[None, :], mask=mask2d, other=0.0).to(tl.float32)
-            y1 = z1 * c1 - z2 * s1
-            y2 = z2 * c2 + z1 * s2
+            y1 = _sub_no_fma(_cast_rtne(z1 * c1, k_ty).to(tl.float32), _cast_rtne(z2 * s1, k_ty).to(tl.float32))
+            y2 = _add_no_fma(_cast_rtne(z2 * c2, k_ty).to(tl.float32), _cast_rtne(z1 * s2, k_ty).to(tl.float32))
             y_base = (b * ok_sb + s * ok_ss + h * ok_sh)[:, None]
             tl.store(
                 ok_ptr + y_base + d_offs[None, :],
-                y1.to(ok_ptr.dtype.element_ty),
+                _cast_rtne(y1, k_ty),
                 mask=mask2d,
                 eviction_policy="evict_first",
             )
             tl.store(
                 ok_ptr + y_base + HALF_DIM + d_offs[None, :],
-                y2.to(ok_ptr.dtype.element_ty),
+                _cast_rtne(y2, k_ty),
                 mask=mask2d,
                 eviction_policy="evict_first",
             )
@@ -627,12 +662,13 @@ def _qkv_norm_rope_fwd_kernel(
             rstd = tl.rsqrt(mean_sq + eps)
             if STORE_RSTD:
                 tl.store(rq_ptr + bs * n_q_heads + h, rstd)
-            z1 = x1 * rstd * w1
-            z2 = x2 * rstd * w2
-            y1 = z1 * c1 - z2 * s1
-            y2 = z2 * c2 + z1 * s2
-            tl.store(oq_ptr + y_base + offs, y1.to(oq_ptr.dtype.element_ty))
-            tl.store(oq_ptr + y_base + HALF_DIM + offs, y2.to(oq_ptr.dtype.element_ty))
+            q_ty = oq_ptr.dtype.element_ty
+            z1 = _cast_rtne(x1 * rstd * w1, q_ty).to(tl.float32)
+            z2 = _cast_rtne(x2 * rstd * w2, q_ty).to(tl.float32)
+            y1 = _sub_no_fma(_cast_rtne(z1 * c1, q_ty).to(tl.float32), _cast_rtne(z2 * s1, q_ty).to(tl.float32))
+            y2 = _add_no_fma(_cast_rtne(z2 * c2, q_ty).to(tl.float32), _cast_rtne(z1 * s2, q_ty).to(tl.float32))
+            tl.store(oq_ptr + y_base + offs, _cast_rtne(y1, q_ty))
+            tl.store(oq_ptr + y_base + HALF_DIM + offs, _cast_rtne(y2, q_ty))
     elif HAS_KV:
         rem = pid_h - n_q_heads
         if rem < n_kv_heads:
@@ -663,12 +699,13 @@ def _qkv_norm_rope_fwd_kernel(
                     tl.store(rk_ptr + bs * n_kv_heads + h, rstd)
                 xh1 = x1 * rstd
                 xh2 = x2 * rstd
-                z1 = xh1 * w1
-                z2 = xh2 * w2
-                y1 = z1 * c1 - z2 * s1
-                y2 = z2 * c2 + z1 * s2
-                tl.store(ok_ptr + y_base + offs, y1.to(ok_ptr.dtype.element_ty))
-                tl.store(ok_ptr + y_base + HALF_DIM + offs, y2.to(ok_ptr.dtype.element_ty))
+                k_ty = ok_ptr.dtype.element_ty
+                z1 = _cast_rtne(xh1 * w1, k_ty).to(tl.float32)
+                z2 = _cast_rtne(xh2 * w2, k_ty).to(tl.float32)
+                y1 = _sub_no_fma(_cast_rtne(z1 * c1, k_ty).to(tl.float32), _cast_rtne(z2 * s1, k_ty).to(tl.float32))
+                y2 = _add_no_fma(_cast_rtne(z2 * c2, k_ty).to(tl.float32), _cast_rtne(z1 * s2, k_ty).to(tl.float32))
+                tl.store(ok_ptr + y_base + offs, _cast_rtne(y1, k_ty))
+                tl.store(ok_ptr + y_base + HALF_DIM + offs, _cast_rtne(y2, k_ty))
                 if K_EQ_V:
                     ov_base = b * ov_sb + s * ov_ss + h * ov_sh
                     if ALIGNED:
@@ -837,10 +874,17 @@ def _qkv_norm_rope_bwd_kernel(
             rstd = tl.load(rq_ptr + bs * n_q_heads + h)
             xh1 = x1 * rstd
             xh2 = x2 * rstd
+            q_ty = dq_ptr.dtype.element_ty
             dy1 = tl.load(dq_ptr + dy_base + offs).to(tl.float32)
             dy2 = tl.load(dq_ptr + dy_base + HALF_DIM + offs).to(tl.float32)
-            dz1 = dy1 * c1 + dy2 * s2
-            dz2 = dy2 * c2 - dy1 * s1
+            dz1 = _cast_rtne(
+                _add_no_fma(_cast_rtne(dy1 * c1, q_ty).to(tl.float32), _cast_rtne(dy2 * s2, q_ty).to(tl.float32)),
+                q_ty,
+            ).to(tl.float32)
+            dz2 = _cast_rtne(
+                _sub_no_fma(_cast_rtne(dy2 * c2, q_ty).to(tl.float32), _cast_rtne(dy1 * s1, q_ty).to(tl.float32)),
+                q_ty,
+            ).to(tl.float32)
             if NEEDS_DWQ:
                 acc_dw1 += dz1 * xh1
                 acc_dw2 += dz2 * xh2
@@ -892,10 +936,21 @@ def _qkv_norm_rope_bwd_kernel(
                 rstd = tl.load(rk_ptr + bs * n_kv_heads + h)
                 xh1 = x1 * rstd
                 xh2 = x2 * rstd
+                k_ty = dk_ptr.dtype.element_ty
                 dyk1 = tl.load(dk_ptr + dyk_base + offs).to(tl.float32)
                 dyk2 = tl.load(dk_ptr + dyk_base + HALF_DIM + offs).to(tl.float32)
-                dzk1 = dyk1 * c1 + dyk2 * s2
-                dzk2 = dyk2 * c2 - dyk1 * s1
+                dzk1 = _cast_rtne(
+                    _add_no_fma(
+                        _cast_rtne(dyk1 * c1, k_ty).to(tl.float32), _cast_rtne(dyk2 * s2, k_ty).to(tl.float32)
+                    ),
+                    k_ty,
+                ).to(tl.float32)
+                dzk2 = _cast_rtne(
+                    _sub_no_fma(
+                        _cast_rtne(dyk2 * c2, k_ty).to(tl.float32), _cast_rtne(dyk1 * s1, k_ty).to(tl.float32)
+                    ),
+                    k_ty,
+                ).to(tl.float32)
                 if NEEDS_DWK:
                     acc_dw1 += dzk1 * xh1
                     acc_dw2 += dzk2 * xh2

@@ -30,7 +30,6 @@ from halo.kernels.rmsnorm import (
     fused_add_rms_norm,
     fused_rms_norm_residual_add,
     fused_triple_rms_norm_with_skip,
-    rms_norm_gemma,
     warm_blackwell_rmsnorm_kernels,
 )
 from halo.kernels.scalar_mul import fused_residual_add_scalar_mul, warm_scalar_mul_kernels
@@ -322,14 +321,14 @@ def _build_gemma4_decoder_layer_forward(original_forward):
         post_ffn_ln2 = mods["post_feedforward_layernorm_2"]
 
         if use_triple:
-            w_router = router.scale * router.scalar_root_size
             router_in, moe_in, mlp_in, residual = fused_triple_rms_norm_with_skip(
                 residual,
-                w_router,
+                router.scale,
                 pre_ffn_ln2.weight,
                 pre_ffn_ln.weight,
                 _norm_eps(pre_ffn_ln2),
                 side_wait_box=side_box,
+                w1_post_scale=float(router.scalar_root_size),
             )
             top_k_weights, top_k_index = _gemma4_router_tail(router, router_in.reshape(-1, hidden_dim))
             moe_input = moe_in.reshape(-1, hidden_dim)
@@ -339,11 +338,10 @@ def _build_gemma4_decoder_layer_forward(original_forward):
             # dispatch and post-dispatch sorting rather than finishing while the router is still running.
             hidden_states_flat = residual.reshape(-1, hidden_dim)
             if _can_use_direct_router_tail(router, hidden_states_flat):
-                w_router = router.scale * router.scalar_root_size
                 router_in = (
-                    F.rms_norm(hidden_states_flat, (hidden_dim,), w_router, router.eps)
-                    if can_direct_small_rms
-                    else rms_norm_gemma(hidden_states_flat, w_router, router.eps)
+                    F.rms_norm(hidden_states_flat, (hidden_dim,), None, router.eps)
+                    * router.scale
+                    * router.scalar_root_size
                 )
                 top_k_weights, top_k_index = _gemma4_router_tail(router, router_in)
             else:

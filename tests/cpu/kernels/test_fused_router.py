@@ -78,24 +78,34 @@ def test_can_use_fused_router_gates_device_and_bounds():
 def test_fused_router_kernels_compile_for_hopper_and_blackwell(target, num_experts, top_k):
     e_pad = triton.next_power_of_2(num_experts)
     k_pad = triton.next_power_of_2(top_k)
-    fwd_ce = {"E": num_experts, "E_PAD": e_pad, "TOP_K": top_k, "K_PAD": k_pad, "ROWS": fused_router._ROWS_PER_CTA}
-    fwd_ptrs = {
-        "scores_ptr": "*bf16",
-        "scale_ptr": "*bf16",
-        "out_w_ptr": "*fp32",
-        "out_idx_ptr": "*i64",
-        "norm_w_ptr": "*fp32",
-    }
-    fwd_sig = {
-        n: "constexpr" if n in fwd_ce else fwd_ptrs.get(n, "i32")
-        for n in fused_router._fused_router_fwd_kernel.arg_names
-    }
-    asm_f = triton.compile(
-        ASTSource(fn=fused_router._fused_router_fwd_kernel, signature=fwd_sig, constexprs=fwd_ce), target=target
-    ).asm
-    assert f'ttg.target = "cuda:{target.arch}"' in asm_f["ttgir"]
+    fwd_ce = {"TOP_K": top_k, "K_PAD": k_pad, "ROWS": fused_router._FWD_ROWS_PER_CTA}
+    for top_z_ty in ("*bf16", "*fp32"):
+        fwd_ptrs = {
+            "top_z_ptr": top_z_ty,
+            "top_idx_ptr": "*i64",
+            "scale_ptr": "*bf16",
+            "out_w_ptr": "*fp32",
+            "norm_w_ptr": "*fp32",
+        }
+        fwd_sig = {
+            n: "constexpr" if n in fwd_ce else fwd_ptrs.get(n, "i32")
+            for n in fused_router._fused_router_topk_tail_fwd_kernel.arg_names
+        }
+        asm_f = triton.compile(
+            ASTSource(fn=fused_router._fused_router_topk_tail_fwd_kernel, signature=fwd_sig, constexprs=fwd_ce),
+            target=target,
+        ).asm
+        assert f'ttg.target = "cuda:{target.arch}"' in asm_f["ttgir"]
 
-    bwd_ce = {**fwd_ce, "NEEDS_SCORES": True, "NEEDS_SCALE": True}
+    bwd_ce = {
+        "E": num_experts,
+        "E_PAD": e_pad,
+        "TOP_K": top_k,
+        "K_PAD": k_pad,
+        "ROWS": fused_router._ROWS_PER_CTA,
+        "NEEDS_SCORES": True,
+        "NEEDS_SCALE": True,
+    }
     bwd_ptrs = {
         "grad_w_ptr": "*fp32",
         "norm_w_ptr": "*fp32",

@@ -1,10 +1,11 @@
-"""Fused deterministic Gemma-4 router tail (``softmax -> topk -> normalize -> * per_expert_scale[idx]``).
+"""Fused Gemma-4 router tail (``topk -> softmax -> * per_expert_scale[idx]``).
 
-Replaces the 6-launch PyTorch eager tail (``softmax``, ``topk`` / ``gatherTopK`` + ``bitonicSortKVInPlace``, ``sum``,
-``div``, ``index_select``, ``mul``) with a single-launch Triton forward kernel (using deterministic left-tie-breaking
-``tl.max(..., return_indices=True)``) and an exact two-kernel backward that exploits the softmax-denominator
-cancellation identity (``u = topk(softmax(z)) / sum(topk(softmax(z))) = softmax(z_I)``) so neither ``expert_scores``
-nor ``router_probabilities`` needs to be saved for backward."""
+Replaces the 6-launch PyTorch eager tail (``F.softmax`` over all ``E`` experts, ``topk``, ``sum``, ``div``,
+``index_select``, ``mul``) and its 6-launch backward (which also saves the full ``[N, E]`` fp32 probability tensor)
+with PyTorch's exact ``torch.topk`` (preserving CUDA's exact tie-breaking order across equal bf16 logits, using fp32
+above the bf16 topk crossover) followed by a single direct-launch Triton kernel over only the ``top_k`` winners and an
+exact two-kernel backward exploiting the softmax-denominator cancellation identity
+(``u = topk(softmax(z)) / sum(topk(softmax(z))) = softmax(z_I)``)."""
 
 from __future__ import annotations
 
@@ -18,7 +19,9 @@ from halo.kernels.indexed_scale import _indexed_scale_bwd_cuda, indexed_scale, w
 
 _MAX_EXPERTS = 256
 _MAX_TOP_K = 16
+_FWD_ROWS_PER_CTA = 16
 _ROWS_PER_CTA = 4
+_FP32_TOPK_MIN_ROWS = 2049
 _INT32_MAX = 0x7FFFFFFF
 
 _get_raw_stream = getattr(torch._C, "_cuda_getCurrentRawStream", None)
@@ -66,15 +69,13 @@ def _stream_dscale_elem(device: torch.device, dev_idx: int, stream_ptr: int, n_r
 
 
 @triton.jit(do_not_specialize=["n_rows"])
-def _fused_router_fwd_kernel(
-    scores_ptr,
+def _fused_router_topk_tail_fwd_kernel(
+    top_z_ptr,
+    top_idx_ptr,
     scale_ptr,
     out_w_ptr,
-    out_idx_ptr,
     norm_w_ptr,
     n_rows,
-    E: tl.constexpr,
-    E_PAD: tl.constexpr,
     TOP_K: tl.constexpr,
     K_PAD: tl.constexpr,
     ROWS: tl.constexpr,
@@ -82,43 +83,24 @@ def _fused_router_fwd_kernel(
     pid = tl.program_id(0).to(tl.int64)
     r_offs = pid * ROWS + tl.arange(0, ROWS).to(tl.int64)
     r_mask = r_offs < n_rows
-    e_offs = tl.arange(0, E_PAD)
-    e_mask = e_offs < E
-    mask = r_mask[:, None] & e_mask[None, :]
-
-    z = tl.load(scores_ptr + r_offs[:, None] * E + e_offs[None, :], mask=mask, other=0.0).to(tl.float32)
-    z = tl.where(e_mask[None, :], z, -float("inf"))
-
-    # Full-row fp32 softmax matching F.softmax(expert_scores, dim=-1, dtype=torch.float32) using IEEE libdevice.exp
-    # and round-to-nearest tl.div_rn (Triton's tl.exp and / lower to ex2.approx.f32 and div.approx.f32, whose 2-ULP
-    # drift amplifies across Gemma-4's 30-layer bf16 router ties).
-    z_max = tl.max(z, axis=1)[:, None]
-    ex = tl.where(e_mask[None, :], libdevice.exp(z - z_max), 0.0)
-    cur = tl.where(e_mask[None, :], tl.div_rn(ex, tl.sum(ex, axis=1)[:, None]), -float("inf"))
-
-    # Deterministic top-K extraction in registers (smallest index wins ties).
     k_offs = tl.arange(0, K_PAD)
     k_mask = k_offs < TOP_K
-    top_v = tl.zeros((ROWS, K_PAD), dtype=tl.float32)
-    top_i = tl.zeros((ROWS, K_PAD), dtype=tl.int32)
-    for k in tl.static_range(TOP_K):
-        val_k, idx_k = tl.max(cur, axis=1, return_indices=True, return_indices_tie_break_left=True)
-        km = (k_offs == k)[None, :]
-        top_v = tl.where(km, val_k[:, None], top_v)
-        top_i = tl.where(km, idx_k[:, None], top_i)
-        cur = tl.where(e_offs[None, :] == idx_k[:, None], -float("inf"), cur)
+    mask = r_mask[:, None] & k_mask[None, :]
+    offs = r_offs[:, None] * TOP_K + k_offs[None, :]
 
-    top_v = tl.where(k_mask[None, :], top_v, 0.0)
-    norm_w = tl.div_rn(top_v, tl.sum(top_v, axis=1)[:, None])
+    z = tl.load(top_z_ptr + offs, mask=mask, other=-float("inf")).to(tl.float32)
+    z = tl.where(k_mask[None, :], z, -float("inf"))
+    z_max = tl.max(z, axis=1)[:, None]
+    # Exact IEEE exp + round-to-nearest div over the top-K logits matches softmax(z)[I] / sum(softmax(z)[I]) to 1 ULP.
+    ex = tl.where(k_mask[None, :], libdevice.exp(z - z_max), 0.0)
+    norm_w = tl.div_rn(ex, tl.sum(ex, axis=1)[:, None])
 
-    out_mask = r_mask[:, None] & k_mask[None, :]
-    scales = tl.load(scale_ptr + top_i, mask=out_mask, other=0.0).to(tl.float32)
+    idx = tl.load(top_idx_ptr + offs, mask=mask, other=0).to(tl.int32)
+    scales = tl.load(scale_ptr + idx, mask=mask, other=0.0).to(tl.float32)
     out_w = norm_w * scales
 
-    out_offs = r_offs[:, None] * TOP_K + k_offs[None, :]
-    tl.store(out_w_ptr + out_offs, out_w, mask=out_mask)
-    tl.store(out_idx_ptr + out_offs, top_i.to(tl.int64), mask=out_mask)
-    tl.store(norm_w_ptr + out_offs, norm_w, mask=out_mask)
+    tl.store(out_w_ptr + offs, out_w, mask=mask)
+    tl.store(norm_w_ptr + offs, norm_w, mask=mask)
 
 
 @triton.jit(do_not_specialize=["n_rows"])
@@ -218,50 +200,62 @@ class _FusedGemma4RouterTail(torch.autograd.Function):
         n_rows = scores_2d.shape[0]
         device = scores_2d.device
 
-        out_w = torch.empty((n_rows, top_k), device=device, dtype=torch.float32)
-        out_idx = torch.empty((n_rows, top_k), device=device, dtype=torch.long)
-        norm_w = torch.empty((n_rows, top_k), device=device, dtype=torch.float32)
+        if n_rows == 0:
+            out_w = torch.empty((0, top_k), device=device, dtype=torch.float32)
+            out_idx = torch.empty((0, top_k), device=device, dtype=torch.long)
+            norm_w = torch.empty((0, top_k), device=device, dtype=torch.float32)
+        else:
+            # PyTorch CUDA topk on fp32 avoids slow bf16/fp16 conversions in bitonicSortKVInPlace at large row counts
+            # while matching torch.topk(F.softmax(scores, fp32)) tie order bit-for-bit across all row counts.
+            topk_in = (
+                scores_2d.float()
+                if (scores_2d.dtype != torch.float32 and n_rows >= _FP32_TOPK_MIN_ROWS)
+                else scores_2d
+            )
+            top_z, out_idx = torch.topk(topk_in, k=top_k, dim=-1)
+            out_w = torch.empty((n_rows, top_k), device=device, dtype=torch.float32)
+            norm_w = torch.empty((n_rows, top_k), device=device, dtype=torch.float32)
 
-        if n_rows > 0:
-            e_pad = triton.next_power_of_2(num_experts)
             k_pad = triton.next_power_of_2(top_k)
-            grid_x = triton.cdiv(n_rows, _ROWS_PER_CTA)
+            grid_x = triton.cdiv(n_rows, _FWD_ROWS_PER_CTA)
             dev_idx = scores_2d.get_device()
             can_direct = (
                 (
-                    scores_2d.data_ptr()
+                    top_z.data_ptr()
+                    | out_idx.data_ptr()
                     | scale_1d.data_ptr()
                     | out_w.data_ptr()
-                    | out_idx.data_ptr()
                     | norm_w.data_ptr()
                 )
                 & 15
             ) == 0 and n_rows <= _INT32_MAX
-            fwd_key = (dev_idx, scores_2d.dtype, scale_1d.dtype, num_experts, e_pad, top_k, k_pad, _ROWS_PER_CTA)
-            entry = _lookup_compiled(_fused_router_fwd_kernel, dev_idx, _fwd_cache, fwd_key) if can_direct else None
+            fwd_key = (dev_idx, top_z.dtype, scale_1d.dtype, top_k, k_pad, _FWD_ROWS_PER_CTA)
+            entry = (
+                _lookup_compiled(_fused_router_topk_tail_fwd_kernel, dev_idx, _fwd_cache, fwd_key)
+                if can_direct
+                else None
+            )
             if entry is not None:
                 st = _cuda_stream_ptr(device, dev_idx)
                 entry[1](
                     grid_x, 1, 1, st, entry[2], entry[3], None, None, None,
-                    scores_2d, scale_1d, out_w, out_idx, norm_w, n_rows,
+                    top_z, out_idx, scale_1d, out_w, norm_w, n_rows,
                 )  # fmt: skip
             else:
-                ck = _fused_router_fwd_kernel[(grid_x,)](
-                    scores_2d,
+                ck = _fused_router_topk_tail_fwd_kernel[(grid_x,)](
+                    top_z,
+                    out_idx,
                     scale_1d,
                     out_w,
-                    out_idx,
                     norm_w,
                     n_rows,
-                    E=num_experts,
-                    E_PAD=e_pad,
                     TOP_K=top_k,
                     K_PAD=k_pad,
-                    ROWS=_ROWS_PER_CTA,
+                    ROWS=_FWD_ROWS_PER_CTA,
                     num_warps=4,
                 )
                 if can_direct:
-                    _store_compiled(_fused_router_fwd_kernel, dev_idx, _fwd_cache, fwd_key, ck)
+                    _store_compiled(_fused_router_topk_tail_fwd_kernel, dev_idx, _fwd_cache, fwd_key, ck)
 
         ctx.save_for_backward(norm_w, out_idx, scale_1d)
         ctx.orig_scores_shape = expert_scores.shape
@@ -363,7 +357,7 @@ def fused_gemma4_router_tail(
     per_expert_scale: torch.Tensor,
     top_k: int = 8,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute ``top_k_weights, top_k_index`` for Gemma-4's router tail in one deterministic Triton launch:
+    """Compute ``top_k_weights, top_k_index`` for Gemma-4's router tail using ``torch.topk`` + a fused Triton tail:
 
     ``probs = softmax(expert_scores, dim=-1, dtype=fp32)``,
     ``top_k_w, top_k_idx = topk(probs, k=top_k, dim=-1)``,
@@ -393,3 +387,8 @@ def warm_fused_router_kernels(
     with torch.enable_grad():
         top_w, _ = fused_gemma4_router_tail(scores, scale, top_k=top_k)
         torch.autograd.grad(top_w.sum(), (scores, scale))
+    if dtype != torch.float32:
+        # Also warm the fp32 top_z forward variant used when n_rows >= _FP32_TOPK_MIN_ROWS so no JIT happens mid-run.
+        scores_f32 = torch.zeros((4, num_experts), device=device, dtype=torch.float32)
+        with torch.no_grad():
+            fused_gemma4_router_tail(scores_f32, scale.detach(), top_k=top_k)

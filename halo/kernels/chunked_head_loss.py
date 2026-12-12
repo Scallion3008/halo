@@ -9,6 +9,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
+from triton.language.extra.libdevice import tanh
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
@@ -20,8 +21,6 @@ _CHUNK_ALIGN = 128
 _MAX_BLOCK_V = 4096
 _ALIGN_BYTES = 16
 _TENSOR_CORE_DTYPES = (torch.float16, torch.bfloat16)
-_LOG2_E = tl.constexpr(1.4426950408889634)
-_LN_2 = tl.constexpr(0.6931471805599453)
 
 
 def head_ce_chunk_rows(vocab_size: int, dtype: torch.dtype) -> int:
@@ -36,19 +35,6 @@ def _triton_block_and_warps(n_cols: int) -> tuple[int, int]:
     if block_v >= 512:
         return block_v, 4
     return block_v, 2
-
-
-@triton.jit
-def _fast_tanh(x):
-    """Hardware MUFU ``tanh.approx.f32`` (~1-2 ULP error), replacing libdevice's multi-branch software ``tanhf``."""
-    return tl.inline_asm_elementwise(
-        "tanh.approx.f32 $0, $1;",
-        "=f,f",
-        [x],
-        dtype=tl.float32,
-        is_pure=True,
-        pack=1,
-    )
 
 
 # ``n_rows`` and ``n_cols`` vary across chunks and vocabularies; unaligned target slices (``labels[:, 1:]``) share
@@ -106,7 +92,6 @@ def _softcap_ce_fwd_bwd_kernel(
     m_i = tl.full([], float("-inf"), tl.float32)
     d_i = tl.full([], 0.0, tl.float32)
     best_col = tl.full([], 0, tl.int32)
-    softcap_log2e = softcap * _LOG2_E
 
     for col_start in range(0, n_cols, BLOCK_V):
         cols = col_start + offs_b
@@ -121,7 +106,7 @@ def _softcap_ce_fwd_bwd_kernel(
                 x = x + tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)
         if HAS_LOGIT_SCALE:
             x = x * logit_scale
-        z = _fast_tanh(x * inv_softcap) * softcap_log2e if HAS_SOFTCAP else x * _LOG2_E
+        z = tanh(x * inv_softcap) * softcap if HAS_SOFTCAP else x
         if not EVEN_N_COLS:
             z = tl.where(col_mask, z, float("-inf"))
         block_max = tl.max(z, axis=0)
@@ -130,22 +115,21 @@ def _softcap_ce_fwd_bwd_kernel(
             tile_best = tl.min(tl.where(is_max, cols, n_cols), axis=0).to(tl.int32)
             best_col = tl.where(block_max > m_i, tile_best, best_col)
         m_new = tl.maximum(m_i, block_max)
-        decay = tl.where(m_i == m_new, 1.0, tl.exp2(m_i - m_new))
-        exp_z = tl.exp2(z - m_new)
+        decay = tl.where(m_i == m_new, 1.0, tl.exp(m_i - m_new))
+        exp_z = tl.exp(z - m_new)
         if not EVEN_N_COLS:
             exp_z = tl.where(col_mask, exp_z, 0.0)
         d_i = d_i * decay + tl.sum(exp_z, axis=0)
         m_i = m_new
 
-    lse_log2 = m_i + tl.math.log2(d_i)
-    lse = lse_log2 * _LN_2
+    lse = m_i + tl.log(d_i)
     target_val = tl.load(row_ptr + target).to(tl.float32)
     if HAS_BIAS:
         target_val = target_val + tl.load(bias_ptr + target).to(tl.float32)
     if HAS_LOGIT_SCALE:
         target_val = target_val * logit_scale
     if HAS_SOFTCAP:
-        target_val = _fast_tanh(target_val * inv_softcap) * softcap
+        target_val = tanh(target_val * inv_softcap) * softcap
     tl.store(losses_ptr + row, lse - target_val)
     if RETURN_PREDICTED:
         tl.store(predicted_ptr + row, best_col.to(tl.int64))
@@ -169,11 +153,11 @@ def _softcap_ce_fwd_bwd_kernel(
             if HAS_LOGIT_SCALE:
                 x = x * logit_scale
             if HAS_SOFTCAP:
-                t = _fast_tanh(x * inv_softcap)
-                probs = tl.exp2(tl.fma(t, softcap_log2e, -lse_log2))
-                scale = grad_scale * tl.fma(-t, t, 1.0)
+                t = tanh(x * inv_softcap)
+                probs = tl.exp(t * softcap - lse)
+                scale = grad_scale * (1.0 - t * t)
             else:
-                probs = tl.exp2(tl.fma(x, _LOG2_E, -lse_log2))
+                probs = tl.exp(x - lse)
                 scale = grad_scale
             grad = (probs - tl.where(cols == target_i32, 1.0, 0.0)) * scale
             if EVEN_N_COLS:

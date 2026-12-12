@@ -22,7 +22,6 @@ from halo.kernels.qk_norm_rope import (
     fused_qkv_norm_rope,
     fused_qkv_norm_rope_packed,
 )
-from halo.kernels.rmsnorm import rms_norm_gemma
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
 
@@ -78,14 +77,10 @@ def _can_fuse_attention_norms(self, hidden_states: torch.Tensor, cos: torch.Tens
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Upstream ``Gemma4TextRouter.forward`` with ``self.scale * self.scalar_root_size`` fused into the router
-    RMSNorm (eliminating the saved normalized buffer and trailing elementwise scale) and ``per_expert_scale``
-    routed through :func:`indexed_scale`."""
-    if hidden_states.is_cuda and self.scale.dtype == hidden_states.dtype and not _has_hooks(self.norm):
-        hidden_states = rms_norm_gemma(hidden_states, self.scale * self.scalar_root_size, self.eps)
-    else:
-        hidden_states = self.norm(hidden_states)
-        hidden_states = hidden_states * self.scale * self.scalar_root_size
+    """Upstream ``Gemma4TextRouter.forward`` preserving exact eager bf16 ``norm(x) * scale * scalar_root_size``
+    rounding and routing ``per_expert_scale`` through :func:`indexed_scale`."""
+    hidden_states = self.norm(hidden_states)
+    hidden_states = hidden_states * self.scale * self.scalar_root_size
     expert_scores = self.proj(hidden_states)
     router_probabilities = F.softmax(expert_scores, dim=-1, dtype=torch.float32)
     top_k_weights, top_k_index = torch.topk(router_probabilities, k=self.config.top_k_experts, dim=-1)
