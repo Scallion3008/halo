@@ -1646,17 +1646,18 @@ def flex_sliding_attention(
 
     if eligible and sliding_window is not None and same_shape_self and head_dim <= FLASH_MAX_HEAD_DIM:
         if q_len <= sliding_window:
-            out = _try_short_sliding_attention(
-                query,
-                key,
-                value,
-                attention_mask=attention_mask,
-                scale=scale,
-                causal=causal,
-                sliding_window=sliding_window,
-            )
-            if out is not None:
-                return out, None
+            if q_shape[0] * q_len >= FA3_SLIDING_MIN_ROWS:
+                out = _try_short_sliding_attention(
+                    query,
+                    key,
+                    value,
+                    attention_mask=attention_mask,
+                    scale=scale,
+                    causal=causal,
+                    sliding_window=sliding_window,
+                )
+                if out is not None:
+                    return out, None
         else:
             device = query.device
             sliding_backend = _effective_sliding_backend(head_dim, device)
