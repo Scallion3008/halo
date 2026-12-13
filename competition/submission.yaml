@@ -28,13 +28,13 @@ track: "opt-gemma"
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "2.18x Gemma 4 26B-A4B SFT on 2x B300 via Blackwell CuTe/Triton attention, fused MoE/norms/CE, and EP/FSDP2 overlap"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Accelerates Gemma 4 26B-A4B EP2 SFT by 2.1834x geomean across seq 1k-16k (1.437x to 3.483x), unlocks seq 32k batch 1 (25,820.9 tokens/s/GPU at 217.0 GiB where base OOMs), and cuts peak memory by up to 79.3 GiB on 2x B300 with all 7 reference parity checks passing on every repeat. Key changes: Blackwell SM100/SM103 CuTe DSL tcgen05 fused 2CTA kernels for D=512 global MLA and D=256 sliding-window attention (plus Triton and Hopper FA3/chunked fallbacks) and lazy causal mask bypass; coarse-chunked Triton fused softcapped cross-entropy wired through multimodal Liger dispatch; linear-adjoint fused MoE GLU/down_proj/unpermute, tie-exact hybrid fused router tail with O(N) indexed_scale backward, and dual-stream DeepEP overlap; Blackwell persistent/triple-consumer RMSNorm, tiled fused QKV norm+RoPE, small-batch joint QKV/MLP projections, and a text-only Gemma4Model fast path; FSDP2 ZeRO-2 6-layer unit coalescing, fused multi-tensor Triton L2 grad-norm, direct Triton kernel launches, and AdamWBF16/host-sync streamlining."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "cd5d8f79058feb1b85a57632cd79c3ebd96d9c00"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep8.yaml"        # path of the configuration it uses, if any
-  gpus: 8           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure gemma4-26b-a4b-sft-ep2 --point 16384x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/gemma4-26b-a4b-sft-ep2.yaml"        # path of the configuration it uses, if any
+  gpus: 2           # GPUs it needs, 1 to 8, on one node
+  hardware: "B300"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 8     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,56 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 10538.4
+  value: 23009.5
+  conditions: 'reference row gemma4-26b-a4b-sft-ep2 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded warm-up
+    launch per side, 3 interleaved repeats per side, base cd5d8f79058feb1b85a57632cd79c3ebd96d9c00, gain 2.1834 (+118.34%):
+    the geometric mean of the speedups of the 9 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 32k, batch 1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed
+    on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head:
+    seq 1k, batch 1 101.9/99.8; seq 1k, largest batch that fits (16) 231.0/163.2; seq 2k, batch 1 101.8/99.8; seq 2k, largest
+    batch that fits (8) 225.0/163.2; seq 4k, batch 1 121.9/100.9; seq 4k, largest batch that fits (5) 261.9/182.6; seq 8k,
+    batch 1 151.6/121.6; seq 8k, largest batch that fits (2) 225.1/163.3; seq 16k, batch 1 225.1/163.2; seq 16k, largest batch
+    that fits (1) 225.1/163.2; seq 32k, batch 1 -/217.0; seq 32k, largest batch that fits (1) -/217.0. Median seconds from
+    launch to the end of step 1, base/head: seq 1k, batch 1 40.2/71.1; seq 1k, largest batch that fits (16) 40.8/74.0; seq
+    2k, batch 1 39.6/70.4; seq 2k, largest batch that fits (8) 40.4/74.6; seq 4k, batch 1 39.7/70.5; seq 4k, largest batch
+    that fits (5) 40.9/74.8; seq 8k, batch 1 41.8/71.4; seq 8k, largest batch that fits (2) 42.7/75.2; seq 16k, batch 1 42.4/72.3;
+    seq 16k, largest batch that fits (1) 42.4/72.3; seq 32k, batch 1 -/74.2; seq 32k, largest batch that fits (1) -/74.2.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 4610.1
+    value: 6626.0
+  - label: seq 1k, largest batch that fits (16)
+    baseline: 16610.4
+    value: 33708.5
+  - label: seq 2k, batch 1
+    baseline: 8685.3
+    value: 14973.5
+  - label: seq 2k, largest batch that fits (8)
+    baseline: 17266.6
+    value: 32870.0
+  - label: seq 4k, batch 1
+    baseline: 12398.1
+    value: 21281.1
+  - label: seq 4k, largest batch that fits (5)
+    baseline: 11417.7
+    value: 32624.8
+  - label: seq 8k, batch 1
+    baseline: 10396.0
+    value: 27126.5
+  - label: seq 8k, largest batch that fits (2)
+    baseline: 11605.4
+    value: 30673.7
+  - label: seq 16k, batch 1
+    baseline: 8174.3
+    value: 28468.1
+  - label: seq 16k, largest batch that fits (1)
+    baseline: 8174.3
+    value: 28468.1
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -94,7 +132,7 @@ optimization:
   # explain why in `dataset_reason`.
   dataset: "HuggingFaceH4/ultrachat_200k"
   subset: "train_sft"
-  dataset_reason: "Trains on the data of the recipe gemma4-26b-a4b-sft-ep8 derives from, which FineWeb's raw text cannot replace."
+  dataset_reason: "Trains on the data of the recipe gemma4-26b-a4b-sft-ep2 derives from, which FineWeb's raw text cannot replace."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -120,7 +158,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal (2x NVIDIA B300 SXM6 AC and 1x B300 containers on the Halo 1.3.0 blackwell-1.3.0 image with persistent Modal Volumes for HuggingFace weights, canonical benchmark datasets, and resumable compare.py results): used for all five rounds of Nsight Systems (nsys), Nsight Compute (ncu), and PyTorch memory profiling; parallel worktree kernel validation and numerical parity screening; and the official 3-repeat compare.py run gemma4-26b-a4b-sft-ep2 benchmark (1h51m on 2x B300)."          # which partner platforms you used, and for what
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -149,17 +187,23 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "https://github.com/Dao-AILab/flash-attention (FlashAttention-4 CuTe DSL / flash_attn.cute primitives and SM100 2CTA forward/backward/MLA base classes, plus FA4 D=256 and D=512 Blackwell kernel design ideas)"
+  - "https://github.com/Dao-AILab/quack (quack.rmsnorm Blackwell RMSNorm fallback)"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/gemma4-26b-a4b-sft-ep2/result.json"
+  - "competition/artifacts/gemma4-26b-a4b-sft-ep2/compare_report.txt"
+agents:
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+  - {name: "Claude Code", model: "Claude Opus 5.5"}
+notes: "Measured on 2x NVIDIA B300 SXM6 AC on Modal using unmodified scripts/benchmarks/reference/compare.py run gemma4-26b-a4b-sft-ep2 against base_commit cd5d8f79058feb1b85a57632cd79c3ebd96d9c00 (Halo 1.3.0 blackwell-1.3.0 image). Unlocked point omitted from result.points by compare.py report because base OOMs: seq 32k, batch 1 achieves 25,820.9 tokens/s/GPU (median of 3 repeats, 217.0 GiB peak allocated, recorded in competition/artifacts/gemma4-26b-a4b-sft-ep2/result.json and compare_report.txt). Detailed per-section summary of every optimization is in competition/OPTIMIZATIONS.md. The branch also includes Hopper (SM90) FA3 sliding-window, chunked global attention, Triton RMSNorm, and AdamWBF16 tuning."
+limitations: "Official 3-repeat reference numbers were measured only on 2x B300 (EP2, gemma4-26b-a4b-sft-ep2); EP8, Hopper (H100/H200), B200, RTX 6000 PRO, 64k/128k contexts, multimodal image/audio training, and RL/LoRA paths were not officially benchmarked in this run. First-step compile/warmup latency increases from ~40-43 s to ~70-75 s per fresh launch due to CuTe DSL and Triton JIT compilation (amortized over steady-state training). Tiny short-sliding calls (<2048 tokens, i.e. seq 1k batch 1) remain on base SDPA for exact loss parity; joint QKV/MLP projections are gated to <=4096 tokens and EP shared-MLP overlap to >=8192 tokens."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-sft-ep8"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "google/gemma-4-26B-A4B-it", reference_row: "gemma4-26b-a4b-sft-ep2"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
