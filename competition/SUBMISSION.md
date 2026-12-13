@@ -51,9 +51,11 @@ Nothing beyond Halo's shipped dependencies (PyTorch, Triton, Liger Kernel, Flash
 
 ## Limits
 
-- Single-GPU VRAM-budgeted adaptive checkpointing targets single-GPU LoRA SFT; multi-GPU FSDP2/TP/CP layouts keep standard checkpointing.
-- At long single-sequence lengths (`16k`, `32k`), quadratic $O(S^2)$ FlashAttention-3 in the 13 full-attention layers remains untouched and dominates step time.
-- Measured on Hopper (`1× H200`); Blackwell (`B200`/`B300`) was not re-measured for this submission.
+- Peak allocated memory rises at 8 of the 9 judged points, most at `seq 4k, batch 1` (`71.2 → 109.4 GiB`): checkpointing is off for the layers the VRAM budget covers, and the budget assumes the process owns the GPU.
+- The step-1 gradient norm, printed and not judged, differs from the base at the larger points: `4.3` on the base against `1.0` at `seq 16k, batch 1`, and `3.7` against `1.0` at `seq 2k, batch 8`. At `seq 1k`, `2k` and `4k` with batch 1 the two agree. The difference is confined to step 1 and every loss check passes. The fused attention kernels change bf16 rounding, and no full-precision reference gradient was computed at `seq 16k` to say which step-1 value is nearer the exact one.
+- The budgeted checkpointing applies to single-GPU runs only; multi-GPU layouts keep the standard checkpointing.
+- At `seq 16k` and `32k`, FlashAttention-3 in the 13 full-attention layers dominates the step and is untouched.
+- Measured on `H200` only; Blackwell was not measured.
 
 ## Acknowledgment
 

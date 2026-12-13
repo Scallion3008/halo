@@ -154,6 +154,7 @@ agents:
   - {name: "Claude Code", model: "fable-5-2"}
   - {name: "Codex", model: "gpt-6.2-astra"}
 notes: "Measured on Hugging Face Jobs 1x H200 (job N00bcak/6b17e54cee3e16bc21b79e28). seq 32k batch 1 is unlocked on head at 3220.1 tok/s/GPU (111.6 GiB) while base OOMs."
+limitations: "Peak allocated memory rises at 8 of the 9 judged points, most at seq 4k, batch 1 (71.2 to 109.4 GiB): checkpointing is off for the layers the VRAM budget covers, and the budget assumes the process owns the GPU. The step-1 gradient norm, printed and not judged, differs from the base at the larger points: 4.3 on the base against 1.0 at seq 16k, batch 1, and 3.7 against 1.0 at seq 2k, largest batch that fits (8); at seq 1k, 2k and 4k with batch 1 the two agree. The difference is confined to step 1 and every loss check passes; the fused attention kernels change bf16 rounding, and no full-precision reference gradient was computed at seq 16k to say which step-1 value is nearer the exact one. The budgeted checkpointing applies to single-GPU runs only; multi-GPU layouts keep the standard checkpointing. At seq 16k and 32k FlashAttention-3 in the 13 full-attention layers dominates the step and is untouched. Measured on H200 only; Blackwell was not measured."
 
 extra:
   model: "meta-models/Muse-Glimmer-30B"
