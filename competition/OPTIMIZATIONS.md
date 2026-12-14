@@ -122,8 +122,9 @@ All profiling, kernel verification, dataset generation, and reference benchmarki
 
 ## 7. Third-party works and inspirations
 
-The three external works our diff builds on are credited in `competition/submission.yaml` (`builds_on`):
+The four external works our diff builds on are credited in `competition/submission.yaml` (`builds_on`):
 
 - **[Accelerating Mamba-2 with High-Performance Forward Pass Kernels in NVIDIA CUDA Tile](https://developer.nvidia.com/blog/accelerating-mamba-2-with-high-performance-forward-pass-kernels-in-nvidia-cuda-tile/) (NVIDIA and Jane Street):** cuTile Mamba-2 forward-pass kernel decomposition (`chunk_cumsum`, `fwd_pass_state`, `compute_out`) and Blackwell tile-layout design that inspired our Triton Mamba-2 SSD kernels in `halo/kernels/mamba2_ssd.py`.
 - **[NVIDIA/TileGym](https://github.com/NVIDIA/TileGym):** 3-kernel forward/backward Blackwell Mamba-2 SSD algorithm structure, adapted to Triton 3.6.0 with Nemotron-H extensions (`dt_bias`, `dt_softplus`, `dt_limit`, `seq_idx` document resets, non-chunk-multiple lengths, `initial_states`) and a fused backward pass.
 - **[state-spaces/mamba](https://github.com/state-spaces/mamba) (Dao & Gu, arXiv:2405.21060):** Mamba-2 Structured State Space Duality chunked algorithm and grouped gated RMSNorm semantics reimplemented in `halo/kernels/mamba2_ssd.py` and `halo/kernels/grouped_rms_norm_gated.py`.
+- **[Sonic MoE](https://tridao.me/blog/2026/sonicmoe-blackwell/):** linear-adjoint identity used in `halo/distributed/expert_parallel/moe_layer/compute.py` and `halo/kernels/fused_relu2.py` to avoid saving MoE `down_proj` outputs for router-weight backward.

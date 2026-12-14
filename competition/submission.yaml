@@ -159,7 +159,7 @@ finetune:
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
   used: "Modal: all 1x/2x/8x NVIDIA B200 and 8x B300 profiling (nsys, ncu, PyTorch profiler), kernel parity tests, CPU test/dataset builds, and the full 12-point nemotron-3.5-lightning-sft-ep8 reference benchmark sweep."
-  url: ""           # where to look at what you built, for example a demo
+  url: "https://huggingface.co/spaces/adafactor-real/halo-competition-opt-nemotron"           # where to look at what you built, for example a demo
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -176,7 +176,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -191,7 +191,8 @@ builds_on:
   - "https://developer.nvidia.com/blog/accelerating-mamba-2-with-high-performance-forward-pass-kernels-in-nvidia-cuda-tile/ (NVIDIA and Jane Street cuTile Mamba-2 forward-pass kernel decomposition and Blackwell tile-layout design that inspired our Triton Mamba-2 SSD kernels)"
   - "https://github.com/NVIDIA/TileGym (3-kernel forward/backward Blackwell Mamba-2 SSD algorithm structure adapted to Triton 3.6.0 with Nemotron-H extensions and fused backward)"
   - "https://github.com/state-spaces/mamba (Dao & Gu Mamba-2 Structured State Space Duality chunked algorithm, arXiv:2405.21060, and grouped gated RMSNorm semantics reimplemented in our Blackwell Triton kernels)"
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+  - "https://tridao.me/blog/2026/sonicmoe-blackwell/ (Sonic MoE linear-adjoint identity used in halo/distributed/expert_parallel/moe_layer/compute.py and halo/kernels/fused_relu2.py)"
+writeup: "https://huggingface.co/spaces/adafactor-real/halo-competition-opt-nemotron"         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and

@@ -9,6 +9,7 @@
 - Best-use tracks: modal
 - Team lead: @Scallion3008
 - Branch of the public fork that holds the final code: nemotron3.5-opt
+- Writeup: https://huggingface.co/spaces/adafactor-real/halo-competition-opt-nemotron
 
 ## What changed and why
 
@@ -50,6 +51,7 @@ Requires 8x NVIDIA B200 on one node inside `public.ecr.aws/whitecircle/halo:blac
 - [Accelerating Mamba-2 with High-Performance Forward Pass Kernels in NVIDIA CUDA Tile](https://developer.nvidia.com/blog/accelerating-mamba-2-with-high-performance-forward-pass-kernels-in-nvidia-cuda-tile/) (NVIDIA and Jane Street): cuTile Mamba-2 forward-pass kernel decomposition (`chunk_cumsum`, `fwd_pass_state`, `compute_out`) and Blackwell tile-layout design that inspired our Triton Mamba-2 SSD kernels.
 - [NVIDIA/TileGym](https://github.com/NVIDIA/TileGym): 3-kernel forward/backward Blackwell Mamba-2 SSD algorithm structure, adapted to Triton 3.6.0 with Nemotron-H extensions (`dt_bias`, `dt_softplus`, `dt_limit`, `seq_idx` document resets, non-chunk-multiple lengths, `initial_states`) and a fused backward pass.
 - [state-spaces/mamba](https://github.com/state-spaces/mamba): Dao & Gu Mamba-2 Structured State Space Duality chunked algorithm (arXiv:2405.21060) and grouped gated RMSNorm semantics reimplemented in our Blackwell Triton kernels.
+- [Sonic MoE](https://tridao.me/blog/2026/sonicmoe-blackwell/): linear-adjoint identity used in `halo/distributed/expert_parallel/moe_layer/compute.py` and `halo/kernels/fused_relu2.py` to avoid saving MoE `down_proj` outputs for router-weight backward.
 
 ## Limits
 
