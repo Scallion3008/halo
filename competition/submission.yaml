@@ -141,10 +141,10 @@ partner:
 # 7. Which submission is judged, and the rest                                                   (every track)
 # ------------------------------------------------------------------------------------------------------------
 
-final_review: false
+final_review: true
 trajectories: []
 builds_on: []
-writeup: ""
+writeup: "https://huggingface.co/spaces/N00bcak/muse-glimmer-30b-lora-sft-h200"
 artifacts:
   - "competition/artifacts/ab-db0caf2c-vs-bbf58212/result.json"
   - "competition/artifacts/ab-db0caf2c-vs-bbf58212/muse-glimmer-30b-sft-lora-1gpu.log"
