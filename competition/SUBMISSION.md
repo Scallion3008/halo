@@ -12,6 +12,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Best-use tracks: modal
 - Team lead: @Scallion3008
 - Branch of the public fork that holds the final code: gemma4-opt
+- Writeup: https://huggingface.co/spaces/adafactor-real/halo-competition-opt-gemma
 
 ## What changed and why
 
@@ -56,6 +57,7 @@ All five rounds of GPU profiling (Nsight Systems, Nsight Compute, and PyTorch me
 
 - [Dao-AILab/flash-attention](https://github.com/Dao-AILab/flash-attention): FlashAttention-4 CuTe DSL (`flash_attn.cute`) primitives and SM100 2CTA forward, backward, and MLA base classes subclassed by `halo/kernels/cute_attention.py` and `halo/kernels/cute_d512_mla.py`, plus FA4 Blackwell `D=256` and `D=512` kernel design ideas.
 - [Dao-AILab/quack](https://github.com/Dao-AILab/quack): `quack.rmsnorm` called by `halo/kernels/rmsnorm.py` as an optional Blackwell fallback for large non-2816 norms.
+- [Sonic MoE](https://tridao.me/blog/2026/sonicmoe-blackwell/): linear-adjoint identity used in `halo/distributed/expert_parallel/moe_layer/compute.py` to avoid saving MoE `down_proj` outputs for router-weight backward.
 
 ## Limits
 
